@@ -30,7 +30,7 @@ Cierre de cada lote: `cargo fmt --all -- --check`; `cargo clippy -p <crates toca
 - [x] 2.1 Commit 6 ROJO `engine/src/bar_hinge.rs`: `bar_hinge_solve_with_keep_going_falso_devuelve_none` (consulta antes de cada SVD, iteración y fotograma Möller). VERDE `_with(keep_going)` en `bar_hinge.rs` y `validate.rs`; las firmas actuales delegan.
 - [x] 2.2 Commit 7 ROJO `engine/src/border_fold.rs`: `fan_60_30_30_60_mmm_falla`, `fan_45x4_mmm_pliega`, `strip_5_1_3_vv_falla`, `strip_vm_pliega`, `strip_3_3_5_vv_no_se_acusa`. VERDE: `Fan` (grado ≤ 16, `LOCAL_ANGLE_TOLERANCE`) y `Strip`; `lib.rs`. NO conectar en `flat_fold.rs:424` ni `diagnose_flat`.
 - [x] 2.3 ROJO `#[ignore]`: GM16 y Bookman 0 avisos; Hu Tao 4 tiras y v3 ausente.
-- [ ] 2.4 Cierre del Lote 2.
+- [x] 2.4 Cierre del Lote 2.
 
 ## Lote 3: protocolo 8, build fuera del hilo, cancelar, textos (commits 8-11)
 

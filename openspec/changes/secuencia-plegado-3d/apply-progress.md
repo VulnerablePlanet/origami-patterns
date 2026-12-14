@@ -275,3 +275,84 @@ Con 300 pliegues o más, usar en la proyección de la semilla y en el rango la r
 | `engine/src/bar_hinge.rs` | declara el módulo con `#[cfg(test)]`; nada más |
 | `engine/Cargo.toml` | `faer` con `sparse-linalg` solo en `[dev-dependencies]` |
 | `figure-protocol/tests/build_cost_bench_test.rs` | `vuelca_el_corpus_del_rigido` y `miura_de_libro` |
+
+## Lote 2 (tareas 2.0a, 2.0b, 2.0c, 2.1, 2.2, 2.3, 2.4): HECHO
+
+Rama `feat/secuencia-plegado-3d`. Cada tarea, un commit, subido.
+
+### Evidencia TDD (ROJO observado → VERDE)
+
+| Tarea | Prueba | ROJO observado | VERDE |
+|---|---|---|---|
+| 2.0a | `cholesky_da_el_mismo_paso_que_la_qr_en_rango_completo` | no compila: `FastRoute` no existe | dif relativa < 1e-7 |
+| 2.0a | `cholesky_no_certifica_rango_deficiente` | no compila: falta `FastRoute::dof` | en el plano `step` y `dof` dan `None`; rígido: `Some(0)` |
+| 2.0a | `por_debajo_de_300_no_se_usa_la_ruta_rapida` | no compila: faltan `SolverRoute`, `bar_hinge_solve_route` | 0 usos con 4×4, bit a bit con `Dense`; con `fast_min_folds: 0` entra (ROJO por campo inexistente) |
+| 2.0a | `mismo_veredicto_y_gdl_en_un_patron_propio_de_mas_de_300_pliegues` | pasó al primer intento; MUTADA (`dof` devuelve `Some(0)` si no certifica) → FALLA `left: 1, right: 0`; revertida | Miura de libro 14×14 (364 pliegues): 1 GDL y mismo núcleo; rígido 14×14: `NotSingleDof{0}` igual |
+| 2.0a | `el_paso_alto_y_el_ancho_dan_la_pseudoinversa`, `una_columna_repetida_no_certifica_ni_alta_ni_ancha` | pasaron al primer intento; MUTADAS (signo del paso ancho; sin certificado) → FALLAN; revertidas | |
+| 2.0b | `demasiado_grande_sin_certificar_devuelve_error_propio`, `el_informe_de_un_patron_demasiado_grande_no_afirma_ni_cero_gdl_ni_bloqueos` | no compila: faltan `max_dense_folds`, `TooLargeToCheck`, `rigid_too_large` | error con `folds`/`limit`, 0 matrices densas formadas; MUTADA (guarda desactivada) → ambas FALLAN; revertida |
+| 2.0b | `a_pattern_too_large_to_check_says_so_and_never_claims_rigid` (cliente) | FALLÓ: «El papel no se pliega de forma rígida…» | texto «demasiado grande para comprobar…» |
+| 2.0b | `un_patron_demasiado_grande_se_abre_por_fisica_sin_afirmar_rigidez` (cliente, 30×30 = 1 740 pliegues) | pasó al primer intento (el camino ya existía: `only_rigid` + pista `SolveFailed`); 0,08 s | `Physics{NotRigid}`, `rigid_too_large`, `rigid_dof None`, sin bloqueos |
+| 2.1 | `engine/tests/keep_going_test.rs` (8 pruebas) | escritas antes que el código pero NO ejecutadas en ROJO (desvío de proceso); probadas por MUTACIÓN: sin consulta en Möller → FALLA; sin consulta en la continuación de ida → FALLA; sin consulta en el camino hacia atrás → FALLA; sin consulta en varios GDL → FALLA; `Go::ok` sin memoria → 4 FALLAN | 8/8 |
+| 2.2 | 5 pruebas de `border_fold` + `no_esta_conectado_a_los_validadores` | no compila: `border_defects` no existe | 6/6; MUTADAS (ignorar M/V, `<=` en vez de `<`, invertir el predicado del abanico) → FALLAN las pruebas esperadas |
+| 2.3 | `figure-protocol/tests/border_real_test.rs` (`#[ignore]`) | n/a (medición sobre el corpus local) | Hu Tao: tiras [1,2] [4,5] [1001,1002] [1004,1005], 0 abanicos, vértice 3 ausente; GM16, Bookman, grulla: 0 |
+
+### 2.0a/b: diseño final de la ruta rápida
+
+- `engine/src/bar_hinge/sparse_route.rs`: `FastRoute` (topología una vez, bloques conexos, columnas nulas fuera, Cholesky dispersa de `JᵀJ − RANK_TOL²·I` con refinamiento; ancha si hay menos ecuaciones que incógnitas). Sin `unwrap`: lo que `faer` rechaza es `None`. Nada de QR dispersa de faer (PANIC en 0.24.4, medido).
+- `project_seed_and_rank` (extraída de `bar_hinge_solve`): paso de Newton por la ruta rápida si certifica TODOS los bloques, si no el paso de HOY sobre toda `J` (no por bloques como el prototipo). Rango: certificado ⇒ GDL sin matriz densa (con 1 GDL se necesita el núcleo y sale del Gram denso de siempre).
+- Config nueva: `fast_min_folds` (300) y `max_dense_folds` (1 500). Con `max_dense_folds` superado y sin certificado: `RigidFoldError::TooLargeToCheck{folds,limit}` ANTES de formar ninguna matriz densa.
+- `SolverRoute::{Auto,Dense}` + `bar_hinge_solve_route` (pública, `#[doc(hidden)]`): la ruta de siempre sigue alcanzable.
+- `ValidationReport::rigid_too_large` (informe: `rigid_foldability Failed`, `rigid_dof None`, sin bloqueos). Cliente: aviso corto y diálogo con texto propio; el 3D abre por física (pista `SolveFailed`, la sesión no repite el rígido).
+- `Cargo.lock` sin cambios; `faer` con `sparse-linalg` en `[dependencies]`.
+
+### 2.0c: equivalencia y tiempos (`--profile ci`, una pasada)
+
+Equivalencia contra la copia del solver anterior (`resuelve(Metodo::Ref)`, comprobada bit a bit):
+- 556 casos con el umbral de producción (300): 556 iguales, 0 distintos (la ruta rápida no entra en ninguno: todos < 300 pliegues; 477 de ellos además comparados bit a bit contra `SolverRoute::Dense`).
+- 556 casos FORZANDO la ruta rápida (`fast_min_folds = 0`, `ORIGAMI_BENCH_FORZAR=1`): la ruta rápida CERTIFICÓ en 554 casos (4 905 veces); 556 iguales, 0 distintos, 0 cambios de GDL. Las 2 diferencias del prototipo (Miura de libro 4×4) YA NO aparecen: la causa era el relevo por bloques del prototipo; producción cae al paso de hoy sobre toda `J`. Además, con Miura de libro la semilla proyectada se descarta («vuelve a la cruda»), de ahí el 0,0e0 exacto en la trayectoria.
+- Patrones ≥ 300 pliegues, comparados hasta el rango (GDL y núcleo): 18 de 18 iguales (Hu Tao 0, GM16 0, dragón 0, Bookman 0, 6×6 0, 5×5 6, Miura de libro 12×12, 14×14, 16×16 → 1 y 20×20 → 19; núcleo idéntico, 0,0e0).
+
+Tiempos (la columna de hoy es solo el solver, la de producción es `validate_and_solve` entera; Hu Tao del solver de hoy: 123 s en la pasada limpia y 292 s en la de comparación, que corría con otras cargas):
+
+| patrón (pliegues) | solver de hoy (solo solver) | producción (validación entera) |
+|---|---:|---:|
+| Hu Tao (1 432) | 123 574 ms | 325 ms |
+| GM16 (636) | 10 058 ms | 944 ms |
+| dragón (677) | 5 374 ms | 611 ms |
+| Bookman (454) | 2 687 ms | 339 ms |
+| 6×6 (510) | 2 594 ms | 118 ms |
+| 5×5 (322, 6 GDL) | 4 975 ms | 5 051 ms (no certifica: igual) |
+| 12×12 C (3 730) | no acaba | 51 ms → `TooLargeToCheck` |
+| 12×12 PC (4 353) | no acaba | 71 ms → `TooLargeToCheck` |
+| 15×15 C (8 238, 2 GDL) | no acaba | 4 022 ms |
+| Miura de libro 12×12 (264, 1 GDL) | = producción (no entra la ruta rápida) | 21 155 ms |
+| Miura de libro 16×16 (480, 1 GDL) | = producción | 116 737 ms |
+
+Los Miura de libro (1 GDL) no ganan nada: lo que cuesta es la rama, la continuación y Möller, que no se tocan (anotado desde la 2.0).
+
+### 2.1: retraso del botón «Cancelar» (mayor intervalo entre dos consultas)
+
+| patrón | consultas | mayor intervalo |
+|---|---:|---:|
+| Hu Tao | 52 | 15 ms |
+| GM16 | 47 | 629 ms (consulta 42) |
+| Miura de libro 16×16 | 162 635 | 1 426 ms (consulta 136 539) |
+
+### 2.2/2.3: borde
+
+`engine/src/border_fold.rs`: `border_defects` → `BorderDefects{fans, strips}`. No está en `flat_fold.rs` ni `diagnose_flat` (una prueba lee las fuentes y lo comprueba). Hu Tao, las cuatro tiras con longitudes [332,25 / 27,69 / 55,37], [55,38 / 27,69 / 166,13] y sus espejos; vértice 3 no acusado.
+
+### Desviaciones y riesgos (Lote 2)
+
+1. 2.1: las pruebas se escribieron antes del código pero no se ejecutaron en ROJO; se probaron por mutación (arriba). Una de ellas (`se_consulta_en_cada_paso_...`) se endureció tras ver que la mutación no la rompía (cuenta diferencial entre 10 y 100 pasos).
+2. Test existente cambiado: `client/src/editor_ui.rs::warning_tests::report` (constructor de `ValidationReport`) lleva el campo nuevo `rigid_too_large: false`. Nada más existente cambia.
+3. `BarHingeConfig` gana dos campos públicos (`max_dense_folds`, `fast_min_folds`); no hay construcciones literales fuera de `Default`.
+4. `bar_hinge_solve_route`, `SolverRoute`, `Go` son `pub` pero `#[doc(hidden)]` (los bancos de otros crates y `validate` los necesitan).
+5. F5 (`folded_from_pattern` con `RigidHint::Unknown`) repite `bar_hinge_solve` en un patrón demasiado grande: ahora es una repetición de la ruta rápida que no certifica (milisegundos, `TooLargeToCheck`), nunca álgebra densa. La tarea 3.6 la elimina con la pista guardada.
+6. Cualquier camino que llame `bar_hinge_solve` con un patrón > 1 500 pliegues sin certificar recibe `TooLargeToCheck`: `FoldModel::from_cp`, `rigid_trajectory`, validación. Ninguno forma matrices densas. `projection`/arrastre solo corren con un `FoldModel` ya construido.
+7. Los 12×12 y el 5×5 siguen sin ganar tiempo (J con núcleo de verdad): los 12×12 ahora dicen «demasiado grande»; el 5×5 tarda lo mismo (5 s).
+8. La cancelación del solver actúa entre piezas; la pieza más larga medida es de 1,4 s (Miura de libro 16×16), 0,6 s (GM16).
+
+### 2.4 Cierre del Lote 2
+
+`cargo fmt --all -- --check` limpio; `cargo clippy -p engine -p client -p editor-core -p figure-protocol --profile ci --all-targets -- -D warnings` limpio; `cargo check --target wasm32-unknown-unknown -p client -p figure-worker` bien. Tests (`--profile ci`, `--no-fail-fast`): engine + editor-core + figure-protocol 1 012 pasan, 0 fallan, 55 ignorados (990 + 22 nuevos; ignorados 44 + 11 nuevos); client `--lib` 1 812 pasan (1 810 + 2 nuevos), 11 ignorados; `--test schedules --test panic_log` pasan.
