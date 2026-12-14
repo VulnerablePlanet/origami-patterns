@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "aprobado": "2026-12-14",
+  "naturaleza": "objetivos de calidad, no limites: ningun patron se rechaza, oculta ni bloquea por incumplirlos; cada incumplimiento exige causa medida (o 'causa sin identificar') y soluciones evaluadas; ningun umbral se relaja para dar por bueno un patron",
+  "objetivos": {
+    "aproximado_max_pct": 25.0,
+    "estirado_p99_max": 0.10,
+    "tiempo_total_max_s": 120.0,
+    "tiempo_referencia_pliegues": 500,
+    "traspaso_max_sobre_linea_base": 0.0,
+    "barra_final_pct": 100.0,
+    "tolerancia_repeticion_rel": 0.05
+  },
+  "conocido_de_antemano": {
+    "bookman": {
+      "etapas_aproximadas": 6,
+      "etapas_totales": 6,
+      "estirado_p99_rango": [0.28, 0.41]
+    },
+    "dragon_asignado": { "etapas_aproximadas": 3 }
+  }
+}
