@@ -431,7 +431,7 @@ impl<'a> Algebra<'a> {
         use faer::sparse::linalg::solvers::{Qr, SymbolicQr};
         let (m, n) = (g.len(), cols.len());
         if m < n {
-            return None;
+            return ancha_dispersa(cols, g);
         }
         let a = dispersa(m, cols);
         let bloque = &mut self.bloques[b];
@@ -496,6 +496,12 @@ impl<'a> Algebra<'a> {
             if m >= n && a.sp_cholesky(faer::Side::Lower).is_ok() {
                 return 0;
             }
+            if m < n {
+                let a = gram_desplazado(n, &traspuesta(m, &local), RANK_TOL * RANK_TOL);
+                if a.sp_cholesky(faer::Side::Lower).is_ok() {
+                    return n - m;
+                }
+            }
             let j = a_faer(&densa(m, &local));
             let gram = j.transpose() * &j;
             let ev = gram.self_adjoint_eigenvalues(faer::Side::Lower).unwrap();
@@ -503,6 +509,39 @@ impl<'a> Algebra<'a> {
         });
         nulas + por_bloque.sum::<usize>()
     }
+}
+
+fn traspuesta(m: usize, cols: &[Vec<(usize, f64)>]) -> Vec<Vec<(usize, f64)>> {
+    let mut filas = vec![vec![]; m];
+    for (c, col) in cols.iter().enumerate() {
+        for &(r, v) in col {
+            filas[r].push((c, v));
+        }
+    }
+    filas
+}
+
+/// Mínima norma con MENOS ecuaciones que incógnitas: `x = −Jᵀ(JJᵀ)⁻¹g` por Cholesky dispersa y un
+/// refinamiento. Solo si `σ_min(J) > RANK_TOL` (certificado con la Cholesky desplazada).
+fn ancha_dispersa(cols: &[Vec<(usize, f64)>], g: &[f64]) -> Option<Vec<f64>> {
+    use faer::linalg::solvers::Solve;
+    let (m, n) = (g.len(), cols.len());
+    let filas = traspuesta(m, cols);
+    gram_desplazado(n, &filas, RANK_TOL * RANK_TOL).sp_cholesky(faer::Side::Lower).ok()?;
+    let ch = gram_desplazado(n, &filas, 0.0).sp_cholesky(faer::Side::Lower).ok()?;
+    let mut x = vec![0.0; n];
+    for _ in 0..2 {
+        let r = faer::Mat::from_fn(m, 1, |i, _| {
+            g[i] + filas[i].iter().map(|&(c, v)| v * x[c]).sum::<f64>()
+        });
+        let y = ch.solve(&r);
+        for (i, f) in filas.iter().enumerate() {
+            for &(c, v) in f {
+                x[c] -= v * y[(i, 0)];
+            }
+        }
+    }
+    x.iter().all(|v| v.is_finite()).then_some(x)
 }
 
 fn densa(m: usize, cols: &[Vec<(usize, f64)>]) -> DMatrix<f64> {
@@ -562,6 +601,8 @@ fn paso_cod(j: &DMatrix<f64>, g: &DVector<f64>) -> Vec<f64> {
 #[derive(Debug, Default)]
 struct Salida {
     iters: usize,
+    /// Primera iteración tras la que la amplitud queda por debajo del mínimo admitido.
+    colapso: Option<usize>,
     cruda: bool,
     gdl: usize,
     densos: usize,
@@ -622,6 +663,10 @@ fn resuelve(cp: &CreasePattern, metodo: Metodo) -> Salida {
         let escala = if norm > SEED_STEP_LIMIT { SEED_STEP_LIMIT / norm } else { 1.0 };
         for (idx, &c) in fold.iter().enumerate() {
             seed[c] += delta[idx] * escala;
+        }
+        let amp = fold.iter().map(|&c| seed[c].abs()).fold(0.0, f64::max);
+        if amp < SEED_FOLD * 0.1 && s.colapso.is_none() {
+            s.colapso = Some(s.iters);
         }
     }
     let amp = fold.iter().map(|&c| seed[c].abs()).fold(0.0, f64::max);
@@ -836,5 +881,21 @@ fn prototipos_frente_a_hoy() {
     println!("CMP TOTAL casos={} con trayectoria de 1 GDL={pliegan}", casos.len());
     for (i, m) in metodos.iter().enumerate() {
         println!("CMP TOTAL {m:?}: iguales={} distintos={}", cuenta[i][0], cuenta[i][1]);
+    }
+}
+
+/// Los patrones donde la referencia no acaba: solo el prototipo, con su tiempo y su memoria.
+#[test]
+#[ignore = "medición: lee ORIGAMI_BENCH_CORPUS"]
+fn solo_el_prototipo_disperso() {
+    for Patron { nombre, cp } in corpus() {
+        let t = Instant::now();
+        let s = resuelve(&cp, Metodo::Disperso);
+        let (m, p) = (3 * cp.interior_vertices().count(), pliegues(&cp).len());
+        println!(
+            "SOLO {nombre}: J {m}x{p} (densa {:.0} MB, Gram {:.0} MB) it={} cruda={} colapso={:?} densos={} gdl={} err=[{}] newton={:.0} rango={:.0} cont={:.0} total={:.0} ms",
+            (m * p * 8) as f64 / 1e6, (p * p * 8) as f64 / 1e6,
+            s.iters, s.cruda, s.colapso, s.densos, s.gdl, s.error, s.t_newton, s.t_rango, s.t_cont, ms(t)
+        );
     }
 }
