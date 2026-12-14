@@ -5,8 +5,9 @@
 //! pipeline generativo de Fase 1 (permiten calibrar tolerancias del VAE).
 
 use crate::cp::{CreasePattern, VertexId};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KawasakiViolation {
     pub vertex: VertexId,
     /// |Σ α_impar − Σ α_par| en radianes.

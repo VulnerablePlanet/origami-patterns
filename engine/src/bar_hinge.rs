@@ -11,6 +11,7 @@
 use crate::cp::{CreaseId, CreasePattern, VertexId};
 use crate::fold_state::{FoldFrame, FoldState};
 use nalgebra::{DMatrix, DVector, Matrix3, Point3, Rotation3, Unit, Vector3};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use thiserror::Error;
 
@@ -50,7 +51,7 @@ impl Default for BarHingeConfig {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FoldTrajectory {
     /// Secuencia de fotogramas aceptados (cada uno satisface cierre de lazos
     /// y conservación de longitudes de barra dentro de tolerancia).

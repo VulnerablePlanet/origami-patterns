@@ -18,6 +18,7 @@ use crate::ccd::{
 };
 use crate::cp::{CreasePattern, VertexId};
 use nalgebra::{Point3, Vector3};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use thiserror::Error;
 
@@ -30,7 +31,7 @@ use thiserror::Error;
 /// lado. Una arista compartida por dos caras es UNA sola barra. Los labios de un
 /// corte kirigami NO se funden: la cirugía de `planar` (ADR-0003) les da vértices
 /// distintos, así que quedan como barras separadas (el papel está separado ahí).
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Bar {
     /// Extremo menor. Invariante: `i < j`.
     pub i: VertexId,
@@ -72,7 +73,7 @@ pub enum PhysicsError {
 /// El orden de `positions`/`velocities`/`masses` es el de
 /// `CreasePattern::vertices`. En reposo las posiciones son el estado plano
 /// `(x, y, 0)` y las velocidades son nulas.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhysicsState {
     /// Posiciones 3D actuales. En reposo = estado plano `(x, y, 0)`.
     pub positions: Vec<Point3<f64>>,
@@ -196,7 +197,7 @@ fn polygon_area(cp: &CreasePattern, vertices: &[VertexId]) -> f64 {
 /// - `Bending`: rigidez de panel — una diagonal de triangulación (introducida
 ///   al triangular una cara de >3 lados) o una crease `Flat`. Reposo plano
 ///   permanente; resiste doblar un panel que debería quedarse recto.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HingeKind {
     Fold,
     Bending,
@@ -216,7 +217,7 @@ pub enum HingeKind {
 /// serlo cuando `folded_from_pattern` pasó a poner `rest_angle = target_angle` y
 /// el empuje del plegado a usar su SIGNO: desde entonces un orden de flaps
 /// arbitrario dobla la crease al revés de como se dibujó.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Hinge {
     pub i: VertexId,
     pub j: VertexId,
@@ -244,7 +245,7 @@ impl Hinge {
 /// Rigideces del material (coeficientes de las energías cuadráticas). El orden
 /// natural del papel: las barras muy rígidas (casi inextensible → sostiene la
 /// isometría de 8.3), los paneles rígidos, los pliegues blandos.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct Material {
     pub k_stretch: f64,
     pub k_bend: f64,
@@ -683,7 +684,7 @@ pub fn max_interior_angular_defect(positions: &[Point3<f64>], cp: &CreasePattern
 // frecuencia analítica √(k/m).
 
 /// Parámetros del integrador.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct IntegratorParams {
     /// Paso de tiempo del frame.
     pub dt: f64,
@@ -1392,7 +1393,7 @@ pub fn drag_vertex(
 // una `PhysicsSession` y renderiza sus posiciones — Bevy adapta, no calcula.
 
 /// Sesión de simulación física: todo el estado necesario para avanzar el papel.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PhysicsSession {
     pub state: PhysicsState,
     pub hinges: Vec<Hinge>,
@@ -1439,8 +1440,13 @@ pub struct PhysicsSession {
     building: Option<TrajectoryBuild>,
     /// El refinado del recorrido EN SEGUNDO PLANO, si hay uno en marcha. Ver
     /// [`BandRefine`].
+    ///
+    /// `#[serde(skip)]`: el afinado en curso no viaja (es trabajo del hilo que lo hace; al
+    /// llegar la sesion a otro hilo no hay afinado en marcha).
+    #[serde(skip)]
     refining: Option<BandRefine>,
     /// Cómo terminó el último afinado. Ver [`RefinementOutcome`].
+    #[serde(skip)]
     last_refinement: Option<RefinementOutcome>,
 }
 
@@ -1592,7 +1598,7 @@ struct BandRefine {
 }
 
 /// El cálculo del recorrido A MEDIAS: por dónde va y con qué papel.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct TrajectoryBuild {
     /// Muestras que tendrá el recorrido terminado.
     samples: usize,
@@ -1651,7 +1657,7 @@ struct TrajectoryBuild {
 /// fotogramas, y la animación en bucle es ese recorrido ida y vuelta. Sin
 /// deriva, sin temblor y sin historia: la forma plegada es una propiedad del
 /// PATRÓN, no de con qué prisa moviste el ratón.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FoldTrajectory {
     /// `frames[k]` es la forma en `progress = k / samples`. Puede estar
     /// INCOMPLETO mientras se calcula; nunca vacío (el fotograma plano se

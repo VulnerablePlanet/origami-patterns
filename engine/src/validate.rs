@@ -15,6 +15,7 @@ use crate::flat_fold::{local_flat_foldability_check, FlatFoldViolation};
 use crate::fold_state::FoldFrame;
 use crate::kawasaki::{kawasaki_check, KawasakiViolation};
 use crate::maekawa::{maekawa_check, MaekawaViolation};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
 pub struct ValidationConfig {
@@ -39,7 +40,7 @@ impl Default for ValidationConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StageStatus {
     Passed,
     Failed,
@@ -50,7 +51,7 @@ pub enum StageStatus {
 
 /// Un vértice interior que deja el papel rígido: lo que hace localizable el
 /// aviso de 0 GDL en el lienzo.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RigidBlocker {
     pub vertex: VertexId,
     /// Posición en el papel sin plegar (x, y).
@@ -59,7 +60,7 @@ pub struct RigidBlocker {
     pub degree: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct ValidationReport {
     pub kawasaki: StageStatus,
     pub kawasaki_violations: Vec<KawasakiViolation>,

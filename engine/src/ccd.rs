@@ -17,6 +17,7 @@
 
 use crate::cp::{CreasePattern, VertexId};
 use nalgebra::Point3;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
 /// Resultado de una consulta CCD sobre un par de primitivas en `[0, 1]`.
@@ -32,7 +33,7 @@ pub enum CcdResult {
 }
 
 /// Parámetros del avance conservativo.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct CcdParams {
     /// Separación ABSOLUTA por debajo de la cual dos capas cuentan como en
     /// contacto. Es una LONGITUD (del orden del grosor del papel), no un ratio.
@@ -435,7 +436,7 @@ pub fn closest_segment_params(
 ///
 /// Lleva además la FORMA de los dos BVH del broad-phase, decidida aquí y usada
 /// en todos los pasos. Ver [`BvhTopology`] para por qué eso no se recalcula.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CollisionMesh {
     pub triangles: Vec<[VertexId; 3]>,
     pub edges: Vec<[VertexId; 2]>,
@@ -575,7 +576,7 @@ impl Aabb {
 /// `order`), INTERNO si `count == 0` (hijos `left`/`right`).
 ///
 /// La caja va aparte a propósito: ver [`BvhTopology`].
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 struct BvhNode {
     left: usize,
     right: usize,
@@ -624,7 +625,7 @@ const BVH_LEAF: usize = 4;
 /// se solapan más y se podan menos ramas—, pero eso solo cuesta candidatos de
 /// más que el filtro por hoja descarta igual. La corrección no depende de la
 /// forma del árbol, y el test de equivalencia contra fuerza bruta lo certifica.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct BvhTopology {
     nodes: Vec<BvhNode>,
     order: Vec<usize>,
