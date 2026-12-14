@@ -20,3 +20,7 @@ postcard = { version = "1", default-features = false, features = ["use-std"] }
 editor-core = { path = "../editor-core" }
 formats = { path = "../formats" }
 nalgebra = "0.33"
+# Solo para `tests/sequence_bench_test.rs`: lee los criterios de aceptacion (un JSON con umbrales)
+# y escribe el JSONL del banco. NUNCA entra en el cable ni en `[dependencies]` (los f64 del cable
+# van como bits con postcard; serde_json no es exacto con floats).
+serde_json = "1"
