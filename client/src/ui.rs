@@ -134,7 +134,9 @@ pub fn workspace_ui(
         &mut writer,
     );
     fold_bar(ctx, &editor_mode, &mut bar, &mut diagnosis, &mut writer);
-    status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen, &cursor, &file_status);
+    if status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen, &cursor, &file_status) {
+        writer.write(UiActionMsg(UiAction::CancelBuild));
+    }
     help_window(ctx, &mut overlay.0);
     palette_window(ctx, &mut palette, &mut writer);
     crate::generators_ui::generator_dialog(ctx, &mut generator);
@@ -702,7 +704,8 @@ fn status_bar(
     pen: &EditorPenRes,
     cursor: &EditorCursorRes,
     file_status: &crate::file_io::FileStatusRes,
-) {
+) -> bool {
+    let mut cancel_clicked = false;
     egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
         ui.horizontal(|ui| {
             ui.label(if editor_mode.0 { "Editor 2D" } else { "Visor 3D" });
@@ -757,6 +760,13 @@ fn status_bar(
                     ui.separator();
                     ui.spinner();
                     ui.label("Calculando el plegado…");
+                    // Misma accion y misma regla de visibilidad que el boton de la barra de
+                    // herramientas (`toolbar_entry`): solo existe mientras se calcula.
+                    if toolbar_entry(UiAction::CancelBuild, editor_mode.0, true).0
+                        && ui.button("Cancelar").clicked()
+                    {
+                        cancel_clicked = true;
+                    }
                 }
                 BuildFeedback::Rejected(_)
                 | BuildFeedback::EditNote(_)
@@ -780,6 +790,7 @@ fn status_bar(
                 });
         }
     });
+    cancel_clicked
 }
 
 /// Alto maximo de la fila del mensaje antes de pasar a scroll (puntos egui).
@@ -1085,6 +1096,90 @@ mod status_bar_tests {
             );
         })
         .shapes
+    }
+
+    /// Textos pintados que contienen `aguja`: su posicion.
+    fn texto_en(shapes: &[egui::epaint::ClippedShape], aguja: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, aguja: &str, out: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text().contains(aguja) => {
+                    *out = Some(t.visual_bounding_rect().center())
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, aguja, out)),
+                _ => {}
+            }
+        }
+        let mut out = None;
+        shapes.iter().for_each(|s| walk(&s.shape, aguja, &mut out));
+        out
+    }
+
+    /// Un fotograma con `feedback`; devuelve lo pintado y si se pulso «Cancelar».
+    fn fotograma_con(
+        ctx: &egui::Context,
+        feedback: BuildFeedback,
+        t: f64,
+        eventos: Vec<egui::Event>,
+    ) -> (Vec<egui::epaint::ClippedShape>, bool) {
+        let pantalla = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(ANCHO, 300.0));
+        let input = egui::RawInput {
+            screen_rect: Some(pantalla),
+            time: Some(t),
+            events: eventos,
+            ..Default::default()
+        };
+        let mut pulsado = false;
+        let out = ctx.run(input, |ctx| {
+            pulsado = status_bar(
+                ctx,
+                &InferenceStateRes::default(),
+                &EditorFeedbackRes(feedback.clone()),
+                &EditorModeRes(true),
+                &EditorPenRes(SegmentAssignment::Mountain),
+                &EditorCursorRes(None),
+                &FileStatusRes(None),
+            );
+        });
+        (out.shapes, pulsado)
+    }
+
+    /// GARANTIZA (design D3): junto a «Calculando el plegado…» de la barra de estado hay un
+    /// «Cancelar», con la MISMA regla de visibilidad que el de la barra de herramientas (solo
+    /// calculando), y pulsarlo pide la MISMA accion.
+    #[test]
+    fn the_status_bar_offers_cancel_only_while_computing_and_it_clicks() {
+        for feedback in [
+            BuildFeedback::Idle,
+            BuildFeedback::Built,
+            BuildFeedback::Warning("aviso".into()),
+            BuildFeedback::Computing,
+        ] {
+            let ctx = egui::Context::default();
+            let mut shapes = Vec::new();
+            for i in 0..3 {
+                shapes = fotograma_con(&ctx, feedback.clone(), f64::from(i) * 0.05, vec![]).0;
+            }
+            let visible = texto_en(&shapes, "Cancelar").is_some();
+            let regla =
+                toolbar_entry(UiAction::CancelBuild, true, feedback == BuildFeedback::Computing).0;
+            assert_eq!(visible, regla, "{feedback:?}");
+        }
+        let ctx = egui::Context::default();
+        let mut shapes = Vec::new();
+        for i in 0..3 {
+            shapes = fotograma_con(&ctx, BuildFeedback::Computing, f64::from(i) * 0.05, vec![]).0;
+        }
+        let pos = texto_en(&shapes, "Cancelar").expect("calculando: hay boton");
+        let boton = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        fotograma_con(&ctx, BuildFeedback::Computing, 0.2, vec![egui::Event::PointerMoved(pos)]);
+        fotograma_con(&ctx, BuildFeedback::Computing, 0.25, vec![boton(true)]);
+        let (_, pulsado) = fotograma_con(&ctx, BuildFeedback::Computing, 0.3, vec![boton(false)]);
+        assert!(pulsado, "pulsarlo pide cancelar");
     }
 
     fn reposo(ctx: &egui::Context, texto: &str) -> Vec<egui::epaint::ClippedShape> {
