@@ -1719,6 +1719,15 @@ pub enum RigidHint {
     SolveFailed,
 }
 
+/// De dónde sale lo que se sabe del plegado rígido al montar una sesión.
+#[derive(Clone, Copy)]
+enum RigidSource<'a> {
+    Hint(RigidHint),
+    Solved(&'a crate::bar_hinge::FoldTrajectory),
+    /// Los fotogramas de una sesión anterior que ya los adoptó del solver rígido.
+    Frames(&'a FoldTrajectory),
+}
+
 impl PhysicsSession {
     /// Construye la sesión en reposo (plano) desde un CP.
     pub fn from_pattern(
@@ -1787,6 +1796,36 @@ impl PhysicsSession {
         Self::folded_from_pattern_with(cp, params, material, RigidHint::Unknown)
     }
 
+    /// [`Self::folded_from_pattern`] con la trayectoria rígida que quien llama YA TIENE.
+    ///
+    /// El visor rígido guarda la salida de `bar_hinge_solve` sobre su patrón; preguntarla otra
+    /// vez es repetir la llamada más cara del programa (95,7 s con un Miura de 16×16, en el hilo
+    /// de la interfaz). Se reutiliza SOLO si es la respuesta a la misma pregunta
+    /// ([`rigid_targets_match`]) y pasa las mismas comprobaciones que la propia
+    /// ([`adopt_solved_frames`]: lado hacia arriba y que de verdad pliegue). Si los objetivos no
+    /// coinciden, se pregunta al solver como siempre.
+    pub fn folded_from_pattern_with_solved(
+        cp: &CreasePattern,
+        params: &PhysicsParams,
+        material: Material,
+        solved: &crate::bar_hinge::FoldTrajectory,
+    ) -> Result<Self, PhysicsError> {
+        Self::folded_from_pattern_source(cp, params, material, RigidSource::Solved(solved))
+    }
+
+    /// Igual que [`Self::folded_from_pattern_with_solved`] para quien tiene los fotogramas de una
+    /// sesión que YA adoptó la trayectoria rígida (F5 sobre ella): son los mismos que daría el
+    /// solver, y pasan otra vez por las mismas comprobaciones. Con el recorrido a medias o con
+    /// objetivos distintos se pregunta al solver.
+    pub fn folded_from_pattern_with_frames(
+        cp: &CreasePattern,
+        params: &PhysicsParams,
+        material: Material,
+        frames: &FoldTrajectory,
+    ) -> Result<Self, PhysicsError> {
+        Self::folded_from_pattern_source(cp, params, material, RigidSource::Frames(frames))
+    }
+
     /// [`Self::folded_from_pattern`] con lo que quien llama ya sabe del plegado
     /// rígido. Ver [`RigidHint`].
     ///
@@ -1800,6 +1839,15 @@ impl PhysicsSession {
         params: &PhysicsParams,
         material: Material,
         hint: RigidHint,
+    ) -> Result<Self, PhysicsError> {
+        Self::folded_from_pattern_source(cp, params, material, RigidSource::Hint(hint))
+    }
+
+    fn folded_from_pattern_source(
+        cp: &CreasePattern,
+        params: &PhysicsParams,
+        material: Material,
+        source: RigidSource<'_>,
     ) -> Result<Self, PhysicsError> {
         let mut session = Self::from_pattern(cp, params, material)?;
         for h in session.hinges.iter_mut() {
@@ -1820,8 +1868,26 @@ impl PhysicsSession {
         // tiene, esa es la buena y no hay nada que simular: ver
         // [`rigid_trajectory`]. Si no, se construye por física a trozos —
         // ver [`Self::begin_trajectory`] para por qué no de una vez.
-        let ya_se_sabe = hint == RigidHint::SolveFailed && rigid_targets_match(cp);
-        let rigida = if ya_se_sabe { None } else { rigid_trajectory(cp) };
+        let rigida = match source {
+            RigidSource::Hint(hint) => {
+                let ya_se_sabe = hint == RigidHint::SolveFailed && rigid_targets_match(cp);
+                if ya_se_sabe {
+                    None
+                } else {
+                    rigid_trajectory(cp)
+                }
+            }
+            RigidSource::Solved(solved) if rigid_targets_match(cp) => {
+                adopt_solved_frames(cp, solved)
+            }
+            RigidSource::Solved(_) => rigid_trajectory(cp),
+            RigidSource::Frames(t)
+                if rigid_targets_match(cp) && t.frames.len() == t.samples + 1 =>
+            {
+                adopt_positions(cp, t.frames.clone())
+            }
+            RigidSource::Frames(_) => rigid_trajectory(cp),
+        };
         match rigida {
             Some(t) => {
                 session.trajectory = Some(t);
@@ -3121,6 +3187,15 @@ fn rigid_trajectory(cp: &CreasePattern) -> Option<FoldTrajectory> {
     let traj =
         crate::bar_hinge::bar_hinge_solve(&objetivo, &crate::bar_hinge::BarHingeConfig::default())
             .ok()?;
+    adopt_solved_frames(cp, &traj)
+}
+
+/// Lo que [`rigid_trajectory`] hace con la respuesta del solver, separado para que quien YA la
+/// tiene (el visor rígido) pase por las mismas comprobaciones sin repetir la llamada.
+fn adopt_solved_frames(
+    cp: &CreasePattern,
+    traj: &crate::bar_hinge::FoldTrajectory,
+) -> Option<FoldTrajectory> {
     // Los dos módulos miden el ángulo diedro CON EL MISMO CONVENIO, y por eso
     // aquí no se toca nada por decreto. Verificado sobre un fotograma intermedio
     // de una trayectoria real —estado válido, no degenerado, con residuo de
@@ -3143,7 +3218,14 @@ fn rigid_trajectory(cp: &CreasePattern) -> Option<FoldTrajectory> {
     // El reflejo se conserva pero se ELIGE midiendo ([`better_side_up`]), así
     // que con los convenios ya de acuerdo simplemente no se aplica. Se queda
     // como red por si un CP llega con las caras devanadas al revés.
-    let mut frames: Vec<Vec<Point3<f64>>> = traj.frames.into_iter().map(|f| f.positions).collect();
+    adopt_positions(cp, traj.frames.iter().map(|f| f.positions.clone()).collect())
+}
+
+/// Las comprobaciones de [`rigid_trajectory`] sobre los fotogramas ya en posiciones.
+fn adopt_positions(
+    cp: &CreasePattern,
+    mut frames: Vec<Vec<Point3<f64>>>,
+) -> Option<FoldTrajectory> {
     // Con menos de dos fotogramas no hay recorrido que recorrer.
     if frames.len() < 2 {
         return None;
@@ -3441,6 +3523,67 @@ mod tests {
             creases: vec![],
             faces: vec![Face { vertices: vec![0, 1, 2] }, Face { vertices: vec![3, 4, 5] }],
         }
+    }
+
+    /// El Miura del fixture con los objetivos del editor (±0,99·π): la única forma en que la
+    /// trayectoria que el visor rígido ya tiene COINCIDE con la que `rigid_trajectory` pediría.
+    fn miura_con_objetivos_del_editor() -> CreasePattern {
+        let cp =
+            CreasePattern::from_json_str(include_str!("../tests/fixtures/miura_3x3.json")).unwrap();
+        let cp = rigid_targets(&cp);
+        assert!(rigid_targets_match(&cp));
+        cp
+    }
+
+    /// GARANTIZA (5.A): con la trayectoria rígida ya resuelta, la sesión sale IDÉNTICA a la que
+    /// pregunta al solver, y la usa de verdad: una trayectoria a la que le faltan fotogramas se
+    /// adopta tal cual (el solver, de preguntarse, devolvería los 121 de siempre).
+    #[test]
+    fn la_trayectoria_ya_resuelta_se_adopta_sin_preguntar_al_solver() {
+        let cp = miura_con_objetivos_del_editor();
+        let solved =
+            crate::bar_hinge::bar_hinge_solve(&cp, &crate::bar_hinge::BarHingeConfig::default())
+                .unwrap();
+        let (p, m) = (PhysicsParams::default(), Material::default());
+        let preguntando = PhysicsSession::folded_from_pattern(&cp, &p, m).unwrap();
+        let con_ella =
+            PhysicsSession::folded_from_pattern_with_solved(&cp, &p, m, &solved).unwrap();
+        let (a, b) =
+            (preguntando.trajectory.as_ref().unwrap(), con_ella.trajectory.as_ref().unwrap());
+        assert_eq!(a.samples, b.samples);
+        for (fa, fb) in a.frames.iter().zip(&b.frames) {
+            assert_eq!(fa, fb, "mismos fotogramas, bit a bit");
+        }
+        assert!(con_ella.building.is_none());
+
+        let mut recortada = solved.clone();
+        recortada.frames = solved.frames.iter().step_by(2).cloned().collect();
+        let con_menos =
+            PhysicsSession::folded_from_pattern_with_solved(&cp, &p, m, &recortada).unwrap();
+        let t = con_menos.trajectory.as_ref().unwrap();
+        assert_eq!(t.frames.len(), recortada.frames.len(), "se usó la que se pasó, no se resolvió");
+    }
+
+    /// GARANTIZA (5.A): si los objetivos del patrón NO son los del editor, la trayectoria que se
+    /// tiene responde a OTRA pregunta y no se reutiliza: se pregunta al solver como siempre.
+    #[test]
+    fn la_trayectoria_ya_resuelta_no_se_usa_si_los_objetivos_no_coinciden() {
+        let cp =
+            CreasePattern::from_json_str(include_str!("../tests/fixtures/miura_3x3.json")).unwrap();
+        assert!(!rigid_targets_match(&cp), "el fixture lleva sus propios objetivos");
+        let solved =
+            crate::bar_hinge::bar_hinge_solve(&cp, &crate::bar_hinge::BarHingeConfig::default())
+                .unwrap();
+        let mut recortada = solved.clone();
+        recortada.frames = solved.frames.iter().step_by(2).cloned().collect();
+        let (p, m) = (PhysicsParams::default(), Material::default());
+        let s = PhysicsSession::folded_from_pattern_with_solved(&cp, &p, m, &recortada).unwrap();
+        let esperado = PhysicsSession::folded_from_pattern(&cp, &p, m).unwrap();
+        assert_eq!(
+            s.trajectory.as_ref().map(|t| t.frames.len()),
+            esperado.trajectory.as_ref().map(|t| t.frames.len()),
+            "se resolvió de nuevo"
+        );
     }
 
     /// GARANTIZA: `refinement_status` cuenta lo que el afinado lleva hecho
