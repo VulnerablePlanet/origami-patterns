@@ -118,6 +118,18 @@ Así ningún patrón que hoy pliega puede pasar a rechazado: el veredicto se dec
 
 Causas nuevas, al final del enum: `BorderFan` y `BorderStrip`, con texto propio. Reutilizar `local_class` daría «deben diferir en 2», que en el borde es falso.
 
+### D5. Solver rígido rápido en patrones grandes (añadida tras la medida 2.0)
+
+**Medido:** en Hu Tao, GM16, Bookman, el dragón y el 6×6 el coste es la QR densa con pivotes de cada paso de Newton, no la SVD de reserva. J tiene rango completo y 0,2 % de no nulos (Hu Tao).
+
+**Decisión:** con `p >= 300` pliegues, la proyección de la semilla y el rango usan Cholesky dispersa con refinamiento, SOLO si certifica rango de columna completo. Si no lo certifica, el paso de hoy. Por debajo de 300, el código de hoy sin tocar: el 2×2_IDSC cambia de GDL con 1e-15 de ruido. La rama, el núcleo de 1 GDL y la continuación no cambian.
+
+**Tope:** si la ruta rápida no certifica y `p > 1500`, el solver no entra en el álgebra densa (horas y gigas en los 12×12) y devuelve un error propio, «demasiado grande para comprobarlo». No es «0 GDL»: el informe no puede afirmar que el papel es rígido. Ningún patrón medido que hoy termina queda por encima (Hu Tao tiene 1432).
+
+**Evidencia:** 556 casos, 453 de 1 GDL: 554 iguales, 2 distintos (Miura de libro 4×4, en la continuación, misma conductora y GDL) y ningún cambio de GDL. El control con 1e-15 de ruido da 11 distintos. Hu Tao 271 s → 0,4 s; GM16 23 s → 2,2 s; 15×15 → 3,4 s.
+
+**Descartado:** QR dispersa de faer 0.24.4 (PANIC en el 12×12_PC, y en wasm tumba la app); COD (cambia GDL); SVD densa de faer (no gana); quitar el núcleo de J (cambia GDL).
+
 ## Contratos
 
 ```rust
