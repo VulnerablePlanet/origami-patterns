@@ -6,7 +6,8 @@
 //! futuro.
 
 use crate::bar_hinge::{
-    bar_hinge_solve, rigid_blocking_vertices, BarHingeConfig, FoldTrajectory, RigidFoldError,
+    rigid_blocking_vertices, solve_core, BarHingeConfig, FoldTrajectory, Go, RigidFoldError,
+    SolverRoute,
 };
 use crate::collision::{moller_intersect, IntersectResult, Triangle3};
 use crate::cp::{CreasePattern, Face, VertexId};
@@ -146,6 +147,24 @@ pub struct Validated {
 /// error para saber que por el camino rígido no hay nada que buscar. Tirarla
 /// obligaba a calcularla otra vez.
 pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Validated {
+    validate_core(cp, config, &Go::always())
+}
+
+/// [`validate_and_solve`] con un gancho de cancelación: `keep_going` se consulta en cada pieza
+/// cara del solver rígido (ver [`crate::bar_hinge::bar_hinge_solve_with`]) y antes de cada
+/// fotograma de Möller. Si dice `false`, devuelve `None` en cuanto acaba la pieza en curso. Con
+/// `|| true` da EXACTAMENTE lo de [`validate_and_solve`].
+pub fn validate_and_solve_with(
+    cp: &CreasePattern,
+    config: &ValidationConfig,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<Validated> {
+    let go = Go::new(keep_going);
+    let validated = validate_core(cp, config, &go);
+    (!go.cancelled()).then_some(validated)
+}
+
+fn validate_core(cp: &CreasePattern, config: &ValidationConfig, go: &Go) -> Validated {
     // Etapa 1: Kawasaki (Warning o fallo duro según `strict_flat_foldability`,
     // igual que Maekawa y por la MISMA razón).
     //
@@ -254,7 +273,7 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
     // patrón con varios grados de libertad no tiene una forma plegada, tiene una
     // familia, y presentarla como «la» trayectoria sería exactamente la mentira
     // que esta etapa existe para evitar.
-    let resultado = bar_hinge_solve(cp, &config.bar_hinge);
+    let resultado = solve_core(cp, &config.bar_hinge, SolverRoute::Auto, go);
     // El GDL medido se guarda en el informe para que el rechazo pueda NOMBRAR
     // la causa; ver el doc de `ValidationReport::rigid_dof`.
     let dof = match &resultado {
@@ -287,10 +306,13 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
 
     // Etapa 5: Möller sobre cada frame de la trayectoria (las colisiones
     // intermedias invalidan aunque el estado final sea limpio). Fallo duro.
+    //
+    // Un fotograma es una pieza cara en un patrón grande (todos los pares de caras): el gancho de
+    // cancelación se consulta antes de cada uno y, dentro, antes de cada cara.
     let penetration = trajectory
         .frames
         .iter()
-        .any(|frame| frame_has_penetration(cp, frame, config.collision_epsilon));
+        .any(|frame| go.ok() && frame_has_penetration(cp, frame, config.collision_epsilon, go));
     let collision_free = if penetration { StageStatus::Failed } else { StageStatus::Passed };
 
     // Un Warning de Maekawa o de plano-plegabilidad local NO invalida
@@ -336,9 +358,13 @@ fn blockers_of(cp: &CreasePattern) -> Vec<RigidBlocker> {
 /// tienen contacto legítimo (bisagra o esquina común) y se excluyen del test;
 /// entre ellas Möller reportaría `Touching` (legal), pero excluirlas aguas
 /// arriba evita falsos positivos numéricos en la propia bisagra.
-fn frame_has_penetration(cp: &CreasePattern, frame: &FoldFrame, epsilon: f64) -> bool {
+fn frame_has_penetration(cp: &CreasePattern, frame: &FoldFrame, epsilon: f64, go: &Go) -> bool {
     let triangulations: Vec<Vec<[VertexId; 3]>> = cp.faces.iter().map(fan_triangulate).collect();
     for i in 0..cp.faces.len() {
+        if !go.ok() {
+            // Cancelado: el resultado se tira, no importa lo que devuelva.
+            return false;
+        }
         for j in (i + 1)..cp.faces.len() {
             if faces_share_vertex(&cp.faces[i], &cp.faces[j]) {
                 continue;

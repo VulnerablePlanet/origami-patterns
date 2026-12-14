@@ -195,7 +195,14 @@ fn reparto_del_coste() {
         );
         if p - rank > 1 {
             let t = Instant::now();
-            let r = multi_dof_trajectory(&cp, &interior, &fold, cp.creases.len(), &config);
+            let r = multi_dof_trajectory(
+                &cp,
+                &interior,
+                &fold,
+                cp.creases.len(),
+                &config,
+                &Go::always(),
+            );
             println!(
                 "## {nombre}: multi_dof {:.1} ms -> {}",
                 ms(t),
@@ -855,7 +862,7 @@ fn resuelve(cp: &CreasePattern, metodo: Metodo) -> Salida {
     }
     if s.gdl > 1 {
         let t = Instant::now();
-        s.res = multi_dof_trajectory(cp, &interior, &fold, n_creases, &config);
+        s.res = multi_dof_trajectory(cp, &interior, &fold, n_creases, &config, &Go::always());
         s.t_cont = ms(t);
         if s.res.is_none() {
             s.error = format!("NotSingleDof {}", s.gdl);
@@ -871,7 +878,9 @@ fn resuelve(cp: &CreasePattern, metodo: Metodo) -> Salida {
     let t = Instant::now();
     let signo = |c: usize| branch_sign(cp.creases[c].target_fold_angle);
     let deseo: Vec<f64> = fold.iter().map(|&c| signo(c)).collect();
-    if let Some(v) = second_order_branch(cp, &interior, &fold, &vec![0.0; n_creases], &deseo) {
+    if let Some(v) =
+        second_order_branch(cp, &interior, &fold, &vec![0.0; n_creases], &deseo, &Go::always())
+    {
         for (idx, &c) in fold.iter().enumerate() {
             kernel[c] = v[idx];
         }
@@ -901,7 +910,7 @@ fn resuelve(cp: &CreasePattern, metodo: Metodo) -> Salida {
             fa[c] *= 1.0 + if i % 2 == 0 { 1e-15 } else { -1e-15 };
         }
     }
-    if let Some(r) = backward_trajectory(cp, &interior, &fold, n_creases, &config) {
+    if let Some(r) = backward_trajectory(cp, &interior, &fold, n_creases, &config, &Go::always()) {
         s.res = Some(r);
         s.t_cont = ms(t);
         return s;
@@ -972,9 +981,9 @@ fn a_pi(cp: &CreasePattern, fraccion: f64) -> CreasePattern {
     cp
 }
 
-#[test]
-#[ignore = "medición: lee ORIGAMI_BENCH_CORPUS"]
-fn prototipos_frente_a_hoy() {
+/// Los casos de la comparación: el corpus (con los generadores y los Miura de libro además a ±π
+/// y a 0,99π), los fixtures del motor y el dataset 200×2.
+fn casos_de_comparacion() -> Vec<(String, CreasePattern)> {
     let mut casos: Vec<(String, CreasePattern)> = vec![];
     for Patron { nombre, cp } in corpus() {
         if nombre.starts_with("gen_") || nombre.starts_with("libro_") {
@@ -1003,6 +1012,13 @@ fn prototipos_frente_a_hoy() {
             casos.push((format!("datos_{i}"), cp));
         }
     }
+    casos
+}
+
+#[test]
+#[ignore = "medición: lee ORIGAMI_BENCH_CORPUS"]
+fn prototipos_frente_a_hoy() {
+    let casos = casos_de_comparacion();
     let metodos = [
         Metodo::RefRuido,
         Metodo::Disperso,
@@ -1109,6 +1125,209 @@ fn el_mismo_paso_por_cada_algebra() {
         println!(
             "PASO {nombre}: {pasos} pasos | QR {:.0e} sin garantía {:.0e} | Cholesky {:.0e} sin {:.0e} | núcleo {:.0e} sin {:.0e} | SVD faer {:.0e}",
             peor[0][0], peor[0][1], peor[1][0], peor[1][1], peor[2][0], peor[2][1], peor[3][0]
+        );
+    }
+}
+
+/// 2.0c: EL SOLVER DE PRODUCCIÓN (`SolverRoute::Auto`) frente al de hoy.
+///
+/// Compara cada caso del corpus con `resuelve(Metodo::Ref)` (copia del solver anterior, comprobada
+/// bit a bit contra él) y, además, con la ruta `Dense` del propio `bar_hinge_solve_route`, que es
+/// la que quedó alcanzable. Con `ORIGAMI_BENCH_HASTA_RANGO=1` se compara solo hasta el rango
+/// (GDL y núcleo), que es lo único que cambia la ruta rápida y es lo que se puede medir en los
+/// patrones donde el solver anterior no acaba. `ORIGAMI_BENCH_MAX=n` filtra por tamaño y
+/// `ORIGAMI_BENCH_FORZAR=1` baja a 0 el umbral de la ruta rápida.
+#[test]
+#[ignore = "medición: lee ORIGAMI_BENCH_CORPUS"]
+fn produccion_frente_a_hoy() {
+    let hasta_rango = std::env::var_os("ORIGAMI_BENCH_HASTA_RANGO").is_some();
+    // `ORIGAMI_BENCH_FORZAR=1`: la ruta rápida desde 0 pliegues, para medirla en los patrones
+    // pequeños (con el umbral de producción, 300, no entra en ninguno de los 556 casos).
+    let forzar = std::env::var_os("ORIGAMI_BENCH_FORZAR").is_some();
+    let config = BarHingeConfig {
+        fast_min_folds: if forzar { 0 } else { 300 },
+        ..BarHingeConfig::default()
+    };
+    let mut tot = [0usize; 2];
+    let (mut cert_total, mut cert_casos) = (0, 0);
+    let mut dif_dof = 0;
+    let mut hay_dense = 0;
+    for (nombre, cp) in casos_de_comparacion() {
+        let t0 = Instant::now();
+        let r = resuelve(&cp, Metodo::Ref);
+        let t_ref = ms(t0);
+        let interior: Vec<VertexId> = cp.interior_vertices().collect();
+        let fold = pliegues(&cp);
+        if hasta_rango {
+            if fold.is_empty() {
+                continue;
+            }
+            let t1 = Instant::now();
+            let rango = project_seed_and_rank(
+                &cp,
+                &interior,
+                &fold,
+                &config,
+                SolverRoute::Auto,
+                &Go::always(),
+                semilla_cruda(&cp, &fold),
+            );
+            let t_prod = ms(t1);
+            let (igual, txt) = match rango {
+                Ok(s) => {
+                    let nucleo = match (&s.kernel, r.res.as_ref().and_then(|c| c.first())) {
+                        (Some(k), Some(c)) => {
+                            let kr: Vec<f64> = fold.iter().map(|&i| c[i]).collect();
+                            let a = dif(&kr, k);
+                            let b =
+                                kr.iter().zip(k).map(|(x, y)| (x + y).abs()).fold(0.0, f64::max);
+                            a.min(b)
+                        }
+                        _ => 0.0,
+                    };
+                    (
+                        s.dof == r.gdl && nucleo < 1e-6,
+                        format!("gdl {}/{} nucleo={nucleo:.1e}", r.gdl, s.dof),
+                    )
+                }
+                Err(e) => (false, format!("error {e}")),
+            };
+            println!(
+                "PROD {} {nombre}: {txt} | ref {t_ref:.0} ms prod {t_prod:.0} ms",
+                if igual { "IGUAL" } else { "DISTINTO" }
+            );
+            tot[!igual as usize] += 1;
+            continue;
+        }
+        let cert0 = sparse_route::certificados();
+        let t1 = Instant::now();
+        let prod = bar_hinge_solve_route(&cp, &config, SolverRoute::Auto);
+        let cert = sparse_route::certificados() - cert0;
+        cert_total += cert;
+        cert_casos += (cert > 0) as usize;
+        let t_prod = ms(t1);
+        let t2 = Instant::now();
+        let dense = bar_hinge_solve_route(&cp, &BarHingeConfig::default(), SolverRoute::Dense);
+        let t_dense = ms(t2);
+        // La ruta alcanzable «Dense» es EL solver de siempre: bit a bit con la copia.
+        if let (Ok(d), Some(c)) = (&dense, &r.res) {
+            assert!(d.frames.iter().zip(c).all(|(f, a)| &f.state.fold_angles == a), "{nombre}");
+            hay_dense += 1;
+        }
+        let (ok, dof, error) = match &prod {
+            Ok(t) => (true, t.dof, String::new()),
+            Err(RigidFoldError::NotSingleDof { detected }) => {
+                (false, *detected, format!("NotSingleDof {detected}"))
+            }
+            Err(RigidFoldError::NoFoldCreases) => (false, 0, "NoFoldCreases".into()),
+            Err(RigidFoldError::LoopClosureDiverged { step, .. }) => {
+                (false, 1, format!("LoopClosureDiverged paso {step}"))
+            }
+            Err(e) => (false, 0, format!("{e}")),
+        };
+        let dtray = match (&prod, &r.res) {
+            (Ok(t), Some(c)) => t
+                .frames
+                .iter()
+                .zip(c)
+                .map(|(f, a)| dif(&f.state.fold_angles, a))
+                .fold(0.0, f64::max),
+            _ => 0.0,
+        };
+        let mismo_veredicto = ok == r.res.is_some() && (ok || error == r.error);
+        let mismo_dof = !ok || dof == r.gdl;
+        let igual = mismo_veredicto && mismo_dof && dtray < 1e-6;
+        dif_dof += (!mismo_dof || !mismo_veredicto) as usize;
+        println!(
+            "PROD {} {nombre}: ok {}/{} gdl {}/{} err [{}]/[{}] dtray={dtray:.1e} cert={cert} | ref {t_ref:.0} dense {t_dense:.0} prod {t_prod:.0} ms",
+            if igual { "IGUAL" } else { "DISTINTO" },
+            r.res.is_some(), ok, r.gdl, dof, r.error, error
+        );
+        tot[!igual as usize] += 1;
+    }
+    println!(
+        "PROD TOTAL iguales={} distintos={} cambios de veredicto/GDL={dif_dof} dense bit a bit={hay_dense} | la ruta rápida certificó en {cert_casos} casos ({cert_total} veces)",
+        tot[0], tot[1]
+    );
+}
+
+/// 2.0c: tiempos de extremo a extremo de la validación (`validate_and_solve`) con la ruta de
+/// producción y, con `ORIGAMI_BENCH_DENSO=1`, también con la de siempre (`Dense`: en Hu Tao son
+/// unos 4,5 min y en los tableros de 12×12 no acaba, así que se filtra con `ORIGAMI_BENCH_SOLO`).
+#[test]
+#[ignore = "medición: lee ORIGAMI_BENCH_CORPUS"]
+fn tiempos_de_la_validacion() {
+    let denso = std::env::var_os("ORIGAMI_BENCH_DENSO").is_some();
+    for Patron { nombre, cp } in corpus() {
+        let veredicto = |r: &Option<Result<FoldTrajectory, RigidFoldError>>| match r {
+            Some(Ok(t)) => format!("Ok dof={}", t.dof),
+            Some(Err(e)) => format!("Err {}", e.to_string().chars().take(60).collect::<String>()),
+            None => "sin solver".into(),
+        };
+        let t = Instant::now();
+        let v =
+            crate::validate::validate_and_solve(&cp, &crate::validate::ValidationConfig::default());
+        println!(
+            "TIEMPO {nombre} ({} pliegues): producción {:.0} ms -> {} dof={:?} too_large={}",
+            pliegues(&cp).len(),
+            ms(t),
+            veredicto(&v.rigid),
+            v.report.rigid_dof,
+            v.report.rigid_too_large
+        );
+        if denso {
+            let t = Instant::now();
+            let r = bar_hinge_solve_route(&cp, &BarHingeConfig::default(), SolverRoute::Dense);
+            println!(
+                "TIEMPO {nombre}: siempre (solo el solver) {:.0} ms -> {}",
+                ms(t),
+                veredicto(&Some(r))
+            );
+        }
+    }
+}
+
+/// 2.1: el retraso del botón «Cancelar» = el mayor intervalo entre dos consultas de `keep_going`
+/// durante la validación entera (`validate_and_solve_with`: solver y Möller).
+///
+/// `ORIGAMI_BENCH_SOLO=a,b` elige los patrones del corpus.
+#[test]
+#[ignore = "medición: lee ORIGAMI_BENCH_CORPUS"]
+fn intervalo_entre_consultas_de_cancelacion() {
+    for Patron { nombre, cp } in corpus() {
+        let ultima = std::cell::Cell::new(Instant::now());
+        let (n, peor, donde) = (
+            std::cell::Cell::new(0usize),
+            std::cell::Cell::new(0.0_f64),
+            std::cell::Cell::new(0usize),
+        );
+        let t = Instant::now();
+        let r = crate::validate::validate_and_solve_with(
+            &cp,
+            &crate::validate::ValidationConfig::default(),
+            &|| {
+                let ahora = Instant::now();
+                let gap = (ahora - ultima.get()).as_secs_f64() * 1000.0;
+                if gap > peor.get() {
+                    peor.set(gap);
+                    donde.set(n.get());
+                }
+                n.set(n.get() + 1);
+                ultima.set(ahora);
+                true
+            },
+        );
+        // Lo que queda entre la última consulta y el final también cuenta.
+        let cola = ultima.get().elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "GAP {nombre} ({} pliegues): total {:.0} ms, {} consultas, mayor intervalo {:.1} ms (en la consulta {}), cola {:.1} ms, veredicto {}",
+            pliegues(&cp).len(),
+            ms(t),
+            n.get(),
+            peor.get(),
+            donde.get(),
+            cola,
+            r.map_or("cancelado".into(), |v| format!("dof={:?}", v.report.rigid_dof)),
         );
     }
 }

@@ -36,6 +36,18 @@ use faer::sparse::{SparseColMat, Triplet};
 thread_local! {
     static USOS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static DENSOS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CERTIFICADOS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Cuántas veces la ruta rápida CERTIFICÓ y respondió (solo pruebas y bancos).
+#[cfg(test)]
+pub(super) fn certificados() -> usize {
+    CERTIFICADOS.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn cuenta_certificado() {
+    CERTIFICADOS.with(|c| c.set(c.get() + 1));
 }
 
 /// Cuántas veces se formó el Jacobiano DENSO de la semilla o del rango (solo pruebas).
@@ -211,6 +223,8 @@ impl FastRoute {
                 d[c] = x[i];
             }
         }
+        #[cfg(test)]
+        cuenta_certificado();
         Some(d)
     }
 }
@@ -243,6 +257,8 @@ impl FastRoute {
             }
             total += n.saturating_sub(m);
         }
+        #[cfg(test)]
+        cuenta_certificado();
         Some(total)
     }
 }
@@ -527,6 +543,13 @@ mod tests {
         assert_eq!(usos(), 0, "ni el paso ni el rango pasan por la ruta rápida");
         assert_eq!(huella(&hoy), huella(&auto), "bit a bit el solver de hoy");
         assert!(auto.is_ok());
+        // El umbral es de la configuración (los bancos lo bajan para medir la ruta en patrones
+        // pequeños): con 0, hasta el 4×4 pasa por la ruta rápida.
+        reinicia_usos();
+        let baja = BarHingeConfig { fast_min_folds: 0, ..BarHingeConfig::default() };
+        let _ = bar_hinge_solve_route(&cp, &baja, SolverRoute::Auto);
+        assert!(usos() > 0, "con fast_min_folds = 0 entra aunque sea pequeño");
+        reinicia_usos();
         // Con 300 o más, sí.
         let grande = miura_rigido(14, 14);
         assert!(pliegues(&grande).len() >= FAST_MIN_FOLDS);
@@ -537,8 +560,16 @@ mod tests {
     fn semilla_y_rango(cp: &CreasePattern, ruta: SolverRoute) -> SeedRank {
         let interior: Vec<VertexId> = cp.interior_vertices().collect();
         let fold = pliegues(cp);
-        project_seed_and_rank(cp, &interior, &fold, &BarHingeConfig::default(), ruta, semilla(cp))
-            .expect("el rango se mide")
+        project_seed_and_rank(
+            cp,
+            &interior,
+            &fold,
+            &BarHingeConfig::default(),
+            ruta,
+            &Go::always(),
+            semilla(cp),
+        )
+        .expect("el rango se mide")
     }
 
     #[test]
