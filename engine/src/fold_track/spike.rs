@@ -377,3 +377,10 @@ pub(super) fn calendar(
             .collect(),
     )
 }
+
+/// Una fase de la pista entera, con el reloj de pared desde la primera llamada.
+pub(super) fn phase(fields: &str) {
+    static T0: OnceLock<std::time::Instant> = OnceLock::new();
+    let t = T0.get_or_init(std::time::Instant::now).elapsed().as_secs_f64();
+    log(&format!("{{{fields},\"fase\":true,\"reloj\":{t:.2}}}"));
+}

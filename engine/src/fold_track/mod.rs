@@ -749,6 +749,7 @@ impl FoldTrackJob {
     }
 
     fn begin_unfold(&mut self, mesh: SimMesh) {
+        spike::phase(&format!(r#""ev":"figura_y_malla","nodos":{}"#, mesh.paper.len()));
         let mesh = Arc::new(mesh);
         let model = Model::new(Arc::clone(&mesh), Params::default());
         let sky = Skyline::new(mesh.paper.len(), &model.adjacency());

@@ -1423,6 +1423,7 @@ impl FoldTrackJob {
 
     /// Arranca el modo por etapas (si el job conoce las capas de la figura).
     pub(super) fn begin_staged(&mut self) -> bool {
+        spike::phase(&format!(r#""ev":"fin_una_etapa","units":{}"#, self.units));
         let Some(layers) = self.layers.take() else { return false };
         let (cp, fig) = &*layers;
         let cap = self.params.staged_cap.unwrap_or(DEFAULT_STAGED_CAP);
@@ -1541,6 +1542,13 @@ impl FoldTrackJob {
     }
 
     fn milestones_done(&mut self, chain: MilestoneChain) {
+        spike::phase(&format!(
+            r#""ev":"hitos","units":{},"hitos":{},"realizaciones":{},"parada":{}"#,
+            self.units,
+            chain.milestones.len(),
+            chain.realizations,
+            matches!(chain.end, ChainEnd::Stopped { .. })
+        ));
         if let ChainEnd::Stopped { folded, .. } = &chain.end {
             let creases: Vec<u32> = folded.iter().map(|&c| c as u32).collect();
             let run = self.staged.as_mut().expect("modo por etapas");
