@@ -346,6 +346,9 @@ fn estructura_del_jacobiano() {
             continue;
         }
         let t = Instant::now();
+        let (_, s) = nucleo(3 * interior.len(), &cols, 32);
+        let menores: Vec<String> = s.iter().take(12).map(|s| format!("{s:.1e}")).collect();
+        println!("EST   σ menores en la semilla cruda: {}", menores.join(" "));
         let a = gram_desplazado(3 * interior.len(), &cols, RANK_TOL * RANK_TOL);
         let tg = ms(t);
         let t = Instant::now();
@@ -370,11 +373,18 @@ enum Metodo {
     /// de hoy, no del prototipo.
     RefRuido,
     /// QR dispersa por componentes; donde no hay garantía, `least_squares_step` de hoy.
+    /// OJO: la QR supernodal de faer 0.24.4 hace PANIC al resolver con algún tablero de 12×12.
     Disperso,
+    /// Cholesky dispersa de `JᵀJ` con refinamiento, por componentes; donde no hay garantía,
+    /// `least_squares_step` de hoy.
+    Cholesky,
     /// SVD densa de faer en el paso y autovalores de faer en el Gram.
     FaerSvd,
-    /// QR dispersa; donde no hay garantía, descomposición ortogonal completa (faer).
+    /// Como `Cholesky`, pero sin garantía usa la descomposición ortogonal completa (faer).
     DispersoCod,
+    /// Como `Cholesky`, pero sin garantía, mínima norma DISPERSA quitando el núcleo (lo mismo
+    /// que la ortogonal completa, sin formar ninguna matriz densa).
+    DispersoNucleo,
 }
 
 /// Un bloque conexo de J: sus vértices y sus variables (índices en `vars`).
@@ -467,12 +477,20 @@ impl<'a> Algebra<'a> {
                 .iter()
                 .flat_map(|&v| [g[3 * v], g[3 * v + 1], g[3 * v + 2]])
                 .collect();
-            let x = self.qr_dispersa(b, &local, &gl).unwrap_or_else(|| {
+            let rapido = match metodo {
+                Metodo::Disperso => self.qr_dispersa(b, &local, &gl),
+                _ if gl.len() < local.len() => ancha_dispersa(&local, &gl),
+                _ => alta_dispersa(&local, &gl),
+            };
+            let x = rapido.unwrap_or_else(|| {
                 self.densos += 1;
+                if metodo == Metodo::DispersoNucleo && local.len() > NUCLEO_MIN {
+                    return paso_sin_nucleo(gl.len(), &local, &gl);
+                }
                 let j = densa(gl.len(), &local);
                 let g = DVector::from_vec(gl.clone());
                 match metodo {
-                    Metodo::DispersoCod => paso_cod(&j, &g),
+                    Metodo::DispersoCod | Metodo::DispersoNucleo => paso_cod(&j, &g),
                     _ => least_squares_step(&j, &g).as_slice().to_vec(),
                 }
             });
@@ -500,6 +518,16 @@ impl<'a> Algebra<'a> {
                 let a = gram_desplazado(n, &traspuesta(m, &local), RANK_TOL * RANK_TOL);
                 if a.sp_cholesky(faer::Side::Lower).is_ok() {
                     return n - m;
+                }
+            }
+            if n > NUCLEO_MIN {
+                let mut k = 32;
+                while k < n {
+                    let (_, s) = nucleo(m, &local, k);
+                    if s[k - 1] > RANK_TOL {
+                        return s.iter().filter(|s| **s <= RANK_TOL).count();
+                    }
+                    k *= 4;
                 }
             }
             let j = a_faer(&densa(m, &local));
@@ -542,6 +570,100 @@ fn ancha_dispersa(cols: &[Vec<(usize, f64)>], g: &[f64]) -> Option<Vec<f64>> {
         }
     }
     x.iter().all(|v| v.is_finite()).then_some(x)
+}
+
+/// Por debajo de este número de variables el bloque se resuelve en denso.
+const NUCLEO_MIN: usize = 300;
+const REGULAR: f64 = 1e-9;
+
+/// `J·V`, con `J` por columnas.
+fn por_j(m: usize, cols: &[Vec<(usize, f64)>], v: &faer::Mat<f64>) -> faer::Mat<f64> {
+    let mut w = faer::Mat::zeros(m, v.ncols());
+    for (c, col) in cols.iter().enumerate() {
+        for &(r, x) in col {
+            for k in 0..v.ncols() {
+                w[(r, k)] += x * v[(c, k)];
+            }
+        }
+    }
+    w
+}
+
+/// Los `k` menores valores singulares (ascendentes) y sus vectores, por iteración inversa en
+/// bloque sobre `JᵀJ + δI` (Cholesky dispersa).
+fn nucleo(m: usize, cols: &[Vec<(usize, f64)>], k: usize) -> (faer::Mat<f64>, Vec<f64>) {
+    use faer::linalg::solvers::Solve;
+    let ch = gram_desplazado(m, cols, -REGULAR).sp_cholesky(faer::Side::Lower).unwrap();
+    let mut x = 0x9E3779B97F4A7C15u64;
+    let mut v = faer::Mat::from_fn(cols.len(), k, |_, _| {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (x >> 11) as f64 / (1u64 << 53) as f64 * 2.0 - 1.0
+    });
+    for _ in 0..8 {
+        v = ch.solve(&v).qr().compute_thin_Q();
+    }
+    let svd = por_j(m, cols, &v).thin_svd().unwrap();
+    let s = svd.S().column_vector();
+    let sv: Vec<f64> = (0..k).map(|i| s[k - 1 - i]).collect();
+    let v = &v * faer::Mat::from_fn(k, k, |r, c| svd.V()[(r, k - 1 - c)]);
+    (v, sv)
+}
+
+/// Mínima norma dispersa con J deficiente: `(JᵀJ + δI)` refinado, y fuera el núcleo.
+fn paso_sin_nucleo(m: usize, cols: &[Vec<(usize, f64)>], g: &[f64]) -> Vec<f64> {
+    use faer::linalg::solvers::Solve;
+    let n = cols.len();
+    let (v, s) = nucleo(m, cols, 32);
+    let k = s.iter().filter(|s| **s <= QR_FULL_RANK_TOL).count();
+    let ch = gram_desplazado(m, cols, -REGULAR).sp_cholesky(faer::Side::Lower).unwrap();
+    let mut x = faer::Mat::<f64>::zeros(n, 1);
+    for _ in 0..5 {
+        let jx = por_j(m, cols, &x);
+        let b = faer::Mat::from_fn(n, 1, |c, _| {
+            -cols[c].iter().map(|&(r, a)| a * (g[r] + jx[(r, 0)])).sum::<f64>()
+        });
+        x += ch.solve(&b);
+        for i in 0..k {
+            let d: f64 = (0..n).map(|r| v[(r, i)] * x[(r, 0)]).sum();
+            for r in 0..n {
+                x[(r, 0)] -= d * v[(r, i)];
+            }
+        }
+    }
+    (0..n).map(|r| x[(r, 0)]).collect()
+}
+
+/// Mínimos cuadrados con J ALTA: ecuaciones normales dispersas y refinamiento con el residuo en
+/// J (Björck). Solo si `σ_min(J) > RANK_TOL`, certificado con la Cholesky desplazada.
+fn alta_dispersa(cols: &[Vec<(usize, f64)>], g: &[f64]) -> Option<Vec<f64>> {
+    use faer::linalg::solvers::Solve;
+    let (m, n) = (g.len(), cols.len());
+    gram_desplazado(m, cols, RANK_TOL * RANK_TOL).sp_cholesky(faer::Side::Lower).ok()?;
+    let ch = gram_desplazado(m, cols, 0.0).sp_cholesky(faer::Side::Lower).ok()?;
+    let mut x = vec![0.0; n];
+    for _ in 0..6 {
+        let mut r = g.to_vec();
+        for (c, col) in cols.iter().enumerate() {
+            for &(f, v) in col {
+                r[f] += v * x[c];
+            }
+        }
+        let b = faer::Mat::from_fn(n, 1, |c, _| cols[c].iter().map(|&(f, v)| v * r[f]).sum());
+        let d = ch.solve(&b);
+        let (mut nd, mut nx) = (0.0, 0.0);
+        for c in 0..n {
+            x[c] -= d[(c, 0)];
+            nd += d[(c, 0)] * d[(c, 0)];
+            nx += x[c] * x[c];
+        }
+        if !f64::is_finite(nx) {
+            return None;
+        }
+        if nd <= 1e-24 * nx {
+            return Some(x);
+        }
+    }
+    None
 }
 
 fn densa(m: usize, cols: &[Vec<(usize, f64)>]) -> DMatrix<f64> {
@@ -630,7 +752,10 @@ fn resuelve(cp: &CreasePattern, metodo: Metodo) -> Salida {
         s.error = "NoFoldCreases".into();
         return s;
     }
-    let es_disp = matches!(metodo, Metodo::Disperso | Metodo::DispersoCod);
+    let es_disp = matches!(
+        metodo,
+        Metodo::Disperso | Metodo::Cholesky | Metodo::DispersoCod | Metodo::DispersoNucleo
+    );
     let topo = Topo::new(cp, &interior);
     let mut alg = Algebra::new(&topo, &fold);
     let denso = |fa: &[f64], vars: &[usize], g: &DVector<f64>| -> Vec<f64> {
@@ -853,8 +978,15 @@ fn prototipos_frente_a_hoy() {
             casos.push((format!("datos_{i}"), cp));
         }
     }
-    let metodos = [Metodo::RefRuido, Metodo::Disperso, Metodo::FaerSvd, Metodo::DispersoCod];
-    let mut cuenta = [[0usize; 2]; 4];
+    let metodos = [
+        Metodo::RefRuido,
+        Metodo::Disperso,
+        Metodo::Cholesky,
+        Metodo::FaerSvd,
+        Metodo::DispersoCod,
+        Metodo::DispersoNucleo,
+    ];
+    let mut cuenta = [[0usize; 2]; 6];
     let mut pliegan = 0;
     for (nombre, cp) in &casos {
         let r = resuelve(cp, Metodo::Ref);
@@ -888,9 +1020,13 @@ fn prototipos_frente_a_hoy() {
 #[test]
 #[ignore = "medición: lee ORIGAMI_BENCH_CORPUS"]
 fn solo_el_prototipo_disperso() {
+    let metodo = match std::env::var_os("ORIGAMI_BENCH_NUCLEO") {
+        Some(_) => Metodo::DispersoNucleo,
+        None => Metodo::Cholesky,
+    };
     for Patron { nombre, cp } in corpus() {
         let t = Instant::now();
-        let s = resuelve(&cp, Metodo::Disperso);
+        let s = resuelve(&cp, metodo);
         let (m, p) = (3 * cp.interior_vertices().count(), pliegues(&cp).len());
         println!(
             "SOLO {nombre}: J {m}x{p} (densa {:.0} MB, Gram {:.0} MB) it={} cruda={} colapso={:?} densos={} gdl={} err=[{}] newton={:.0} rango={:.0} cont={:.0} total={:.0} ms",
