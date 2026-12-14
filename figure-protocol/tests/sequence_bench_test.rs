@@ -79,8 +79,7 @@ struct Finding {
 impl Finding {
     fn judge(goal: Goal, measured: f64, target: f64, ok: bool) -> Self {
         let status = if ok { Status::Met } else { Status::Unmet };
-        let cause =
-            if ok { String::new() } else { CAUSA_SIN_IDENTIFICAR.to_string() };
+        let cause = if ok { String::new() } else { CAUSA_SIN_IDENTIFICAR.to_string() };
         Finding { goal, measured, target, status, cause, solutions: Vec::new() }
     }
 }
