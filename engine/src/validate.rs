@@ -60,7 +60,7 @@ pub struct RigidBlocker {
     pub degree: usize,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ValidationReport {
     pub kawasaki: StageStatus,
     pub kawasaki_violations: Vec<KawasakiViolation>,

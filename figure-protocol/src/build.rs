@@ -35,8 +35,28 @@ pub enum BuildReason {
     Requested,
 }
 
+/// Marca de una [`BuildWireRequest`] en el cable: va la PRIMERA, y una `FigureRequest` empieza por
+/// su protocolo (un varint pequeno), asi que nunca se confunden. Distinta de `ASSIGN_MAGIC`.
+pub const BUILD_MAGIC: u64 = 0x4255_494c_445f_3344; // "BUILD_3D"
+
+/// Peticion de «Construir 3D» por el cable (worker de la web).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuildWireRequest {
+    pub magic: u64,
+    pub protocol: u32,
+    pub job: u64,
+    pub cp: CreasePattern,
+    pub request: BuildKind,
+}
+
+impl BuildWireRequest {
+    pub fn new(job: u64, cp: CreasePattern, request: BuildKind) -> BuildWireRequest {
+        BuildWireRequest { magic: BUILD_MAGIC, protocol: crate::PROTOCOL, job, cp, request }
+    }
+}
+
 /// Veredicto de un «Construir 3D».
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BuildOutcome {
     /// Valida y tiene trayectoria rigida.
     Ready { cp: CreasePattern, trajectory: FoldTrajectory },
@@ -89,6 +109,15 @@ pub fn run_build(
         }
     };
     keep_going().then_some(outcome)
+}
+
+/// Igualdad por el CABLE: dos resultados son iguales si se codifican con los mismos bytes (los
+/// `f64` van como bits). Es la que importa para un mensaje exacto, y evita exigir `PartialEq` a
+/// toda la sesion de fisica.
+impl PartialEq for BuildOutcome {
+    fn eq(&self, other: &Self) -> bool {
+        crate::encode(self) == crate::encode(other)
+    }
 }
 
 /// Monta la sesion de fisica, reutilizando lo que ya se sabe del rigido.

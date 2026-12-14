@@ -52,7 +52,7 @@ pub use assign::{
     run_assign, AssignReport, AssignRequest, AssignRun, AssignStage, AssignStep, AssignVerdict,
     AssignedMv, StructuralInfo, ASSIGN_MAGIC,
 };
-pub use build::{run_build, BuildKind, BuildOutcome, BuildReason};
+pub use build::{run_build, BuildKind, BuildOutcome, BuildReason, BuildWireRequest, BUILD_MAGIC};
 pub use run::{
     run_job, run_job_and_track, run_job_and_track_staged, RunProgress, TrackOutcome, CHUNK,
     TRACK_CHUNK,
@@ -83,7 +83,13 @@ pub use wire::{decode, encode, fingerprint, WireError};
 /// `promote_references` (al final); `AssignedMv` gana `structural`; `AssignVerdict` gana
 /// `LocallyUnsat` y `TooExpensive` la etapa donde se agoto el tope; `PhaseTag` gana `Tables`,
 /// `Encode`, `Sat` y `Global` (al final). Con `roles: None` el calculo y su informe son los de 6.
-pub const PROTOCOL: u32 = 7;
+///
+/// 8: «Construir 3D» en el worker. `BuildWireRequest` (empieza por [`BUILD_MAGIC`]) y
+/// `WorkerMsg::Built` (al final) llevan la sesion de fisica ya montada; `CulpritCause` gana
+/// `BorderFan` y `BorderStrip` (al final). El cable de la sesion (`PhysicsSession` y sus piezas)
+/// es nuevo. Subirlo recalcula UNA vez las pistas guardadas (el protocolo va en el nombre del
+/// archivo de la cache).
+pub const PROTOCOL: u32 = 8;
 
 /// Peticion de una figura.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -193,6 +199,8 @@ pub enum WorkerMsg {
     TrackStage { job: u64, stage: u32, stages: u32 },
     /// El calculo de montes y valles termino. Es el ultimo mensaje de una `AssignRequest`.
     Assigned { job: u64, report: AssignReport },
+    /// El «Construir 3D» termino. Es el ultimo (y unico) mensaje de una `BuildWireRequest`.
+    Built { job: u64, outcome: Box<BuildOutcome> },
 }
 
 /// Informe de un trabajo terminado.
