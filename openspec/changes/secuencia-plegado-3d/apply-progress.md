@@ -356,3 +356,31 @@ Los Miura de libro (1 GDL) no ganan nada: lo que cuesta es la rama, la continuac
 ### 2.4 Cierre del Lote 2
 
 `cargo fmt --all -- --check` limpio; `cargo clippy -p engine -p client -p editor-core -p figure-protocol --profile ci --all-targets -- -D warnings` limpio; `cargo check --target wasm32-unknown-unknown -p client -p figure-worker` bien. Tests (`--profile ci`, `--no-fail-fast`): engine + editor-core + figure-protocol 1 012 pasan, 0 fallan, 55 ignorados (990 + 22 nuevos; ignorados 44 + 11 nuevos); client `--lib` 1 812 pasan (1 810 + 2 nuevos), 11 ignorados; `--test schedules --test panic_log` pasan.
+
+## Lote 3 (3.1 a 3.9): protocolo 8, build fuera del hilo principal, Cancelar, F5, borde
+
+### Evidencia TDD (ROJO observado, VERDE, mutacion)
+
+| Tarea | ROJO observado | VERDE | Mutacion que lo rompe |
+|---|---|---|---|
+| 3.1 `run_build` | no compila: faltan `run_build`/`BuildKind` | 4 pruebas `run_build_*` | quitar `keep_going().then_some`: la de cancelacion tardia falla (14745 vs 14746 consultas) |
+| 3.2 serde de sesion/informe | no compila: `BuildOutcome: Serialize` | ida y vuelta da los mismos pasos / mismo informe | `building` y `rigid_too_large` con `serde(skip)`: fallan |
+| 3.3 protocolo 8 | no compila: `BuildWireRequest`, `WorkerMsg::Built` | `serve_test` (4 nuevas) | cabecera de protocolo `|| false`: falla la prueba del cache de pistas anterior |
+| 3.4 borde en culpables | no compila `BorderStrip`; luego 2 de comportamiento fallan (veredicto solo con caras) | `culpables_test` (5 nuevas) | `splice` al inicio y al final: fallan las de orden |
+| 3.5 Cancelar | no compila: `start_work`/`cancel`/`CancelBuild` | `build_task` + `editor_ui` | sin poner la bandera, sin comprobar `job`, sin `catch_unwind`: fallan |
+| 3.6 F5 | `f5_con_sesion_viva_usa_solve_failed` FALLA ("no se volvio a preguntar al solver") | verde | volver a `Unknown`: falla |
+| 3.7 worker web | n/a nativo: las ranuras y el camino remoto se prueban con un worker de mentira (pruebas escritas con el codigo, probadas por mutacion) | 3 de `worker_slot` + 5 `remoto_*` | no terminar el worker al entregar (3 fallan), caer siempre al pool (1), no caer nunca (1) |
+| 3.8 textos y marcadores | 3 pruebas de texto FALLAN con "Defecto en el borde del papel."; marcadores: pruebas escritas junto al codigo, probadas por mutacion (`border` vacio: 2 fallan) | verde | idem |
+
+### Desviaciones y riesgos (Lote 3)
+
+1. El boton «Cancelar calculo (Esc)» esta SOLO en la barra de herramientas, no junto a «Calculando el plegado...» en la barra de estado como decia el diseno.
+2. Tests existentes cambiados: `assign_test::protocol_es_7_...` pasa a `protocol_es_8_...` (fijaba 7); `protocol_test::un_vertice_perturbado_da_culpables_...` admite `BorderFan` (mover un vertice interior de la pajarita 5 rompe el abanico de su vecino de borde; sigue dentro de N[v]).
+3. `BuildOutcome::Physics` lleva `rigid_hint`; `PhysicsView` guarda `rigid_hint`. F5 reutiliza `SolveFailed`; una vista que no sale de un «Construir 3D» (`Unknown`) sigue preguntando al solver como antes.
+4. Web: `final_figure_web.rs` queda reducido a la ranura `Slot::Figure` de `worker_slot.rs`. El comportamiento nativo y web del worker (cargador, `terminate()`, caida al pool si el worker no arranca) NO esta probado en navegador, solo compila en wasm32.
+5. Derives serde anadidos en `engine` (fisica, ccd, fold_state, bar_hinge, kawasaki, maekawa, flat_fold, validate) para serializar la sesion; `refining`/`last_refinement` con `serde(skip)`.
+6. `LiveValidation::Planar` gana el campo `border`.
+
+### 3.9 Cierre del Lote 3
+
+`cargo fmt --all -- --check` limpio; clippy `-D warnings --all-targets` limpio en engine, editor-core, figure-protocol, figure-worker y client; clippy y check `wasm32-unknown-unknown` limpios para client y figure-worker. Tests `--profile ci`: engine, editor-core, figure-protocol y figure-worker sin fallos; client `--lib` 1 839 pasan (11 ignorados), `schedules` 1, `panic_log` 8.

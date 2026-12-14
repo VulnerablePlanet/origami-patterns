@@ -42,7 +42,7 @@ Cierre de cada lote: `cargo fmt --all -- --check`; `cargo clippy -p <crates toca
 - [x] 3.6 ROJO `app.rs`: `f5_con_sesion_viva_usa_solve_failed`. VERDE F5 reutiliza el `RigidHint` de `PhysicsView`.
 - [x] 3.7 Commit 10 VERDE `client/src/worker_slot.rs` (`Slot::Figure`/`Slot::Build`, extraído de `final_figure_web.rs`); build web con `terminate()` al cancelar y al entregar.
 - [x] 3.8 Commit 11 ROJO/VERDE `final_figure.rs`, `editor_validation.rs`: textos propios de borde y marcadores solo de los que fallan.
-- [ ] 3.9 Cierre del Lote 3.
+- [x] 3.9 Cierre del Lote 3.
 
 ## Lote 4: verificación de PR 1
 
