@@ -531,3 +531,14 @@ Estado: 5.6 rehecha con la medida por barra (parte A de `linea-base.md`). 5.7 y 
 - `1c1dfef` resistencia ligera entre capas en el muelle del rescate (`SPIKE_CONTACTO_K`, `SPIKE_CONTACTO_D0`) y salto entre fotogramas en el banco.
 - `2a8f999` el modo `apilados` mira el hito de llegada (la primera version miraba el de partida y daba lo mismo que M; datos tirados).
 - Resultado (parte F): baja el hundimiento (p90 a la mitad o menos con k 0,1), no quita la arruga, sube el traspaso por barra respecto a M en 6 de 7 y las etapas que llegan cambian sin patron (lotería). k >= 1 vuelve a estirar. Recomendacion: no añadirla a M.
+
+## PR 2, lote 9: prueba corta de dar orden al rescate (MERGE: lo anterior no se toca)
+
+Estado: prueba hecha y documentada (parte G de `linea-base.md`). 5.7 y 6.1 pendientes (la 6.1 la decide el usuario). Pedido del usuario: «si, haz la prueba corta de dar orden al rescate».
+
+- Solo documentos en `feat/banco-plegado-3d`: no cambia ningun comportamiento, asi que no hay ciclo ROJO/VERDE que anotar.
+- Spike (`spike/tope-por-etapa`, `9811218`, NO se fusiona): `SPIKE_ORDEN`, `SPIKE_ORDEN_MODO=sub|ancla`, `SPIKE_ORDEN_PASOS`, `SPIKE_ORDEN_ANCHO`, `SPIKE_ORDEN_ITERS`, `SPIKE_ORDEN_RETRASO`. Sin `SPIKE_ORDEN` reproduce M con las mismas unidades (4x4: 84 229).
+- Variantes: s4 (4 subobjetivos de angulo por profundidad), g10 (rampa de 10 con ventanas solapadas), a6 (muelle de posicion retrasado por nodo segun el orden).
+- Resultado: el curvado de las caras (p90 intra-cara) no baja de forma clara (4x4 11,3-13,5 frente a M 11,8 y base 1,9; Bookman 20,0-25,9 frente a 26,8 y 4,6; GM16 10,0-11,1 frente a 10,2 y 4,1); el traspaso sube respecto a M en 4x4 y Bookman con s4 y g10. Lo que mueve el papel en M es el muelle de posicion (Bookman: escalones 6-11), no los objetivos de angulo (los subobjetivos dejan el papel a 0,264-0,279·D). g10 certifica GM16 entero (como b, con menos unidades y mas traspaso).
+- Parada temprana: s4 y g10 fallan en 4x4 y Bookman; no se corrieron 5x5, 6x6, dragon ni 3x3_FC. Controles identicos.
+- Recomendacion: no construir el rescate ordenado; la eleccion M / interpolacion sigue siendo del usuario.

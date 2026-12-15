@@ -10,6 +10,7 @@ Tareas 5.6 (línea base) y material para la puerta 6.1. Fecha: 2026-12-14. Códi
 4. **Lo que más estira no es la física, es el respaldo geométrico.** Cuando la etapa no llega, se tira el camino físico y se interpola. Llevar el papel al hito con el muelle que ya existe («acercamiento»), cuando la etapa normal falla, baja el estirado p99 de los 7 patrones afectados por debajo de 0,10. El precio: el traspaso sube en 6 de los 7 (medido por barra; ver A) y el dragón tarda 189 s.
 5. **El calendario por profundidad de capa** (nunca medido hasta hoy) pliega GM16 entero sin aproximar nada, pero no funciona en ningún otro de los colapsos difíciles y, aplicado siempre, estropea un patrón que hoy va bien.
 6. **Una resistencia ligera entre capas dentro del muelle** (parte F) hace los cruces menos hondos, pero no quita la arruga, sube el traspaso por barra y cambia qué etapas llegan sin patrón claro. No se recomienda añadirla.
+7. **Dar orden al rescate no quita la arruga** (parte G). Ni los subobjetivos por profundidad, ni la rampa por profundidad, ni el muelle retrasado por nodo bajan el curvado de las caras de forma clara (sigue entre 2,4 y 7 veces el de la base) y el traspaso sube respecto a M en 4x4 y Bookman. La hipótesis «la arruga viene de que no hay orden» queda **refutada** tal como estaba escrita: lo que mueve el papel en M es el muelle de posición, no los objetivos de ángulo. Se paró tras el piloto, como estaba previsto.
 
 ## A. Línea base
 
@@ -391,6 +392,84 @@ Tiras de 6 fotogramas de la etapa rescatada (arriba la base, en medio M, abajo M
 
 **Lo que sigue sin saberse.** Cada variante se ha corrido una vez y el resultado por etapa es caótico (cambiar `k` de 0,01 a 0,1 cambia qué etapas llegan); `d0` solo se ha probado con 2 y 20 grosores; «apilados» solo con `k` = 0,1 en tres patrones; los segundos tienen ruido por la carga de la máquina (la base del 4x4 tardó 81 s en este lote y 17,7 s en la parte A).
 
+## G. Prueba corta: dar orden al rescate
+
+Pregunta: la arruga de M (parte E3), ¿viene de que el muelle tira de todo el papel hacia el hito a la vez, sin orden de pliegue? Si es así, ordenar el rescate tendría que bajarla. Código en `spike/tope-por-etapa` (`9811218`); nada va a producción. Mismo M que en las partes D a F (`SPIKE_MUELLE_EN=rescate`, `SPIKE_MUELLE=0.1`, `SPIKE_TOTAL_X=3`); lo único que cambia es el rescate. Una pasada por variante.
+
+### G1. Cómo se mide la arruga
+
+**Curvado de las caras**: en cada etapa que la base deja aproximada, el ángulo entre triángulos vecinos de una **misma** cara (una cara de papel plano debería dar 0°), percentil 90, en 24 posiciones de la barra repartidas por igual; se da la mediana de las 24 y, por patrón, la peor etapa. Es la medida de E3 (que contaba posiciones por fotograma, no por barra; los valores salen casi iguales). Referencias:
+
+| | Base | M | Colapso que llega por física (certificado) |
+|---|---:|---:|---|
+| Curvado p90 | 1,0–5,1° | 10,2–30,6° | grulla 1,3°; **3x3_SC 12,1°** |
+
+M curva las caras entre 2,5 y 11 veces más que la base. Pero un colapso que hoy **llega certificado por física**, el del 3x3_SC, curva tanto como M en el 4x4 o GM16: el curvado por sí solo no separa un movimiento físico de uno falso. Por eso se miran también las imágenes.
+
+### G2. Variantes
+
+Todas reparten los pliegues que **se mueven** en la etapa por una clave y los abren en orden en la marcha (de la figura hacia el hito de partida); al reproducir, se cierran en el orden inverso. Clave principal: la **profundidad de capa** en la figura, con la capa exterior abriéndose la primera, el mismo sentido que el calendario (b) que plegó GM16 (el inverso y el orden por precedencia no llegaron con b).
+
+- **s4 — subobjetivos**: 4 grupos por profundidad (ventana estrecha, 0,02). Antes del muelle, 4 relajaciones de 40 iteraciones **sin** muelle: en la primera solo se abren los pliegues del primer grupo, en la segunda los dos primeros, etc. Después, el muelle de M.
+- **g10 — rampa**: lo mismo con 10 subobjetivos y ventanas anchas (0,5) que se solapan, como (b): el ángulo objetivo de cada pliegue baja poco a poco, los exteriores antes.
+- **a6 — muelle graduado por nodo** (la tercera, sugerida por un dato del piloto, ver G3): sin subobjetivos; el muelle hacia el hito llega a cada nodo con un retraso según el orden de los pliegues que lo tocan: el último, 6 escalones (un factor 1 000 de rigidez) más tarde. Se añaden esos 6 escalones al final para que todos lleguen a la rigidez de siempre.
+
+### G3. Resultados
+
+Piloto en el 4x4 y Bookman, como estaba previsto, más GM16 (el único colapso que (b) pliega) y los dos controles. «Salto» = mayor desplazamiento de un nodo entre fotogramas / mediana, en las etapas que la base deja aproximadas. Los segundos no se comparan: la máquina tenía a la vez procesos de otra sesión (otra app y compilaciones); se comparan las unidades.
+
+| Patrón | Variante | Aprox. % | Etapas cert. | Estirado p99 | Traspaso % de barra (dentro / fuera) | Hundimiento p50 / p90, grosores | **Curvado p90 (peor etapa)** | Salto máx. / mediana | Unidades | s |
+|---|---|---:|---:|---:|---|---:|---:|---:|---:|---:|
+| 4x4 | base | 50,1 | 4/5 | 0,246 | 83,3 (67,2 / 99,5) | 4 / 54 | **1,9°** | 28,3 | 88 601 | 81 |
+| | M | 52,8 | 4/5 | 0,010 | 93,4 (87,9 / 99,5) | 4 / 46 | **11,8°** | 2,1 | 84 229 | 28 |
+| | s4 | 57,4 | 4/5 | 0,016 | 96,6 (94,5 / 99,5) | 4 / 55 | **11,4°** | 2,3 | 87 230 | 119 |
+| | g10 | 54,9 | 4/5 | 0,012 | 96,7 (94,4 / 99,5) | 4 / 59 | **13,5°** | 2,2 | 89 645 | 137 |
+| | a6 | 54,9 | 4/5 | 0,007 | 87,5 (77,7 / 99,5) | 3 / 41 | **11,3°** | 2,0 | 85 422 | 164 |
+| Bookman | base | 100 | 0/6 | 0,394 | 79,4 (79,4 / -) | 6 / 60 | **4,6°** | 2,3 | 170 328 | 16 |
+| | M | 100 | 0/6 | 0,026 | 90,3 (90,3 / -) | 7 / 72 | **26,8°** | 2,1 | 867 993 | 38 |
+| | s4 | 86,0 | 1/6 | 0,026 | 95,1 (94,3 / 100) | 12 / 75 | **20,3°** | 2,1 | 975 111 | 345 |
+| | g10 | 84,9 | 1/6 | 0,046 | 95,3 (94,6 / 99,5) | 8 / 73 | **20,0°** | 2,4 | 1 217 358 | 457 |
+| | a6 | 77,2 | 2/6 | 0,031 | 98,2 (98,0 / 99,0) | 14 / 79 | **25,9°** | 2,0 | 932 335 | 296 |
+| GM16 | base | 30,5 | 3/4 | 0,441 | 25,0 (80,8 / 0,4) | 25 / 123 | **4,1°** | 9,6 | 72 073 | 17 |
+| | M | 35,4 | 3/4 | 0,009 | 28,2 (78,9 / 0,4) | 34 / 120 | **10,2°** | 2,3 | 157 929 | 21 |
+| | g10 | **0,0** | **4/4** | 0,000 | 30,5 (- / 30,5) | 41 / 137 | **11,1°** | 2,5 | 229 391 | 85 |
+| | a6 | 35,9 | 3/4 | 0,006 | 29,0 (80,0 / 0,4) | 35 / 119 | **10,0°** | 2,2 | 180 235 | 66 |
+| | (b) sin corte, x30 (parte D) | 0,0 | 4/4 | 0,0009 | 22,1 | - | sin medir | - | 512 000 | - |
+| Grulla, 3x3_SC | g10 y a6 | 0 | 9/9 | 0 | 61,2 y 30,1 | 3 / 16 y 56 / 134 | - | - | 267 058 y 83 378 (idénticas a la base) | - |
+
+En Bookman, s4 y g10 certifican una invertida que con M no llegaba (la e3 y la e5) y a6 dos; esas etapas (y en a6 una tercera, que pasa a moverse con el muelle) curvan 14–20°, porque su movimiento ya no es la interpolación.
+
+**Por qué el orden de ángulos no tiene efecto: lo que mueve el papel en M es el muelle de posición.** En el colapso de Bookman la figura está a 0,271·D del hito (RMS alineado). Con M, en los escalones 0 a 5 del muelle (rigidez ≤ 3·10⁻⁶) el papel no se acerca (0,243–0,271·D), aunque los ángulos objetivo de **todos** los pliegues ya están en el hito; se acerca entre los escalones 6 y 11 (de 0,214 a 0,014·D), cuando manda el muelle que tira de cada nodo hacia su sitio en el hito. Con g10, los 10 subobjetivos de ángulo dejan el papel donde estaba (0,264–0,275·D); con s4, igual (0,269–0,279·D). En el 4x4 los subobjetivos sí mueven algo (de 0,190 a 0,138·D con s4 y a 0,131·D con g10), y el resto lo hace otra vez el muelle. Es la causa C3 de la parte C vista desde el rescate: los pliegues solos no sacan el papel del equilibrio en que se queda. Ordenarlos no da movimiento; el movimiento lo pone el muelle de posición, que no sabe de pliegues. Por eso la tercera variante (a6) ordena el **muelle**, no los ángulos: tampoco baja el curvado (4x4 11,3°, Bookman 25,9°, GM16 10,0°).
+
+### G4. Lo que se ve
+
+Tiras de 6 fotogramas de la etapa rescatada (10–85 % de su barra), como en E3 y F3; se quedan fuera del repositorio.
+
+- **4x4** (base, M, s4; M, g10, a6): las tres variantes ordenadas siguen siendo la ola de M: el papel se enrolla desde una esquina, las caras se curvan y acaba en una bola. Con s4 y g10 la hoja se ve más plana al principio y se dobla primero por un lado, pero la segunda mitad es igual de arrugada. a6 es casi indistinguible de M.
+- **Bookman** (base, M, s4, g10; M, a6): con s4 y g10 la hoja se pliega primero en una zona (una esquina y un borde), mientras el resto sigue casi plano; luego se arruga como M. a6 es casi igual que M. Ninguna se parece a la base, que pliega en acordeón con las caras rígidas.
+- **GM16** (base, M, g10): g10 sí **pliega en secuencia**: primero dobla toda la hoja por la mitad, curvándola como una teja; luego salen las solapas y acaba en el pájaro. Es más ordenado que M, que dobla el cuadrado como una tela, pero la hoja va curvada durante toda la etapa (11,1°).
+
+### G5. Conclusión
+
+1. **La hipótesis no se sostiene.** Con orden, el curvado de las caras queda igual en el 4x4 (−4 % a +14 % respecto a M) y en GM16 (−2 % a +9 %), y baja un 24–25 % en Bookman con s4 y g10 (un 3 % con a6) sin acercarse a la base (20° frente a 4,6°). Las imágenes dicen lo mismo: el papel se sigue arrugando. Medido además: con M, los objetivos de ángulo solos no mueven el papel; lo mueve el muelle de posición. Ordenar los ángulos no actúa sobre lo que arruga, y ordenar el muelle por nodos (a6) tampoco lo cambia.
+2. **El traspaso empeora**: en 4x4 y Bookman, s4 y g10 lo suben respecto a M (4x4 93,4 → 96,6–96,7; Bookman 90,3 → 95,1–95,3); a6 lo baja en el 4x4 (87,5) y lo sube en Bookman (98,2). Ninguno vuelve a la línea base.
+3. **Lo único que se gana es GM16 con g10**: certificado entero, como (b), con 229 391 u frente a 512 000, pero con más traspaso que (b) y que la base (30,5 frente a 22,1 y 25,0) y la hoja curvada. Es una sola etapa de un solo patrón.
+4. **Parada temprana**: las dos primeras variantes fallan con claridad en el 4x4 y en Bookman (curvado de 4 a 7 veces el de la base, traspaso peor que M), así que no se han corrido en 5x5, 6x6, dragón ni 3x3_FC. Los controles (grulla, 3x3_SC) salen idénticos, con las mismas unidades.
+
+### G6. Para la puerta 6.1
+
+- **No construir el rescate ordenado.** No arregla lo que se buscaba (la arruga), cuesta más (Bookman 868 000 → 932 000–1 217 000 u) y sube el traspaso.
+- Lo medido no cambia la elección de la parte D, que sigue siendo del usuario: **M** (estirado < 0,10, sin saltos, llega al hito, pero se arruga y cruza más; la regla del 2026-11-13 admite el traspaso en patrones complejos si se avisa) o **la interpolación de hoy** (caras rígidas, pero estira un 14–44 % y salta hasta 51 veces la mediana).
+- Si el usuario elige M, la arruga tiene que estar en el aviso: con los datos de hoy ninguna variante barata del muelle la quita (contacto en F, orden en G).
+
+### Lo que sigue sin saberse (después de G)
+
+- Si alguna variante ordenada se comportaría distinto en 5x5, 6x6, dragón o 3x3_FC (no se corrieron por la parada temprana).
+- El curvado de (b) en GM16: no hay volcado de esa pasada.
+- Si el curvado del 3x3_SC certificado (12,1°) se ve en pantalla como arruga o como un movimiento físico aceptable; solo hay el número.
+- Qué movimiento saldría de un muelle hacia **hitos intermedios de posición** (no de ángulo): no existen; habría que fabricarlos, y la interpolación, que es la forma barata de fabricarlos, es lo que estira.
+- Una pasada por variante; el resultado por etapa es caótico (qué invertidas de Bookman llegan cambia con cada variante).
+
 ## Reproducir
 
 Rama `spike/tope-por-etapa`, banco `sequence_bench_test` con `--profile ci`. Variables: `SPIKE_TOPE_X`, `SPIKE_TOTAL_X`, `SPIKE_SIN_CORTE=1`, `SPIKE_DIARIO=<archivo>`, `SPIKE_CAL=prof|profinv|prec|precinv|azar` con `SPIKE_ANCHO`, `SPIKE_MUELLE=<estirado máximo>` y `SPIKE_MUELLE_EN=fin|corte|inicio|rescate`. Sin variables, la rama da la línea base.
@@ -398,3 +477,5 @@ Rama `spike/tope-por-etapa`, banco `sequence_bench_test` con `--profile ci`. Var
 Parte E: `SPIKE_PARES=<archivo>` (pares marcados por fotograma, con su corte, su hundimiento y la separación de capas en los dos hitos), `SPIKE_VOLCADO=<prefijo>` (la pista entera, `.json` y `.f32`), las cotas del rescate `SPIKE_MUELLE_DESDE`, `SPIKE_MUELLE_SALTO`, `SPIKE_MUELLE_ITERS` y `SPIKE_MUELLE_TOPE`, y el pintado `spike_m_render_test` (`SPIKE_R_DUMPS=base;m`, `SPIKE_R_STAGE`, `SPIKE_R_FRACS`, `SPIKE_R_OUT`).
 
 Parte F: además de las variables de M, `SPIKE_CONTACTO_K=<k>` (sin ella o con 0, no hay resistencia), `SPIKE_CONTACTO_D0=<holgura en grosores>` (2 por defecto) y `SPIKE_CONTACTO_MODO=apilados`.
+
+Parte G: además de las variables de M, `SPIKE_ORDEN=prof|profinv|prec` (clave del orden; sin ella, M), `SPIKE_ORDEN_MODO=sub|ancla`, `SPIKE_ORDEN_PASOS` (subobjetivos, 4), `SPIKE_ORDEN_ANCHO` (ventana, 0,02), `SPIKE_ORDEN_ITERS` (iteraciones por subobjetivo, 40) y `SPIKE_ORDEN_RETRASO` (escalones de retraso del modo `ancla`, 6). s4 = `prof`, 4 pasos, ancho 0,02; g10 = `prof`, 10 pasos, ancho 0,5; a6 = `prof`, `ancla`, retraso 6.
