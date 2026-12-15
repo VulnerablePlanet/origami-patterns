@@ -1171,6 +1171,7 @@ fn failure_needs_assignment() -> FigureFailure {
 /// el 2D solo se cancela uno cuyo patrón ya cambió. Lee el documento sin marcarlo.
 pub fn drive_final_figure(
     mode: Res<EditorModeRes>,
+    stage: Option<Res<crate::editor_ui::EditorStageRes>>,
     document: Res<EditorDocumentRes>,
     disk: Res<TrackDiskRes>,
     mut mv: ResMut<MvAssignRes>,
@@ -1179,9 +1180,13 @@ pub fn drive_final_figure(
 ) {
     // El criterio de «sin montes y valles» cachea su veredicto en `mv`, pero un fotograma que no
     // lo cambia no debe marcar el recurso (lo miran otros sistemas).
+    // `mode` se deriva de la fase en `PreUpdate`: en el fotograma en que algo devuelve al editor
+    // (p. ej. cancelar el «Simular en 3D») aún dice 3D. Si la fase YA es de edición, no se empieza
+    // nada: el cálculo lanzado seguiría en el 2D sin que nadie lo pidiera.
+    let in_editor_2d = mode.0 || stage.is_some_and(|s| s.0.current().is_editor());
     drive_once(
         &document.0,
-        mode.0,
+        in_editor_2d,
         &mut figure,
         &disk,
         mv.bypass_change_detection(),

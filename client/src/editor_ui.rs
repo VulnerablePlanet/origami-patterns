@@ -3590,6 +3590,25 @@ mod reuse_tests {
         );
     }
 
+    /// GARANTIZA: cancelar el «Simular en 3D» mientras también se calcula el plegado completo lo
+    /// corta y NO lo relanza en el mismo fotograma (medido con GenericMan16: el fotograma de la
+    /// cancelación aún es 3D para `drive_final_figure`, que lanzaba otro cálculo que seguía en el
+    /// 2D).
+    #[test]
+    fn cancelling_the_simulation_does_not_restart_the_full_fold() {
+        let mut world = viewer_folding();
+        world.init_resource::<crate::final_figure::TrackDiskRes>();
+        let cp = doc().to_crease_pattern().unwrap();
+        world.resource_mut::<crate::final_figure::FinalFigureRes>().request(7, cp);
+        press_escape(&mut world);
+        world.run_system_once(editor_cancel_build).unwrap();
+        world.run_system_once(crate::final_figure::drive_final_figure).unwrap();
+        assert!(
+            !world.resource::<crate::final_figure::FinalFigureRes>().is_busy(),
+            "no queda ni se relanza el cálculo del plegado completo"
+        );
+    }
+
     /// GARANTIZA: el botón «Cancelar calculo (Esc)» hace lo mismo que Esc.
     #[test]
     fn the_cancel_button_while_the_physics_folds_cancels_the_simulation() {
