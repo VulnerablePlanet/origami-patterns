@@ -73,6 +73,8 @@ pub mod linux_integration;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod logging;
 pub mod mv_assign_ui;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod native_responsiveness;
 #[cfg(test)]
 mod packaging_guards;
 pub mod paper_grain;
