@@ -398,3 +398,86 @@ pub(super) fn spring_strain() -> f64 {
         std::env::var("SPIKE_MUELLE").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0)
     })
 }
+
+// ---------------------------------------------------------------- prueba corta de M (pares y cotas)
+
+fn pairs_file() -> Option<&'static Mutex<std::fs::File>> {
+    static F: OnceLock<Option<Mutex<std::fs::File>>> = OnceLock::new();
+    F.get_or_init(|| {
+        let p = std::env::var_os("SPIKE_PARES")?;
+        Some(Mutex::new(std::fs::File::create(p).expect("SPIKE_PARES")))
+    })
+    .as_ref()
+}
+
+/// `SPIKE_PARES=archivo`: una línea JSON por fotograma medido con sus pares MARCADOS.
+pub(super) fn pairs_on() -> bool {
+    pairs_file().is_some()
+}
+
+pub(super) fn pairs_log(line: &str) {
+    if let Some(f) = pairs_file() {
+        let _ = writeln!(f.lock().expect("pares"), "{line}");
+    }
+}
+
+/// Lo que se hunde un cruce: de cada triángulo, lo que asoma por el lado MENOR del plano del otro;
+/// la menor de las dos (un pellizco en una esquina da ~0; una solapa que atraviesa otra, su tamaño).
+pub(super) fn cross_depth(ta: [usize; 3], tb: [usize; 3], x: &[V3]) -> f64 {
+    let side = |t: [usize; 3], s: [usize; 3]| {
+        let n = (x[s[1]] - x[s[0]]).cross(&(x[s[2]] - x[s[0]]));
+        let nn = n.norm();
+        if nn < 1e-300 {
+            return 0.0;
+        }
+        let n = n / nn;
+        let d: Vec<f64> = t.iter().map(|&v| (x[v] - x[s[0]]).dot(&n)).collect();
+        let pos = d.iter().copied().fold(0.0, f64::max);
+        let neg = d.iter().copied().fold(0.0, |a: f64, b| a.max(-b));
+        pos.min(neg)
+    };
+    side(ta, tb).min(side(tb, ta))
+}
+
+/// Separación de capas (valor absoluto, unidades de `y`) de dos triángulos en un estado PLANO; 0 si
+/// se cruzan; `None` si no se solapan en planta.
+pub(super) fn layer_gap(ta: [usize; 3], tb: [usize; 3], y: &[V3]) -> Option<f64> {
+    super::measure::pair_gap(ta, tb, y).map(|(lo, hi)| {
+        if lo > 0.0 {
+            lo
+        } else if hi < 0.0 {
+            -hi
+        } else {
+            0.0
+        }
+    })
+}
+
+fn opt_num(name: &str) -> Option<f64> {
+    std::env::var(name).ok().and_then(|v| v.parse().ok())
+}
+
+/// `SPIKE_MUELLE_ITERS`: iteraciones por escalón del muelle del RESCATE (40 en la base).
+pub(super) fn spring_iters() -> Option<usize> {
+    static V: OnceLock<Option<f64>> = OnceLock::new();
+    V.get_or_init(|| opt_num("SPIKE_MUELLE_ITERS")).map(|v| v as usize)
+}
+
+/// `SPIKE_MUELLE_SALTO`: escalones que avanza el muelle del RESCATE cada vez (1 = ×√10).
+pub(super) fn spring_step() -> usize {
+    static V: OnceLock<Option<f64>> = OnceLock::new();
+    V.get_or_init(|| opt_num("SPIKE_MUELLE_SALTO")).map_or(1, |v| (v as usize).max(1))
+}
+
+/// `SPIKE_MUELLE_DESDE`: escalón en que empieza el muelle del RESCATE (0 = 1e-8).
+pub(super) fn spring_from() -> usize {
+    static V: OnceLock<Option<f64>> = OnceLock::new();
+    V.get_or_init(|| opt_num("SPIKE_MUELLE_DESDE")).map_or(0, |v| v as usize)
+}
+
+/// `SPIKE_MUELLE_TOPE`: unidades que puede gastar el RESCATE antes de volver a la interpolación
+/// (0 = sin tope, como en la prueba corta).
+pub(super) fn spring_cap() -> u64 {
+    static V: OnceLock<Option<f64>> = OnceLock::new();
+    V.get_or_init(|| opt_num("SPIKE_MUELLE_TOPE")).map_or(0, |v| v as u64)
+}

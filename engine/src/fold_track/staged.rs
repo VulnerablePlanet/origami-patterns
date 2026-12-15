@@ -283,6 +283,8 @@ struct StageJob {
     approx: Option<FailInfo>,
     /// SPIKE: la etapa ya se intenta con el muelle desde el principio (rescate).
     sprung: bool,
+    /// SPIKE: los fotogramas medidos son los de la interpolación geométrica.
+    geo: bool,
     /// El tramo aproximado salió por la variante de caras rígidas.
     by_face: bool,
     /// ¿El intento en curso va con la guía rígida? ¿Con lo quieto atado? ¿Generado?
@@ -318,6 +320,7 @@ impl StageJob {
             forced: false,
             approx: None,
             sprung: false,
+            geo: false,
             by_face: false,
             guided: false,
             pinned: false,
@@ -682,10 +685,15 @@ impl StageJob {
         let Some((rot, tr)) = measure::kabsch(lo, &u.x) else { return };
         let anchor: Vec<V3> = lo.iter().map(|p| rot * p + tr).collect();
         self.event("muelle", &format!(r#","t":{:.5},"off":{off:.5}"#, u.t));
-        u.model.anchor = Some((anchor, approach_k(0)));
-        u.model.p.iters = APPROACH_ITERS;
+        let from = if self.sprung { spike::spring_from() } else { 0 };
+        u.model.anchor = Some((anchor, approach_k(from)));
+        u.model.p.iters = if self.sprung {
+            spike::spring_iters().unwrap_or(APPROACH_ITERS)
+        } else {
+            APPROACH_ITERS
+        };
         u.approached = Some(off);
-        u.approach = Some(0);
+        u.approach = Some(from);
         u.relax = None;
         u.t = 0.0;
         u.polish = Some((Relax::start(&u.model, u.x.clone(), u.cur.clone(), 0.0), 0));
@@ -831,7 +839,20 @@ impl StageJob {
                 return cost;
             }
             u.ending_path.append(&mut r.path);
-            let next = level + 1;
+            if spike::logging() {
+                let lo = u.mesh.lo.as_ref().expect("malla de etapa");
+                self.event(
+                    "nivel",
+                    &format!(
+                        r#","nivel":{level},"lm":{},"off":{:.5},"strain":{:.5},"camino":{}"#,
+                        u.stats.lm_steps,
+                        measure::rms_aligned(&r.x, lo),
+                        strain_motion_p99(&u.mesh, &r.x, 0.0, u.model.p.power, 1e-3),
+                        u.ending_path.len()
+                    ),
+                );
+            }
+            let next = level + if self.sprung { spike::spring_step() } else { 1 };
             if next < APPROACH_LEVELS {
                 if let Some((_, k)) = u.model.anchor.as_mut() {
                     *k = approach_k(next);
@@ -1110,6 +1131,7 @@ impl StageJob {
             return 1;
         };
         self.s = 0.0;
+        self.geo = true;
         self.by_face = a.variant == approx::Variant::FaceRigid;
         let cost = a.units;
         cost + self.finish_frames(mesh, a.frames, UnfoldStats::default(), None, env)
@@ -1175,7 +1197,46 @@ impl StageJob {
             if kk == 0 {
                 done.first_raw = measure::triangles_of(&pairs).len() as u32;
             }
-            done.pen.push(marks.marked(kk, tris, &done.frames[kk].x, &pairs));
+            let marked = marks.marked(kk, tris, &done.frames[kk].x, &pairs);
+            if spike::pairs_on() {
+                // SPIKE: los pares marcados (los dos triángulos marcados y corte > MARK_CUT) con
+                // su corte, su hundimiento y su separación de capas en los dos hitos, en grosores
+                let x = &done.frames[kk].x;
+                let tau = marks.tau;
+                let ends = &marks.ends[0];
+                let g = |v: Option<f64>| v.map_or(-1.0, |g| g / tau);
+                let list: Vec<String> = pairs
+                    .iter()
+                    .filter(|&&(a, b)| {
+                        marked.binary_search(&(a as u32)).is_ok()
+                            && marked.binary_search(&(b as u32)).is_ok()
+                            && measure::cut_length(tris[a], tris[b], x) > MARK_CUT * tau
+                            && !spike::layer_gap(tris[a], tris[b], &ends.0).is_some_and(|v| v < tau)
+                            && !spike::layer_gap(tris[a], tris[b], &ends.1).is_some_and(|v| v < tau)
+                    })
+                    .map(|&(a, b)| {
+                        format!(
+                            "[{a},{b},{:.2},{:.2},{:.2},{:.2}]",
+                            measure::cut_length(tris[a], tris[b], x) / tau,
+                            spike::cross_depth(tris[a], tris[b], x) / tau,
+                            g(spike::layer_gap(tris[a], tris[b], &ends.0)),
+                            g(spike::layer_gap(tris[a], tris[b], &ends.1))
+                        )
+                    })
+                    .collect();
+                spike::pairs_log(&format!(
+                    r#"{{"i":{},"lo":{},"n":{},"k":{kk},"t":{:.5},"tau":{tau:.3e},"sprung":{},"geo":{},"approx":{},"p":[{}]}}"#,
+                    done.i + 1,
+                    done.lo,
+                    done.frames.len(),
+                    done.frames[kk].t,
+                    self.sprung,
+                    self.geo,
+                    done.approx.is_some(),
+                    list.join(",")
+                ));
+            }
+            done.pen.push(marked);
             done.strain_p99.push(s);
         }
         *k = k1;
@@ -1723,6 +1784,19 @@ impl FoldTrackJob {
                     if !j.spring_rescue() {
                         j.abandon(info);
                     }
+                }
+                // SPIKE: tope propio del rescate con muelle; agotado, la interpolación de siempre
+                let cap = spike::spring_cap();
+                let sprung_running = !j.finished()
+                    && !matches!(j.state, JobState::Measure(_))
+                    && j.approx.is_none()
+                    && j.sprung
+                    && !j.forced;
+                if cap > 0 && sprung_running && j.units.saturating_sub(j.attempt_start) > cap {
+                    let lo = lo_of.get(&j.i).copied().unwrap_or(j.i);
+                    let info = budget_fail(env.chain, j.i, lo, j.progress() as f32);
+                    j.event("tope_muelle", "");
+                    j.abandon(info);
                 }
             }
         }

@@ -2908,6 +2908,7 @@ dependencies = [
  "postcard",
  "serde",
  "serde_json",
+ "tiny-skia",
 ]
 
 [[package]]

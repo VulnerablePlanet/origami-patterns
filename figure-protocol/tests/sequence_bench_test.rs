@@ -626,6 +626,9 @@ fn measure(
         let pct = |a: usize, b: usize| if b == 0 { 0.0 } else { a as f64 / b as f64 * 100.0 };
         m.pen_in_approx_pct = pct(pin, nin);
         m.pen_out_approx_pct = pct(pout, nout);
+        if let Some(prefix) = std::env::var_os("SPIKE_VOLCADO") {
+            spike_dump(t, &std::path::PathBuf::from(prefix));
+        }
         m.stages = met.stages;
         m.work_units = met.work_units;
         m.strain_motion_p99_max = met.strain_motion_p99_max;
@@ -648,6 +651,39 @@ fn measure(
     }
     m.row = row;
     Outcome::Measured(Box::new(m))
+}
+
+/// SPIKE (no se fusiona): vuelca la pista entera, `prefijo.json` (malla, hitos, tramos, barra,
+/// traspaso marcado) y `prefijo.f32` (los fotogramas, f32 little-endian), para mirarla fuera.
+fn spike_dump(t: &FoldTrack, prefix: &std::path::Path) {
+    let met = &t.metrics;
+    let meta = serde_json::json!({
+        "diagonal": t.diagonal,
+        "nodes": t.node_count(),
+        "frames": t.frame_count(),
+        "paper": t.paper,
+        "triangles": t.triangles,
+        "tri_face": t.tri_face,
+        "fold_t": t.fold_t,
+        "arc": t.arc,
+        "pen_offsets": t.pen_offsets,
+        "pen_tris": t.pen_tris,
+        "milestones": met.milestones.iter().map(|m| serde_json::json!({
+            "index": m.index, "frame": m.frame, "u": m.u, "t": m.t, "folded": m.folded,
+            "op": format!("{:?}", m.op), "creases": m.creases.len(),
+        })).collect::<Vec<_>>(),
+        "approximate": met.approximate.iter().map(|a| serde_json::json!({
+            "stage": a.stage, "frame_first": a.frame_first, "frame_last": a.frame_last,
+            "op": format!("{:?}", a.op), "strain_p99": a.strain_p99,
+        })).collect::<Vec<_>>(),
+    });
+    let mut p = prefix.as_os_str().to_owned();
+    p.push(".json");
+    std::fs::write(&p, meta.to_string()).expect("volcado json");
+    let mut p = prefix.as_os_str().to_owned();
+    p.push(".f32");
+    let bytes: Vec<u8> = t.frames.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(&p, bytes).expect("volcado f32");
 }
 
 fn baseline_from(path: Option<std::ffi::OsString>) -> BTreeMap<String, f64> {
