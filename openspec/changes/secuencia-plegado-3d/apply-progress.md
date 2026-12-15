@@ -502,3 +502,32 @@ Estado: 5.6 HECHA. 5.7 y 6.1 pendientes (la 6.1 la decide el usuario). Informe c
 - Candidata propuesta: el muelle del acercamiento como rescate de la etapa que no llega, en vez de la interpolacion. Estirado < 0,10 en 7 de 7; a cambio sube el traspaso en 5 de 7 y el dragon tarda 189 s.
 - Calendario por profundidad de capa: pliega GM16 sin aproximar nada; falla en 4x4, 5x5, 6x6 y Bookman.
 - Omitidos por tiempo: 12x12_C, 12x12_PC y 15x15_C. En el 12x12_C lo que no acaba es la busqueda de hitos.
+
+## PR 2, lote 8: traspaso por barra y prueba de M con resistencia entre capas (MERGE: lo anterior no se toca)
+
+Estado: 5.6 rehecha con la medida por barra (parte A de `linea-base.md`). 5.7 y 6.1 pendientes (la 6.1 la decide el usuario). Cambio de criterio aprobado por el usuario el 2026-12-14.
+
+### Commits (`feat/banco-plegado-3d`)
+
+- `6210a24` test(protocol): el traspaso de los criterios se mide por barra, no por fotogramas (solo `sequence_criteria.json`, version 2, `traspaso_unidad: pct_barra`; ningun umbral cambia).
+- `f3b489a` test(protocol): el banco mide el traspaso por barra y el hundimiento de los cruces.
+- Documento: linea base por barra, correcciones de B a E y parte F.
+
+### Evidencia TDD
+
+| Tarea | ROJO observado | VERDE | REFACTOR |
+|---|---|---|---|
+| traspaso por barra | no compilaba: `pen_bar`, `baseline_from_text`, `traspaso_unidad` inexistentes | mismo movimiento con distinto numero de fotogramas = misma cuota; tramos conocidos; la base vieja (`pen_pct`) no se lee | tolerancia `F32_TOL = 1e-4` (el arco viene en f32: 44,9999988 frente a 45) |
+| hundimiento | no compilaba: `cross_depth`, `crossing_pairs` inexistentes (13 errores en total) | 16/16 no ignorados | `sort_by_key` (clippy) |
+
+### Datos
+
+- Linea base por barra (13 patrones, una pasada): metricas no temporales identicas a las anteriores salvo el traspaso; la maquina iba cargada (tiempos unas 2 veces mas largos con las mismas unidades).
+- Con la medida por barra M sube el traspaso en 6 de 7 (no 5 de 7 como decia la medida por fotogramas).
+
+### Spike (`spike/tope-por-etapa`, NO se fusiona)
+
+- `62f8bc4` merge de `feat/banco-plegado-3d` (el banco del spike mide por barra y conserva el volcado).
+- `1c1dfef` resistencia ligera entre capas en el muelle del rescate (`SPIKE_CONTACTO_K`, `SPIKE_CONTACTO_D0`) y salto entre fotogramas en el banco.
+- `2a8f999` el modo `apilados` mira el hito de llegada (la primera version miraba el de partida y daba lo mismo que M; datos tirados).
+- Resultado (parte F): baja el hundimiento (p90 a la mitad o menos con k 0,1), no quita la arruga, sube el traspaso por barra respecto a M en 6 de 7 y las etapas que llegan cambian sin patron (lotería). k >= 1 vuelve a estirar. Recomendacion: no añadirla a M.

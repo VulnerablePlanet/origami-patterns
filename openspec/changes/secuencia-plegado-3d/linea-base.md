@@ -7,31 +7,36 @@ Tareas 5.6 (línea base) y material para la puerta 6.1. Fecha: 2026-12-14. Códi
 1. **Dar más trabajo solo arregla 4 etapas pequeñas** (las invertidas del 5x5 y del 6x6). Ningún colapso llega por subir el tope.
 2. **El 79,6 % de la barra aproximada es `Collapse`**, así que la puerta del diseño (≥ 50 %) señala a los colapsos. Pero por causa no hay una sola: son tres, y ninguna llega al 50 %.
 3. **El corte temprano se equivoca en dos patrones**: los colapsos del 3x3_FC y del 4x4 llegan si no se les corta.
-4. **Lo que más estira no es la física, es el respaldo geométrico.** Cuando la etapa no llega, se tira el camino físico y se interpola. Llevar el papel al hito con el muelle que ya existe («acercamiento»), cuando la etapa normal falla, baja el estirado p99 de los 7 patrones afectados por debajo de 0,10. El precio: el traspaso sube en 5 de los 7 y el dragón tarda 189 s.
+4. **Lo que más estira no es la física, es el respaldo geométrico.** Cuando la etapa no llega, se tira el camino físico y se interpola. Llevar el papel al hito con el muelle que ya existe («acercamiento»), cuando la etapa normal falla, baja el estirado p99 de los 7 patrones afectados por debajo de 0,10. El precio: el traspaso sube en 6 de los 7 (medido por barra; ver A) y el dragón tarda 189 s.
 5. **El calendario por profundidad de capa** (nunca medido hasta hoy) pliega GM16 entero sin aproximar nada, pero no funciona en ningún otro de los colapsos difíciles y, aplicado siempre, estropea un patrón que hoy va bien.
+6. **Una resistencia ligera entre capas dentro del muelle** (parte F) hace los cruces menos hondos, pero no quita la arruga, sube el traspaso por barra y cambia qué etapas llegan sin patrón claro. No se recomienda añadirla.
 
 ## A. Línea base
 
-Dos pasadas completas. Traspaso: porcentaje de fotogramas marcados. El build rígido se incluye en el total. Ningún patrón sale vetado por el rígido.
+Dos pasadas completas con el código `765baca` y una tercera, el 2026-12-14, con el **traspaso medido por barra** (`f3b489a`). El build rígido se incluye en el total. Ningún patrón sale vetado por el rígido.
 
-| Patrón | Pliegues | Hash | Barra % | Aprox. % (etapas) | Estirado p99 | Traspaso % | Total s | Unidades | Objetivos incumplidos |
-|---|---:|---|---:|---:|---:|---:|---:|---:|---|
-| 2x2_IDSC | 24 | ec1169f091458e0a | 100 | 0 | 0 | 33,9 | 0,2 | 4 374 | ninguno |
-| 2x2_PC | 70 | 6491ab6eabdf7a97 | 100 | 0 | 0 | 68,7 | 2,5 | 15 622 | ninguno |
-| 2x2_fC | 12 | 76ef953c9723b61d | 100 | 0 | 0 | 0 | 0,0 | 302 | ninguno |
-| 3x3_FC | 132 | 9677043e3a751b95 | 100 | 42,9 (1/9) | 0,144 | 45,2 | 10,0 | 53 674 | aproximado, estirado |
-| 3x3_SC | 124 | a05173b119bf9823 | 100 | 0 (0/9) | 0 | 26,4 | 9,3 | 83 378 | ninguno |
-| 4x4_SC | 162 | c5276e0a85b19961 | 100 | 50,1 (1/5) | 0,246 | 71,3 | 17,7 | 88 601 | aproximado, estirado |
-| 5x5_FC | 434 | 788697f7b9315d3e | 100 | 63,0 (3/9) | 0,324 | 52,2 | 64,2 | 273 854 | aproximado, estirado |
-| 6x6_SC | 578 | 57727df740c80690 | 100 | 82,9 (3/7) | 0,255 | 49,2 | 12,1 | 113 943 | aproximado, estirado |
-| Bookman | 482 | 92e4a8595aac70fd | 100 | 100 (6/6) | 0,394 | 79,8 | 10,5 | 170 328 | aproximado, estirado |
-| Grulla | 114 | bdd2f9b2eddecac0 | 100 | 0 (0/9) | 0 | 55,3 | 18,5 | 267 058 | ninguno |
-| Dragón asignado | 717 | 593940a86ed34f05 | 100 | 100 (3/3) | 0,400 | 90,1 | 16,2 | 81 623 | aproximado, estirado |
-| GM16 | 650 | cd557fcc747cbc87 | 100 | 30,5 (1/4) | 0,441 | 46,7 | 12,9 | 72 073 | aproximado, estirado |
-| Hu Tao | 1 481 | a599486d0207ef48 | 0 | - | - | - | 0,6 | 0 | barra: el solver de capas responde «no pliega plano», no hay figura |
-| 12x12_C, 12x12_PC, 15x15_C | - | - | - | - | - | - | > 600 | - | OMITIDOS por el límite de 600 s |
+**Traspaso por barra (cambio de criterio aprobado por el usuario el 2026-12-14, `6210a24`).** Antes se contaba el % de fotogramas marcados, y el número de fotogramas de una etapa depende del método: una interpolación de colapso tiene 2 165–2 788 fotogramas y el muelle unos 240. Ahora cada fotograma con traspaso cuenta el tramo de barra que cubre (de la mitad del hueco con el anterior a la mitad del hueco con el siguiente), así que el mismo movimiento da lo mismo con cualquier número de fotogramas. La columna de fotogramas queda solo como referencia; el umbral (traspaso ≤ línea base) no ha cambiado. Hundimiento: lo que asoma, por el lado menor, cada triángulo del plano del otro (la menor de las dos medidas), en los pares de triángulos marcados que se atraviesan en 64 posiciones de la barra repartidas por igual; en grosores de papel y en fracción del tamaño de cara (raíz del área de la menor de las dos). Es informativo, no es criterio.
 
-**Repetición.** Todas las métricas que no son tiempo salen idénticas en las dos pasadas. Tiempo total: 174,7 s y 175,4 s. En los patrones de más de 5 s la diferencia va de -6,3 % a +6,3 %: el 4x4 (-5,9 %), el 6x6 (-6,3 %) y Bookman (+6,3 %) pasan del 5 %, que para el tiempo es informativo. El 2x2_PC difiere un 11 % sobre 2,5 s.
+| Patrón | Pliegues | Hash | Barra % | Aprox. % (etapas) | Estirado p99 | Traspaso % de barra (dentro / fuera de lo aprox.) | Antes: % de fotogramas | Hundimiento p50 / p90, grosores | Hundimiento p50 / p90, fracción de cara | Total s | Unidades | Objetivos incumplidos |
+|---|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| 2x2_IDSC | 24 | ec1169f091458e0a | 100 | 0 | 0 | 31,3 (- / 31,3) | 33,9 | 1 / 62 | 0,001 / 0,093 | 0,2 | 4 374 | ninguno |
+| 2x2_PC | 70 | 6491ab6eabdf7a97 | 100 | 0 | 0 | 69,8 (- / 69,8) | 68,7 | 0 / 27 | 0,001 / 0,064 | 2,5 | 15 622 | ninguno |
+| 2x2_fC | 12 | 76ef953c9723b61d | 100 | 0 | 0 | 0 | 0 | - | - | 0,0 | 302 | ninguno |
+| 3x3_FC | 132 | 9677043e3a751b95 | 100 | 42,9 (1/9) | 0,144 | **18,1** (42,3 / 0,0) | 45,2 | 16 / 91 | 0,026 / 0,121 | 10,0 | 53 674 | aproximado, estirado |
+| 3x3_SC | 124 | a05173b119bf9823 | 100 | 0 (0/9) | 0 | 30,1 (- / 30,1) | 26,4 | **56 / 134** | **0,105 / 0,252** | 9,3 | 83 378 | ninguno |
+| 4x4_SC | 162 | c5276e0a85b19961 | 100 | 50,1 (1/5) | 0,246 | **83,3** (67,2 / 99,5) | 71,3 | 4 / 54 | 0,006 / 0,089 | 17,7 | 88 601 | aproximado, estirado |
+| 5x5_FC | 434 | 788697f7b9315d3e | 100 | 63,0 (3/9) | 0,324 | 56,3 (79,5 / 17,0) | 52,2 | 9 / 88 | 0,015 / 0,156 | 64,2 | 273 854 | aproximado, estirado |
+| 6x6_SC | 578 | 57727df740c80690 | 100 | 82,9 (3/7) | 0,255 | **69,3** (80,0 / 17,4) | 49,2 | 16 / 91 | 0,024 / 0,143 | 12,1 | 113 943 | aproximado, estirado |
+| Bookman | 482 | 92e4a8595aac70fd | 100 | 100 (6/6) | 0,394 | 79,4 (79,4 / -) | 79,8 | 6 / 60 | 0,005 / 0,056 | 10,5 | 170 328 | aproximado, estirado |
+| Grulla | 114 | bdd2f9b2eddecac0 | 100 | 0 (0/9) | 0 | 61,2 (- / 61,2) | 55,3 | 3 / 16 | 0,004 / 0,029 | 18,5 | 267 058 | ninguno |
+| Dragón asignado | 717 | 593940a86ed34f05 | 100 | 100 (3/3) | 0,400 | 95,5 (95,5 / -) | 90,1 | 2 / 23 | 0,003 / 0,038 | 16,2 | 81 623 | aproximado, estirado |
+| GM16 | 650 | cd557fcc747cbc87 | 100 | 30,5 (1/4) | 0,441 | **25,0** (80,8 / 0,4) | 46,7 | 25 / 123 | 0,017 / 0,091 | 12,9 | 72 073 | aproximado, estirado |
+| Hu Tao | 1 481 | a599486d0207ef48 | 0 | - | - | - | - | - | - | 0,6 | 0 | barra: el solver de capas responde «no pliega plano», no hay figura |
+| 12x12_C, 12x12_PC, 15x15_C | - | - | - | - | - | - | - | - | - | > 600 | - | OMITIDOS por el límite de 600 s |
+
+**Lo que cambia la medida por barra.** Donde la interpolación de un colapso tiene miles de fotogramas, contar fotogramas inflaba su peso: GM16 baja de 46,7 a 25,0 y el 3x3_FC de 45,2 a 18,1. Donde lo que tiene traspaso dura más barra que fotogramas, subía de menos: el 6x6 pasa de 49,2 a 69,3 y el 4x4 de 71,3 a 83,3. En los demás la diferencia es de 6 puntos o menos. El hundimiento muestra que los cruces hondos **no son solo del muelle**: el 3x3_SC, que llega certificado por física, tiene la mediana más honda del corpus (56 grosores, un 10 % de la cara).
+
+**Repetición.** Todas las métricas que no son tiempo salen idénticas en las tres pasadas (también las unidades de la tercera). Los segundos de la tabla son los de la primera pasada: en la tercera la máquina tenía otra carga y todos los tiempos salieron unas 2 veces más largos con las mismas unidades (el 5x5, 133 s). En las dos primeras: Tiempo total: 174,7 s y 175,4 s. En los patrones de más de 5 s la diferencia va de -6,3 % a +6,3 %: el 4x4 (-5,9 %), el 6x6 (-6,3 %) y Bookman (+6,3 %) pasan del 5 %, que para el tiempo es informativo. El 2x2_PC difiere un 11 % sobre 2,5 s.
 
 **Los omitidos.** Medido en el 12x12_C (14 657 nodos, límite 900 s): el intento de una etapa acaba a los 14 s y después la **búsqueda de la cadena de hitos** no termina en los 887 s restantes. No es el solver de la marcha. No se ha medido en el 12x12_PC ni en el 15x15_C.
 
@@ -57,11 +62,13 @@ Dos pasadas completas. Traspaso: porcentaje de fotogramas marcados. El build rí
 
 Efecto en el patrón completo. El estirado no cambia en ninguno, porque lo fija el colapso:
 
-| Patrón | Aprox. % x1 / x4 / x10 / x30 | Traspaso % x1 / x10 | Total s x1 / x10 / x30 |
+| Patrón | Aprox. % x1 / x4 / x10 / x30 | Traspaso, % de fotogramas x1 / x10 (medida anterior) | Total s x1 / x10 / x30 |
 |---|---|---|---|
 | 5x5 | 63,0 / 37,9 / 37,9 / 37,9 | 52,2 / 59,3 | 52 / 59 / 81 |
 | 6x6 | 82,9 / 66,6 / 52,2 / 52,2 | 49,2 / 58,7 | 9 / 23 / 24 |
 | 3x3_FC, 4x4, GM16, Bookman, dragón | sin cambio | sin cambio | Bookman 8 / 35 / 64; dragón 14 / 17 / 25 |
+
+El traspaso de esta tabla es el de fotogramas. Por barra, x1 da 56,3 en el 5x5 y 69,3 en el 6x6 (parte A); x10 no se ha vuelto a medir por barra.
 
 Cómo avanza la marcha: en los colapsos el papel apenas se estira (≤ 0,0009), pero los pliegues no siguen al objetivo. Entre el 3 y el 26 % del largo que debe moverse hace menos del 10 % de su giro, y el error angular crece casi en línea recta con `1 − t`. El dragón es distinto: avanza despacio y sin atascarse (~1 160 u por paso con 2 757 nodos).
 
@@ -113,26 +120,26 @@ Los 7 colapsos aproximados tienen ciclos y los 2 que llegan no. Con caras rígid
 
 Medida como **rescate**: la etapa se intenta como hoy, con los topes y el corte de hoy. Si no llega, se repite entera con el muelle del acercamiento desde el principio. Si el estirado p99 pasa de 0,005 sigue marcada como **aproximada**, con el movimiento que menos estire de los dos (muelle o interpolación). Única condición distinta: tope total x3, porque el dragón gasta 2,35 M de unidades y el tope de hoy es 1,5 M.
 
-| Patrón | Aprox. % base → M | Estirado p99 base → M | Traspaso % base → M | Total s, sin build | Unidades |
+| Patrón | Aprox. % base → M | Estirado p99 base → M | Traspaso, % de barra base → M (antes, % de fotogramas) | Total s, sin build | Unidades |
 |---|---|---|---|---|---:|
-| 3x3_FC | 42,9 → 0,0 | 0,144 → 0,000 | 45,2 → 9,5 | 10 → 9 | 47 815 |
-| 4x4 | 50,1 → 52,8 | 0,246 → 0,010 | 71,3 → 95,4 | 18 → 23 | 84 229 |
-| 5x5 | 63,0 → 48,5 | 0,324 → 0,038 | 52,2 → 52,9 | 58 → 107 | 434 092 |
-| 6x6 | 82,9 → 70,8 | 0,255 → 0,022 | 49,2 → 49,7 | 12 → 35 | 505 990 |
-| GM16 | 30,5 → 35,4 | 0,441 → 0,009 | 46,7 → 27,8 | 12 → 26 | 157 929 |
-| Bookman | 100,0 → 100,0 | 0,394 → 0,026 | 79,8 → 90,3 | 10 → 54 | 867 993 |
-| Dragón | 100,0 → 73,5 | 0,400 → 0,095 | 90,1 → 96,9 | 16 → 189 | 2 350 051 |
-| Grulla (hoy bien) | 0,0 → 0,0 | 0,000 → 0,000 | 55,3 → 55,3 | 18 → 24 | 267 058 |
-| 3x3_SC (hoy bien) | 0,0 → 0,0 | 0,000 → 0,000 | 26,4 → 26,4 | 9 → 13 | 83 378 |
+| 3x3_FC | 42,9 → 0,0 | 0,144 → 0,000 | 18,1 → 18,5 (45,2 → 9,5) | 10 → 9 | 47 815 |
+| 4x4 | 50,1 → 52,8 | 0,246 → 0,010 | 83,3 → 93,4 (71,3 → 95,4) | 18 → 23 | 84 229 |
+| 5x5 | 63,0 → 48,5 | 0,324 → 0,038 | 56,3 → 79,5 (52,2 → 52,9) | 58 → 107 | 434 092 |
+| 6x6 | 82,9 → 70,8 | 0,255 → 0,022 | 69,3 → 83,8 (49,2 → 49,7) | 12 → 35 | 505 990 |
+| GM16 | 30,5 → 35,4 | 0,441 → 0,009 | 25,0 → 28,2 (46,7 → 27,8) | 12 → 26 | 157 929 |
+| Bookman | 100,0 → 100,0 | 0,394 → 0,026 | 79,4 → 90,3 (79,8 → 90,3) | 10 → 54 | 867 993 |
+| Dragón | 100,0 → 73,5 | 0,400 → 0,095 | 95,5 → 98,0 (90,1 → 96,9) | 16 → 189 | 2 350 051 |
+| Grulla (hoy bien) | 0,0 → 0,0 | 0,000 → 0,000 | 61,2 → 61,2 (55,3 → 55,3) | 18 → 24 | 267 058 |
+| 3x3_SC (hoy bien) | 0,0 → 0,0 | 0,000 → 0,000 | 30,1 → 30,1 (26,4 → 26,4) | 9 → 13 | 83 378 |
 
 - Estirado: los 7 patrones cumplen el objetivo de 0,10 (hoy, ninguno).
 - Aproximado ≤ 25 %: solo el 3x3_FC lo cumple. Los demás siguen marcados, con un movimiento mucho menos falso.
-- **El traspaso empeora en 5 de 7**, y su objetivo es no pasar de la línea base: mucho en el 4x4 (+24 puntos), Bookman (+10) y el dragón (+7); menos de 1 punto en el 5x5 y el 6x6. Baja en el 3x3_FC (-36) y GM16 (-19). Causa sin identificar: el muelle no sabe de contacto, pero no se ha medido qué capas se cruzan.
+- **El traspaso empeora en 6 de 7** (por barra, corregido el 2026-12-14), y su objetivo es no pasar de la línea base: el 5x5 +23 puntos, el 6x6 +15, Bookman +11, el 4x4 +10, GM16 +3 y el dragón +2,5; el 3x3_FC casi igual (+0,4). Medido por fotogramas, como se escribió primero, parecía bajar en el 3x3_FC (-36) y GM16 (-19) y no tocar el 5x5 ni el 6x6: era el cambio en el número de fotogramas (E1). Qué capas se cruzan: E2.
 - **El dragón pasa a incumplir el tiempo**: 189 s frente a 120 s. El 5x5 se queda cerca (107 s más 6 s de build). El reloj de esta máquina varía mucho entre pasadas con casi las mismas unidades (el 4x4, de 10 a 23 s): para comparar, mejor las unidades.
 - Lo que hoy llega no cambia: la grulla y el 3x3_SC dan las mismas métricas y las mismas unidades. Aplicado **siempre**, en cambio, los estropea (46 % y 61 % aproximado).
 - Las cinco invertidas de Bookman estiran menos con la interpolación (0,008–0,026) que con el muelle (0,028–0,045): por eso se compara.
-- Todas las invertidas que hoy fallan en el 5x5, el 6x6 y el dragón llegan certificadas con el muelle, sin subir el tope por etapa. Subirlo además a x10 no aporta: mismo estirado y más traspaso (5x5 57,6 %, 6x6 60,6 %).
-- Empezar el muelle en el corte, en vez de al principio, también funciona (3x3_FC y 4x4 certificados, estirado 0,0032 y 0,0030), pero Bookman pasa a 187 s con carga y su traspaso a 98,2 %. El 4x4, en cambio, solo queda certificado así o sin corte: con el muelle desde el principio estira 0,0099.
+- Todas las invertidas que hoy fallan en el 5x5, el 6x6 y el dragón llegan certificadas con el muelle, sin subir el tope por etapa. Subirlo además a x10 no aporta: mismo estirado y más traspaso (5x5 57,6 %, 6x6 60,6 % de fotogramas; no se ha vuelto a medir por barra).
+- Empezar el muelle en el corte, en vez de al principio, también funciona (3x3_FC y 4x4 certificados, estirado 0,0032 y 0,0030), pero Bookman pasa a 187 s con carga y su traspaso a 98,2 % de fotogramas (no se ha vuelto a medir por barra). El 4x4, en cambio, solo queda certificado así o sin corte: con el muelle desde el principio estira 0,0099.
 
 ### Prueba corta del calendario por profundidad (candidata b)
 
@@ -140,7 +147,7 @@ Las capas exteriores se abren primero; cada pliegue se mueve durante una fracci�
 
 | Colapso | Sin calendario | Profundidad w=0,6 |
 |---|---|---|
-| GM16 | no llega (0,168·D) | **LLEGA**: estirado 0,0009, traspaso 46,7 → 15,8 % |
+| GM16 | no llega (0,168·D) | **LLEGA**: estirado 0,0009, traspaso por barra 25,0 → 22,1 % (por fotogramas 46,7 → 15,8) |
 | 3x3_FC | llega | llega |
 | 4x4 | llega | **no llega** (0,124·D) |
 | 5x5 | no llega (0,100·D) | no llega (0,197·D) |
@@ -157,10 +164,10 @@ La columna de barra usa la barra aproximada de la línea base (469,4 puntos).
 | Candidata | Barra a la que da respuesta medida | Coste | Riesgo | Prueba que la confirma o la descarta |
 |---|---|---|---|---|
 | **(a) Reajustar topes** hacia los 120 s | 7,3 % (invertidas 5x5 y 6x6). El dragón no cabe: 441 s y sin llegar | Bajo: constantes | Bajo. Sube el tiempo de los que no llegan (Bookman 8 → 35 s con x10) y el traspaso de 5x5 y 6x6 | Hecha (parte B): x10 basta para esas 4 etapas, pero M ya las resuelve sin subirlo |
-| **(a') Corregir el corte** | 19,8 % (3x3_FC y 4x4) | Bajo | Medio: sin corte, los que no llegan gastan todo el tope; el traspaso del 4x4 sube de 71 a 93 % | Hecha. Falta un criterio que separe estos dos de GM16 y Bookman |
+| **(a') Corregir el corte** | 19,8 % (3x3_FC y 4x4) | Bajo | Medio: sin corte, los que no llegan gastan todo el tope; el traspaso del 4x4 sube de 71 a 93 % de fotogramas (por barra la base es 83,3; sin corte no se ha vuelto a medir) | Hecha. Falta un criterio que separe estos dos de GM16 y Bookman |
 | **(b) Calendario por profundidad** | 6,5 % (solo GM16) | Medio: ventanas por pliegue y profundidad de capa | Alto si se aplica siempre (estropea 3x3_SC); bajo si solo es rescate | Hecha: pasa en GM16, falla en 4x4, 5x5 y Bookman |
 | **(c) Maniobras ORIZU** (squash, pétalo, oreja) | Sin medir | Alto: nuevas operaciones en `flat_milestones` y búsqueda más cara, que ya es lo que no termina en el 12x12 | Alto: en GM16 y Bookman no hay recta que separe (#2750) | Sin hacer: contar, en los 7 colapsos, cuántos admiten una maniobra certificable como paso previo |
-| **(M) Muelle hacia el hito en vez de la interpolación** | Estirado: 100 % de los tramos que incumplen. Certifica además 7 tramos, el 20,3 % de la barra: el colapso 3x3_FC y las 6 invertidas de 5x5, 6x6 y dragón | Medio: el muelle ya existe; faltan la política y sus tests | Medio: traspaso al alza en 5 de 7; el dragón tarda 189 s; el movimiento no se ha mirado en pantalla | Hecha: estirado < 0,10 en 7 de 7; el criterio del diseño (mitad de estirado **sin** subir el traspaso) lo cumplen 3x3_FC y GM16 |
+| **(M) Muelle hacia el hito en vez de la interpolación** | Estirado: 100 % de los tramos que incumplen. Certifica además 7 tramos, el 20,3 % de la barra: el colapso 3x3_FC y las 6 invertidas de 5x5, 6x6 y dragón | Medio: el muelle ya existe; faltan la política y sus tests | Medio: traspaso al alza en 6 de 7 (por barra); el dragón tarda 189 s; el movimiento no se ha mirado en pantalla | Hecha: estirado < 0,10 en 7 de 7; el criterio del diseño (mitad de estirado **sin** subir el traspaso) no lo cumple ninguno midiendo por barra (el 3x3_FC sube 0,4 puntos y GM16 3,2; por fotogramas parecía que sí en esos dos) |
 
 ### Recomendación
 
@@ -172,7 +179,7 @@ La puerta señala a los colapsos, y la solución prevista para ellos, el calenda
 
 (a) no hace falta si se construye M.
 
-Antes de construir hay una decisión del usuario: **M mejora mucho el estirado a cambio de más traspaso** y de más tiempo en el dragón. Con los objetivos tal como están escritos, 4x4, 5x5, 6x6, Bookman y dragón incumplirían el de traspaso, y el dragón el de tiempo.
+Antes de construir hay una decisión del usuario: **M mejora mucho el estirado a cambio de más traspaso** y de más tiempo en el dragón. Con los objetivos tal como están escritos y el traspaso por barra, los 7 incumplirían el de traspaso (el 3x3_FC por 0,4 puntos), y el dragón el de tiempo.
 
 ### Lo que sigue sin saberse
 
@@ -188,7 +195,7 @@ Antes de construir hay una decisión del usuario: **M mejora mucho el estirado a
 
 Medido el 2026-12-14 en `spike/tope-por-etapa` (`54bf712`, no se fusiona). M es el de la parte D: muelle desde el principio solo si la etapa no llega, `SPIKE_MUELLE=0.1` y tope total x3. Base y M reproducen la parte D con las mismas unidades. Durante parte de las medidas la máquina tenía otra carga, así que los segundos de esta sección no se comparan entre sí; se comparan las **unidades**.
 
-### E1. El traspaso del banco cuenta fotogramas, y M cambia cuántos hay
+### E1. El traspaso del banco contaba fotogramas, y M cambia cuántos hay
 
 El banco mide el traspaso como % de **fotogramas** marcados. La interpolación de un colapso tiene muchos fotogramas (2 165 en el 3x3_FC y 2 788 en el 4x4) y el muelle unos 240. Al cambiar el reparto de fotogramas, el % se mueve aunque el papel no cambie. Medido también como % de la **barra** (arco) con traspaso:
 
@@ -202,7 +209,7 @@ El banco mide el traspaso como % de **fotogramas** marcados. La interpolación d
 | GM16 | 46,7 → **27,8** | 25,0 → 28,1 |
 | 3x3_FC | 45,2 → **9,5** | 18,2 → 18,5 |
 
-**Corrección de la parte D:** el traspaso no baja en el 3x3_FC ni en GM16, ni sube menos de 1 punto en el 5x5 y el 6x6. Por barra, M lo sube en 6 de 7 y deja igual el 3x3_FC. Con el objetivo escrito en % de fotogramas, un tramo con menos fotogramas «mejora» sin que cambie nada en pantalla. Cambiar la métrica es decisión del usuario; los umbrales no se han tocado.
+**Corregido el 2026-12-14.** El usuario aprobó medir el traspaso por barra (`6210a24`, `f3b489a`) y la parte A y la tabla de la parte D ya lo usan. La columna «% barra» de esta sección se calculó antes con una regla provisional (cada hueco entre fotogramas cuenta si lo tiene el fotograma que lo cierra); la medida del banco reparte cada fotograma a medio hueco por cada lado, y las dos difieren 0,3 puntos o menos en estos siete patrones (4x4 83,5 frente a 83,3 en la base). **Corrección de la parte D:** el traspaso no baja en el 3x3_FC ni en GM16, ni sube menos de 1 punto en el 5x5 y el 6x6. Por barra, M lo sube en 6 de 7 y deja igual el 3x3_FC. Con el objetivo escrito en % de fotogramas, un tramo con menos fotogramas «mejora» sin que cambie nada en pantalla. Cambiar la métrica es decisión del usuario; los umbrales no se han tocado.
 
 ### E2. Dónde está el traspaso de más
 
@@ -286,7 +293,7 @@ Combinarlos solo ayuda si b va **sin** el corte de hoy, y entonces depende del p
 ### E6. Recomendación
 
 1. **M sí, como rescate**, pero sabiendo lo que se cambia. M convierte el estirado (caras alargadas un 14–44 % en la interpolación) en arrugas y cruces más hondos, sobre todo entre vecinas de bisagra y entre partes que no están apiladas. Los dos movimientos son falsos. El de M llega al hito, no salta y no estira por encima del 0,10. La regla previa del usuario admite el traspaso en el movimiento de los patrones complejos si se avisa (2026-11-13), y el estirado tiene objetivo; eso apoya a M. Pero el objetivo escrito («traspaso ≤ línea base») lo incumple en 6 de 7 midiendo por barra. Decide el usuario.
-2. **Antes de construir: medir el traspaso por barra**, no por fotogramas. Con fotogramas, M parece arreglar el 3x3_FC y GM16 y parece no tocar el 5x5 ni el 6x6, y las cuatro cosas son falsas.
+2. **Antes de construir: medir el traspaso por barra**, no por fotogramas (hecho el 2026-12-14: parte A). Con fotogramas, M parece arreglar el 3x3_FC y GM16 y parece no tocar el 5x5 ni el 6x6, y las cuatro cosas son falsas.
 3. **Cotas del rescate:** una por etapa, como ya está. **Nada de tope de unidades** (tira la ganancia). Para el tiempo del dragón, abaratar el muelle (`d6s2`) solo en mallas grandes; en el resto, el muelle completo. El umbral de tamaño necesita más patrones grandes para no salir de uno solo.
 4. **b**, todavía no junto con M: sin el corte de hoy y con un tope 30 veces mayor, sirve a GM16 y perjudica al 4x4.
 
@@ -294,11 +301,100 @@ Combinarlos solo ayuda si b va **sin** el corte de hoy, y entonces depende del p
 
 - El tiempo del dragón con `d6s2` con la máquina libre (la estimación es de ~60 s).
 - Si algún criterio barato (nodos, profundidad, ciclos de precedencia) separa los colapsos a los que sirve b.
-- Si una energía de contacto ligera en el muelle (que hoy no sabe de capas) bajaría los cruces hondos sin volver a estirar. No se ha probado.
-- La parte D usó el traspaso por fotogramas en su tabla de decisión; las conclusiones sobre traspaso de esa tabla deben leerse con E1.
+- Si una energía de contacto ligera en el muelle (que hoy no sabe de capas) bajaría los cruces hondos sin volver a estirar: respondido en la parte F (baja la profundidad, no el traspaso ni la arruga).
+- La parte D usó el traspaso por fotogramas en su tabla de decisión; corregida el 2026-12-14 con la medida por barra.
+
+## F. Prueba corta de M con resistencia ligera entre capas
+
+Pregunta: el muelle del rescate (M) no sabe de capas; si se le añade una resistencia ligera al contacto, ¿bajan los cruces hondos y deja de arrugarse sin volver a estirar ni a saltar? Código en `spike/tope-por-etapa` (`1c1dfef`, `2a8f999`); nada de esto va a producción. Traspaso medido por barra (parte A).
+
+### F1. Lo que ya estaba descartado y cómo se ha evitado repetirlo
+
+- **Barrera de contacto en todo el modelo** (cambio archivado `modelo-energia-plegado`): resolvía el contacto **estirando** (14–19 %) y se abandonó. Aquí no hay barrera: es una penalización **blanda** (finita, nunca bloquea) y solo vive dentro del muelle del rescate. La marcha normal no cambia, y por eso la grulla y el 3x3_SC, que no usan el rescate, tienen que salir idénticos (salen idénticos, con las mismas unidades).
+- **Contacto en la bisagra**: refutado (error ≥ 8,2e-3). Aquí se excluyen los pares de caras que comparten arista.
+- **Barrera solo para pares tranquilos de orden conocido**: bloqueaba o estiraba un 6–50 % y costaba de 7 a 10 veces más. Aquí la fuerza es ligera y deja una holgura `d0` (2 grosores): un cruce poco hondo no se empuja, así el muelle no tiene que estirar para cumplirlo.
+- **CCD como freno global**: congela el papel y `toi_limited` no ve los bloqueos. El tope por CCD **no se ha probado** por eso.
+
+**Diseño probado.** En cada paso de Newton del muelle se buscan los pares de triángulos que se atraviesan (los mismos que cuenta el banco), sin los vecinos de bisagra. Para cada par se toma la orientación con menos asomo y el nodo más hondo del lado menor; con el plano de la otra cara congelado en ese paso, la energía es `k·(h − d0)²/2` si `h > d0`. Solo entra el bloque diagonal de la Hessiana (la dispersión de Skyline es fija). Variables: `SPIKE_CONTACTO_K`, `SPIKE_CONTACTO_D0` (en grosores) y `SPIKE_CONTACTO_MODO=apilados` (solo pares de caras apiladas en el hito de **llegada**; la primera versión miraba el de partida, que en un colapso es el papel plano, y daba lo mismo que M: esos datos se han tirado).
+
+**Fuerzas.** Piloto en el 4x4 y el 3x3_FC con `k` = 0,01, 0,1, 1, 10 y 100 (`d0` = 2 grosores), `k` = 1 con `d0` = 20 grosores y «apilados» con `k` = 0,1. Lote completo con `k` = 0,01 (`c001`) y `k` = 0,1 (`c01`): los 7 patrones con colapso aproximado más la grulla y el 3x3_SC de control. El dragón con las cotas `d6s2` de la parte E. Una pasada por variante.
+
+### F2. Resultados
+
+M = rescate con muelle (`SPIKE_MUELLE_EN=rescate`, `SPIKE_MUELLE=0.1`, `SPIKE_TOTAL_X=3`). Hundimiento en todo el patrón (64 posiciones de barra). «Salto» = el mayor salto entre fotogramas dividido por la mediana, en el peor tramo aproximado de la base.
+
+| Patrón | Variante | Aprox. % | Etapas cert. | Estirado p99 | Traspaso % de barra (dentro / fuera) | Hundimiento p50 / p90, grosores | Salto máx. / mediana | Unidades | s |
+|---|---|---:|---:|---:|---|---:|---:|---:|---:|
+| 4x4 | base | 50,1 | 4/5 | 0,246 | 83,3 (67,2 / 99,5) | 4 / 54 | 28,3 | 88 601 | 81 |
+| | M | 52,8 | 4/5 | 0,010 | 93,4 (87,9 / 99,5) | 4 / 46 | 2,1 | 84 229 | 28 |
+| | M + k 0,01 | **0,0** | **5/5** | 0,000 | 89,3 (- / 89,3) | 3 / 34 | - | 84 382 | 16 |
+| | M + k 0,1 | 64,4 | 4/5 | 0,011 | 96,0 (94,0 / 99,5) | 3 / 30 | 1,8 | 84 770 | 89 |
+| 5x5 | base | 63,0 | 6/9 | 0,324 | 56,3 (79,5 / 17,0) | 9 / 88 | 6,8 | 273 854 | 145 |
+| | M | 48,5 | 8/9 | 0,038 | 79,5 (94,7 / 65,2) | 4 / 24 | 2,2 | 434 092 | 131 |
+| | M + k 0,01 | 51,6 | 8/9 | 0,039 | 81,6 (97,8 / 64,4) | 2 / 15 | 2,1 | 438 378 | 80 |
+| | M + k 0,1 | 49,5 | 8/9 | 0,044 | 79,9 (92,5 / 67,5) | 1 / 5 | 2,5 | 450 946 | 130 |
+| 6x6 | base | 82,9 | 4/7 | 0,255 | 69,3 (80,0 / 17,4) | 16 / 91 | 5,0 | 113 943 | 16 |
+| | M | 70,8 | 6/7 | 0,022 | 83,8 (89,7 / 69,4) | 7 / 79 | 2,2 | 505 990 | 34 |
+| | M + k 0,01 | 73,6 | 6/7 | 0,024 | 88,5 (94,7 / 71,3) | 2 / 40 | 2,0 | 528 662 | 32 |
+| | M + k 0,1 | 82,0 | 5/7 | 0,037 | 90,2 (97,4 / 57,3) | 3 / 23 | 2,0 | 554 936 | 90 |
+| Bookman | base | 100 | 0/6 | 0,394 | 79,4 (79,4 / -) | 6 / 60 | 2,3 | 170 328 | 16 |
+| | M | 100 | 0/6 | 0,026 | 90,3 (90,3 / -) | 7 / 72 | 2,1 | 867 993 | 38 |
+| | M + k 0,01 | 93,8 | 1/6 | 0,051 | 98,2 (98,2 / 98,4) | 3 / 37 | 1,9 | 850 509 | 63 |
+| | M + k 0,1 | 100 | 0/6 | 0,044 | 97,6 (97,6 / -) | 2 / 25 | 1,9 | 874 391 | 68 |
+| Dragón (d6s2) | base | 100 | 0/3 | 0,400 | 95,5 (95,5 / -) | 2 / 23 | 5,4 | 81 623 | 20 |
+| | M | 77,1 | 2/3 | 0,095 | 98,0 (98,1 / 97,8) | 4 / 28 | 1,6 | 871 347 | 48 |
+| | M + k 0,01 | 94,3 | 1/3 | 0,095 | 95,0 (94,9 / 96,9) | 2 / 26 | 1,5 | 871 369 | 62 |
+| | M + k 0,1 | 100 | 0/3 | 0,095 | 97,7 (97,7 / -) | 2 / 16 | 2,4 | 960 011 | 74 |
+| GM16 | base | 30,5 | 3/4 | 0,441 | 25,0 (80,8 / 0,4) | 25 / 123 | 9,6 | 72 073 | 17 |
+| | M | 35,4 | 3/4 | 0,009 | 28,2 (78,9 / 0,4) | 34 / 120 | 2,3 | 157 929 | 21 |
+| | M + k 0,01 | 40,1 | 3/4 | 0,011 | 37,9 (93,9 / 0,4) | 14 / 64 | 2,1 | 160 046 | 20 |
+| | M + k 0,1 | 43,2 | 3/4 | 0,019 | 36,9 (84,8 / 0,4) | 8 / 44 | 1,9 | 162 112 | 21 |
+| 3x3_FC | base | 42,9 | 8/9 | 0,144 | 18,1 (42,3 / 0,0) | 16 / 91 | 50,7 | 53 674 | 16 |
+| | M | 0,0 | 9/9 | 0,000 | 18,5 (- / 18,5) | 83 / 166 | - | 47 815 | 12 |
+| | M + k 0,01 | 63,5 | 8/9 | 0,008 | 47,1 (74,0 / 0,0) | 34 / 84 | 1,5 | 48 880 | 15 |
+| | M + k 0,1 | 0,0 | 9/9 | 0,000 | 50,8 (- / 50,8) | 16 / 35 | - | 48 756 | 12 |
+| Grulla, 3x3_SC | las cuatro | 0 | 9/9 | 0 | 61,2 y 30,1 | 3 / 16 y 56 / 134 | - | 267 058 y 83 378 | - |
+
+**Piloto** (4x4 / 3x3_FC): con `k` = 1 el 3x3_FC estira 0,119 en el muelle, el rescate se rechaza y vuelve la interpolación (salto de 50,7 veces la mediana); el 4x4 queda en 69,6 % aproximado y estirado 0,029. Con `k` = 10, 0,078 y 0,025 de estirado y 76,5 % / 71,4 % aproximado. Con `k` = 100 los dos estiran por encima de 0,10 y salen igual que la base. `d0` = 20 grosores con `k` = 1: 68,2 % / 70,0 % aproximado, estirado 0,011 / 0,009. «Apilados» con `k` = 0,1 (4x4, 6x6, 3x3_FC): 64,0 / 81,2 / 64,4 % aproximado, traspaso 95,5 / 86,9 / 55,7 %, sin ventaja sobre `k` = 0,1 sin filtro.
+
+**Cruces en las etapas que rescata el muelle** (24 posiciones de barra por etapa; p50 / p90 en grosores y % de pares por encima de 50 grosores):
+
+| Patrón (etapa) | base | M | M + k 0,01 | M + k 0,1 |
+|---|---|---|---|---|
+| 3x3_FC (e1) | 18 / 83, 13 % | 68 / 171, 73 % | 30 / 85, 38 % | 15 / 42, 8 % |
+| 4x4 (e1) | 35 / 122, 37 % | 32 / 94, 34 % | 16 / 58, 15 % | 5 / 28, 3 % |
+| 5x5 (e1) | 25 / 106 | 27 / 103 | 12 / 68 | 3 / 26 |
+| 6x6 (e1) | 27 / 106 | 50 / 130 | 26 / 97 | 5 / 32 |
+| Bookman (e1) | 10 / 100 | 39 / 125 | 8 / 72 | 2 / 10 |
+| Dragón (e1) | 11 / 55 | 18 / 72 | 10 / 49 | 5 / 32 |
+| GM16 (e1) | 36 / 137, 40 % | 35 / 119, 37 % | 14 / 63, 15 % | 7 / 41, 8 % |
+
+El número de pares que se cruzan **sube** con la resistencia: en la e1 de Bookman 13 838 (base), 21 349 (M), 43 303 (k 0,01) y 99 238 (k 0,1); en la del dragón 38 560, 57 486, 137 946 y 240 700.
+
+### F3. Lo que se ve
+
+Tiras de 6 fotogramas de la etapa rescatada (arriba la base, en medio M, abajo M + `k` 0,1; rojo = cara con traspaso; la barra roja bajo cada fotograma es la parte del tramo con traspaso hasta ese punto). Se quedan fuera del repositorio.
+
+- **4x4, 6x6, 3x3_FC, Bookman**: la fila con resistencia **se arruga igual que M**: onda desde una esquina, caras curvadas, una bola al final. El rojo no desaparece; se reparte en trozos más pequeños y aparece antes. En Bookman se concentra en bordes y solapas.
+- **5x5 (invertida)**: la base es una hoja casi plana con manchas rojas; M y M + resistencia descuelgan una bolsa por debajo, y con resistencia hay **más** superficie roja, repartida por toda la hoja.
+- **Dragón**: la base encoge rígida y el rojo llega tarde; M y M + resistencia se arrugan como tela, con resistencia los puntos rojos son más pequeños. El final es parecido en las tres.
+- **GM16**: la base es la estrella de la interpolación; M dobla el cuadrado como tela y acaba en la forma del pájaro; con resistencia se arruga antes y una solapa queda fuera durante un tramo. Más desordenado que M.
+
+### F4. Conclusión
+
+1. **La resistencia hace lo que promete en lo local**: con `k` = 0,1 el p90 del hundimiento en las etapas rescatadas baja a la mitad o menos (3x3_FC 171 → 42 grosores; los pares de más de 50 grosores, del 73 % al 8 %), sin volver a saltar (1,4–2,5 veces la mediana, como M) y con estirado por debajo de 0,10.
+2. **No quita la arruga** (se ve en todas las tiras) y **cambia cruces hondos por muchos cruces someros**: el traspaso por barra sube respecto a M en 6 de 7 con `k` = 0,1 (3x3_FC 18,5 → 50,8; GM16 28,2 → 36,9; Bookman 90,3 → 97,6; 6x6 83,8 → 90,2) y en 5 de 7 con `k` = 0,01. Contra el objetivo escrito (traspaso ≤ línea base): M no lo cumple en ninguno; `k` = 0,01 solo en el dragón (95,0 frente a 95,5) y `k` = 0,1 en ninguno.
+3. **Qué etapa llega es una lotería**, como con la barrera: `k` = 0,01 certifica el 4x4 entero y una etapa de Bookman, pero pierde una del dragón y la del 3x3_FC; `k` = 0,1 conserva el 3x3_FC y pierde una del 6x6 y las dos del dragón. La parte aproximada empeora respecto a M en 5 de 7 con cualquiera de las dos fuerzas. Con `k` ≥ 1 vuelve el estirado y, al rechazarse el rescate, la interpolación con su salto.
+4. **Coste**: las unidades apenas cambian (0–10 %), pero **no cuentan la detección de cruces**, que se rehace 500–630 veces por rescate (hasta 6 millones de pares revisados en el dragón). Los segundos suben hasta unas 3 veces (4x4 28 → 89 s, 6x6 34 → 90 s, Bookman 38 → 68 s), con la máquina cargada de forma desigual.
+
+**Recomendación: no añadir la resistencia a M.** Baja la profundidad, pero no el traspaso que mide el criterio ni la arruga que se ve, y vuelve imprevisible qué etapas llegan. Si el usuario prefiere cruces menos hondos aunque sean más, `k` = 0,01 es la que menos daña. Hipótesis, no medida: la arruga viene de que el muelle tira de todo el papel hacia el hito a la vez, sin orden de pliegue; repeler capas no da ese orden.
+
+**Lo que sigue sin saberse.** Cada variante se ha corrido una vez y el resultado por etapa es caótico (cambiar `k` de 0,01 a 0,1 cambia qué etapas llegan); `d0` solo se ha probado con 2 y 20 grosores; «apilados» solo con `k` = 0,1 en tres patrones; los segundos tienen ruido por la carga de la máquina (la base del 4x4 tardó 81 s en este lote y 17,7 s en la parte A).
 
 ## Reproducir
 
 Rama `spike/tope-por-etapa`, banco `sequence_bench_test` con `--profile ci`. Variables: `SPIKE_TOPE_X`, `SPIKE_TOTAL_X`, `SPIKE_SIN_CORTE=1`, `SPIKE_DIARIO=<archivo>`, `SPIKE_CAL=prof|profinv|prec|precinv|azar` con `SPIKE_ANCHO`, `SPIKE_MUELLE=<estirado máximo>` y `SPIKE_MUELLE_EN=fin|corte|inicio|rescate`. Sin variables, la rama da la línea base.
 
 Parte E: `SPIKE_PARES=<archivo>` (pares marcados por fotograma, con su corte, su hundimiento y la separación de capas en los dos hitos), `SPIKE_VOLCADO=<prefijo>` (la pista entera, `.json` y `.f32`), las cotas del rescate `SPIKE_MUELLE_DESDE`, `SPIKE_MUELLE_SALTO`, `SPIKE_MUELLE_ITERS` y `SPIKE_MUELLE_TOPE`, y el pintado `spike_m_render_test` (`SPIKE_R_DUMPS=base;m`, `SPIKE_R_STAGE`, `SPIKE_R_FRACS`, `SPIKE_R_OUT`).
+
+Parte F: además de las variables de M, `SPIKE_CONTACTO_K=<k>` (sin ella o con 0, no hay resistencia), `SPIKE_CONTACTO_D0=<holgura en grosores>` (2 por defecto) y `SPIKE_CONTACTO_MODO=apilados`.
