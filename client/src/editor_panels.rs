@@ -66,6 +66,40 @@ pub(crate) const MORE_ACTIONS_ICON: &str = "…";
 /// está en ninguna fuente de egui; «🗙» (U+1F5D9) es el que usa la propia egui.
 pub(crate) const CLOSE_ICON: &str = "🗙";
 
+/// Ancho minimo y maximo del panel del editor. Sin tope, una fila que no se
+/// parte (un texto de progreso largo) ensanchaba el panel y se comia el lienzo.
+pub(crate) const PANEL_MIN_WIDTH: f32 = 220.0;
+pub(crate) const PANEL_MAX_WIDTH: f32 = 360.0;
+
+/// El panel izquierdo del editor: ancho acotado y contenido desplazable. El
+/// limite se sostiene aunque aparezca otro widget que no se parta.
+pub(crate) fn editor_side_panel<R>(
+    ctx: &egui::Context,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<egui::containers::scroll_area::ScrollAreaOutput<R>> {
+    egui::SidePanel::left("editor_panel")
+        .default_width(230.0)
+        .width_range(PANEL_MIN_WIDTH..=PANEL_MAX_WIDTH)
+        .show(ctx, |ui| {
+            // `ScrollArea::vertical` EXPANDE su ancho al del contenido que no se
+            // parte (medido en egui 0.33.3: `(false, false) => max(content)`), y
+            // el panel se ensancha con el. Se dibuja en un hijo recortado al
+            // rectangulo disponible y al panel solo se le reserva ese rectangulo.
+            let rect = ui.available_rect_before_wrap();
+            let mut child = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::top_down(egui::Align::Min)),
+            );
+            child.set_clip_rect(rect.intersect(ui.clip_rect()));
+            let out = egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(&mut child, add_contents);
+            ui.allocate_rect(rect, egui::Sense::hover());
+            out
+        })
+}
+
 /// Panel izquierdo + menú contextual + diálogo de violaciones.
 #[allow(clippy::too_many_arguments)]
 pub fn editor_panels(
@@ -93,7 +127,7 @@ pub fn editor_panels(
     }
     let mut mutated = false;
 
-    egui::SidePanel::left("editor_panel").default_width(230.0).show(ctx, |ui| {
+    editor_side_panel(ctx, |ui| {
         ui.add_space(4.0);
         let current = stage.0.current();
         // UNA fila para todo: las tres herramientas de pliegue y el ARBOL.
@@ -146,13 +180,12 @@ pub fn editor_panels(
             let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0, &mut panels.view.0);
             mutated |= paper_mutated;
             if paper_reset {
-                rejection.0 = None;
-                feedback.0 = BuildFeedback::Idle;
-                // La VISTA también vuelve al inicio: sin giro, encuadrando la
-                // hoja nueva (ver `EditorView::reset`, que la reconstruye en el
-                // siguiente fotograma). Si no, la hoja en blanco aparecía girada
-                // y con el zoom y el encuadre del patrón anterior.
-                panels.view.0 = None;
+                forget_the_old_drawing(
+                    &mut rejection.0,
+                    &mut feedback.0,
+                    &mut focus.0,
+                    &mut panels.view.0,
+                );
             }
             return;
         }
@@ -181,13 +214,20 @@ pub fn editor_panels(
         // estructura, como los PDF de Lang). El cálculo corre en `drive_mv_assign`.
         ui.add_space(6.0);
         ui.separator();
-        crate::mv_assign_ui::mv_assign_panel(
+        // Pulsar un sitio del informe lo enfoca y CENTRA el lienzo en él (spec).
+        if let Some(p) = crate::mv_assign_ui::mv_assign_panel(
             ui,
             &mut panels.mv,
             &document.0,
-            selection.0.len(),
-            &mut focus.0,
-        );
+            selection.0.selected(),
+        ) {
+            focus.0 = Some(p);
+            panels.view.0 = Some(crate::mv_assign_ui::center_view_on(
+                panels.view.0,
+                document.0.paper_extent(),
+                p,
+            ));
+        }
 
         // Axiomas de Huzita-Justin (6.6): visible solo con la herramienta
         // activa. Cambiar de axioma reinicia los picks; el estado y la
@@ -205,16 +245,19 @@ pub fn editor_panels(
         let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0, &mut panels.view.0);
         mutated |= paper_mutated;
         if paper_reset {
-            rejection.0 = None;
-            feedback.0 = BuildFeedback::Idle;
-            // Ver el mismo bloque en la fase Árbol: la vista vuelve al inicio.
-            panels.view.0 = None;
+            forget_the_old_drawing(
+                &mut rejection.0,
+                &mut feedback.0,
+                &mut focus.0,
+                &mut panels.view.0,
+            );
         }
 
         // Rejilla configurable (6.4 + 7.1): divisiones, familias y visibilidad.
         ui.add_space(6.0);
         ui.separator();
         mutated |= grid_panel(ui, &mut document.0, &mut panels.grid_view);
+        marks_toggle(ui, &mut panels.marks);
 
         // Capas.
         ui.add_space(6.0);
@@ -737,6 +780,29 @@ const ROTATE_CW_ICON: &str = "↻ 15°";
 /// MOSTRAR el panel no puede editar el documento, pase lo que pase con el rango.
 const PAPER_SIDE_RANGE: std::ops::RangeInclusive<f64> = 0.1..=f64::MAX;
 
+/// Lo que «Empezar de cero» olvida además del documento: todo lo que SEÑALA el
+/// dibujo anterior. Una sola función para las dos llamadas (fase Árbol y resto),
+/// porque cuando eran dos copias del mismo bloque a las dos se les olvidó el
+/// enfoque, y la cruz rosa quedaba sobre la hoja en blanco.
+/// - el marcador del último rechazo y el aviso de construcción;
+/// - la cruz del ENFOQUE, que pone pulsar un sitio del informe de montes y
+///   valles o de la lista de fallos del 3D;
+/// - la VISTA: vuelve al inicio, sin giro y encuadrando la hoja nueva (ver
+///   `EditorView::reset`, que la reconstruye en el siguiente fotograma). Si no,
+///   la hoja en blanco aparecía girada y con el zoom y el encuadre del patrón
+///   anterior.
+fn forget_the_old_drawing(
+    rejection: &mut Option<crate::editor_ui::RejectionInfo>,
+    feedback: &mut BuildFeedback,
+    focus: &mut Option<(f64, f64)>,
+    view: &mut Option<crate::editor_view::EditorView>,
+) {
+    *rejection = None;
+    *feedback = BuildFeedback::Idle;
+    *focus = None;
+    *view = None;
+}
+
 /// Panel de PAPEL (7.0): forma (cuadrado/rectángulo) y tamaño. Aplicar recorta
 /// la geometría al nuevo bbox (nunca la borra). Un papel poligonal importado se
 /// muestra de solo lectura, con la opción de reemplazarlo por cuadrado/rect.
@@ -822,7 +888,7 @@ fn paper_panel(
         if ui
             .button(FLIP_H_ICON)
             .on_hover_text(
-                "espejo izquierda-derecha del papel y del dibujo; no cambia montaña por valle                  (Ctrl+Z lo deshace)",
+                "espejo izquierda-derecha del papel y del dibujo; no cambia montaña por valle (Ctrl+Z lo deshace)",
             )
             .clicked()
         {
@@ -832,7 +898,7 @@ fn paper_panel(
         if ui
             .button(FLIP_V_ICON)
             .on_hover_text(
-                "espejo arriba-abajo del papel y del dibujo; no cambia montaña por valle                  (Ctrl+Z lo deshace)",
+                "espejo arriba-abajo del papel y del dibujo; no cambia montaña por valle (Ctrl+Z lo deshace)",
             )
             .clicked()
         {
@@ -880,6 +946,15 @@ fn paper_panel(
         reset = true;
     }
     (mutated, reset)
+}
+
+/// La casilla «Ver marcas»: oculta los marcadores de fallo del lienzo (vértices que no cumplen
+/// y sitios de un aviso) sin tocar el aviso ni el documento. Es de vista.
+fn marks_toggle(ui: &mut egui::Ui, marks: &mut crate::final_figure_ui::MarksVisibleRes) {
+    ui.checkbox(&mut marks.0, "Ver marcas").on_hover_text(
+        "muestra u oculta en el lienzo los marcadores de fallo (vértices que no cumplen y los \
+         sitios de un aviso)",
+    );
 }
 
 /// Panel de REJILLA (6.4 + 7.1): divisiones con x2/÷2 (como ORIPA), familias
@@ -1110,6 +1185,7 @@ fn assignment_label(a: SegmentAssignment) -> &'static str {
         SegmentAssignment::Mountain => "Montaña",
         SegmentAssignment::Valley => "Valle",
         SegmentAssignment::Cut => "Corte",
+        SegmentAssignment::Unfolded => "Sin plegar",
     }
 }
 
@@ -1122,7 +1198,7 @@ fn assignment_label(a: SegmentAssignment) -> &'static str {
 fn tree_panel(ui: &mut egui::Ui, tree: &mut EditorTreeRes, paper: f64) -> bool {
     ui.label("Arbol (muñeco de palos)");
     ui.weak(
-        "Click en vacio: nueva punta desde el nodo blanco. Click en un nodo:          seleccionarlo. Arrastrar: moverlo. Supr: borrarlo.",
+        "Click en vacio: nueva punta desde el nodo blanco. Click en un nodo: seleccionarlo. Arrastrar: moverlo. Supr: borrarlo.",
     );
     ui.add_space(4.0);
 
@@ -1163,13 +1239,13 @@ fn tree_panel(ui: &mut egui::Ui, tree: &mut EditorTreeRes, paper: f64) -> bool {
     // pregunta y hoy la respuesta es «casi nunca». Callarlo seria vender humo.
     ui.colored_label(
         egui::Color32::from_rgb(230, 170, 60),
-        "El diseño automatico esta INCOMPLETO: hoy solo convierte          la estrella de 4 puntas. Los demas arboles fallan con motivo.",
+        "El diseño automatico esta INCOMPLETO: hoy solo convierte la estrella de 4 puntas. Los demas arboles fallan con motivo.",
     );
     ui.add_space(4.0);
     let generate = ui
         .add_enabled(status.is_ready(), egui::Button::new("Generar patron"))
         .on_hover_text(
-            "Empaqueta las puntas en el papel y rellena con la molecula universal.              La escala que encuentra es una COTA INFERIOR del optimo: el              empaquetado optimo es NP-duro.",
+            "Empaqueta las puntas en el papel y rellena con la molecula universal. La escala que encuentra es una COTA INFERIOR del optimo: el empaquetado optimo es NP-duro.",
         )
         .clicked();
 
@@ -1239,6 +1315,100 @@ mod tests {
         assert_eq!(toggled_grid_spec(true), GridSpec::Off);
         assert_eq!(toggled_grid_spec(false), GridSpec::Inherit);
     }
+
+    /// GARANTIZA: «Empezar de cero» olvida TODO lo que señalaba el dibujo
+    /// anterior, también la cruz rosa del ENFOQUE. Ese marcador lo pone pulsar
+    /// un sitio del informe de montes y valles o de la lista de fallos del 3D;
+    /// el botón limpiaba el rechazo, el aviso y la vista, pero no el enfoque, y
+    /// la cruz quedaba sobre la hoja en blanco apuntando a un punto de un dibujo
+    /// que ya no existe (visto en la prueba manual de escritorio de la v0.2.0).
+    #[test]
+    fn empezar_de_cero_olvida_el_enfoque_el_rechazo_el_aviso_y_la_vista() {
+        let mut rejection = Some(crate::editor_ui::RejectionInfo {
+            warning: false,
+            summary: "rechazo del dibujo anterior".into(),
+            items: vec![("vertice roto".into(), Some((0.25, 0.25)))],
+        });
+        let mut feedback = BuildFeedback::Rejected("dibujo anterior".into());
+        let mut focus = Some((0.125, 0.125));
+        let mut view = Some(crate::editor_view::EditorView::reset((2.0, 2.0)));
+
+        forget_the_old_drawing(&mut rejection, &mut feedback, &mut focus, &mut view);
+
+        assert!(rejection.is_none(), "el marcador del ultimo rechazo");
+        assert!(matches!(feedback, BuildFeedback::Idle), "el aviso de construccion");
+        assert_eq!(focus, None, "la cruz del enfoque");
+        assert!(view.is_none(), "la vista se reconstruye encuadrando la hoja nueva");
+    }
+}
+
+#[cfg(test)]
+mod side_panel_tests {
+    use super::*;
+
+    fn frames(
+        ctx: &egui::Context,
+        n: usize,
+        mut ui_fn: impl FnMut(&egui::Context) -> (egui::Rect, egui::Vec2),
+    ) -> (egui::Rect, egui::Vec2) {
+        let mut out = (egui::Rect::NOTHING, egui::Vec2::ZERO);
+        for _ in 0..n {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1024.0, 640.0),
+                )),
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| out = ui_fn(ctx));
+        }
+        out
+    }
+
+    /// GARANTIZA (#7): un texto largo en una sola fila NO ensancha el panel
+    /// del editor: egui guarda el ancho del fotograma anterior, asi que se
+    /// mide tras varios fotogramas.
+    #[test]
+    fn panel_width_is_bounded_with_long_content() {
+        let ctx = egui::Context::default();
+        let long = "Calculando: ".to_string() + &"x".repeat(200);
+        let (rect, _) = frames(&ctx, 6, |ctx| {
+            let r = editor_side_panel(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(&long);
+                });
+            });
+            (r.response.rect, r.inner.content_size)
+        });
+        assert!(
+            rect.width() <= PANEL_MAX_WIDTH + 1.0,
+            "ancho {} > {PANEL_MAX_WIDTH}",
+            rect.width()
+        );
+        assert!(
+            rect.width() >= PANEL_MIN_WIDTH - 1.0,
+            "ancho {} < {PANEL_MIN_WIDTH}",
+            rect.width()
+        );
+    }
+
+    /// GARANTIZA (#8): el contenido mas alto que la ventana se desplaza dentro
+    /// del panel (ScrollArea), en lugar de cortarse o empujar la pantalla.
+    #[test]
+    fn panel_scrolls_content_taller_than_the_window() {
+        let ctx = egui::Context::default();
+        let (rect, content) = frames(&ctx, 4, |ctx| {
+            let r = editor_side_panel(ctx, |ui| {
+                for i in 0..100 {
+                    ui.label(format!("fila {i}"));
+                }
+            });
+            (r.response.rect, r.inner.content_size)
+        });
+        assert!(rect.height() <= 640.0 + 1.0, "el panel cabe en la ventana: {}", rect.height());
+        assert!(content.y > 640.0, "el contenido {} desborda y se desplaza", content.y);
+    }
 }
 
 #[cfg(test)]
@@ -1268,5 +1438,55 @@ mod icon_tests {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod marks_toggle_tests {
+    use super::*;
+    use crate::final_figure_ui::MarksVisibleRes;
+
+    fn frame(
+        ctx: &egui::Context,
+        input: egui::RawInput,
+        marks: &mut MarksVisibleRes,
+    ) -> egui::Rect {
+        let mut rect = egui::Rect::NOTHING;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    marks_toggle(ui, marks);
+                    rect = ui.min_rect();
+                });
+            });
+        });
+        rect
+    }
+
+    /// GARANTIZA (#20): un clic en «Ver marcas» las apaga y otro las vuelve a encender.
+    #[test]
+    fn clicking_the_checkbox_flips_the_marks() {
+        let ctx = egui::Context::default();
+        let mut marks = MarksVisibleRes::default();
+        assert!(marks.0, "visibles por defecto");
+        let rect = frame(&ctx, egui::RawInput::default(), &mut marks);
+        let at = rect.left_center() + egui::vec2(6.0, 0.0);
+        for round in 0..2 {
+            let button = |pressed| egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            // Un fotograma por evento: egui decide el clic con el estado del anterior.
+            for event in [egui::Event::PointerMoved(at), button(true), button(false)] {
+                frame(
+                    &ctx,
+                    egui::RawInput { events: vec![event], ..Default::default() },
+                    &mut marks,
+                );
+            }
+            assert_eq!(marks.0, round == 1, "tras el clic {}", round + 1);
+        }
     }
 }

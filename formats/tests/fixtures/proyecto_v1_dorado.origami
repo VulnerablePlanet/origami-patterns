@@ -1,0 +1,145 @@
+{
+  "version": 1,
+  "name": "dorado-v1",
+  "document": {
+    "paper": {
+      "Square": {
+        "size": 2.0
+      }
+    },
+    "grid_divisions": 16,
+    "layers": [
+      {
+        "id": 0,
+        "name": "Base",
+        "visible": true,
+        "locked": false
+      },
+      {
+        "id": 7,
+        "name": "Detalle",
+        "visible": true,
+        "locked": true
+      }
+    ],
+    "active_layer": 0,
+    "elements": [
+      {
+        "id": 1,
+        "layer": 0,
+        "group": 6,
+        "kind": {
+          "Crease": {
+            "p1": [
+              0.7,
+              0.0
+            ],
+            "p2": [
+              0.7,
+              2.0
+            ],
+            "assignment": "Mountain"
+          }
+        }
+      },
+      {
+        "id": 2,
+        "layer": 0,
+        "group": 6,
+        "kind": {
+          "Crease": {
+            "p1": [
+              0.0,
+              0.7
+            ],
+            "p2": [
+              2.0,
+              0.7
+            ],
+            "assignment": "Valley"
+          }
+        }
+      },
+      {
+        "id": 3,
+        "layer": 0,
+        "group": null,
+        "kind": {
+          "Crease": {
+            "p1": [
+              0.0,
+              0.0
+            ],
+            "p2": [
+              2.0,
+              2.0
+            ],
+            "assignment": "Cut"
+          }
+        }
+      },
+      {
+        "id": 4,
+        "layer": 0,
+        "group": null,
+        "kind": {
+          "Crease": {
+            "p1": [
+              0.1234567890123,
+              0.3
+            ],
+            "p2": [
+              1.9,
+              1.71234567
+            ],
+            "assignment": "Valley"
+          }
+        }
+      },
+      {
+        "id": 5,
+        "layer": 0,
+        "group": null,
+        "kind": {
+          "Reference": {
+            "p1": [
+              0.0,
+              0.0
+            ],
+            "p2": [
+              2.0,
+              1.0
+            ]
+          }
+        }
+      }
+    ],
+    "guides": [
+      {
+        "id": 8,
+        "axis": "Vertical",
+        "position": 0.7
+      },
+      {
+        "id": 9,
+        "axis": "Horizontal",
+        "position": 1.1
+      }
+    ],
+    "constraints": [],
+    "grid": {
+      "vertical": 0,
+      "horizontal": 0,
+      "diag45": 0
+    },
+    "grid_off": false,
+    "next_id": 10
+  },
+  "view": {
+    "center": [
+      0.7,
+      0.7
+    ],
+    "half_extent": 0.4
+  }
+}

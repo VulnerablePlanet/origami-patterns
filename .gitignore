@@ -32,6 +32,10 @@
 # de SDD ni forma parte del historial del proyecto.
 /.atl/
 
+# Configuracion local de la herramienta Serena (MCP): es por maquina, no
+# forma parte del historial del proyecto.
+/.serena/
+
 # Generado por cargo-about en el CI de release (THIRD_PARTY_LICENSES.html):
 # envejece en silencio a cada Cargo.lock, así que NO se versiona.
 /packaging/generated/

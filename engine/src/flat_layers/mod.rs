@@ -48,6 +48,32 @@
 //!    adaptativo, las celdas o las caras por celda, y el grafo es idéntico al de una pasada
 //!    (741/741 ejemplos contra el JS). Flat-Folder lo hace de una vez; aquí un paso no pasa de
 //!    ~12 ms en el patrón mayor medido (1428 caras).
+//! 8. El `eps` adaptativo exige que la racha de barridos dé el MISMO grafo (no solo los mismos
+//!    conteos de puntos y segmentos), que cada línea quede cubierta por sus segmentos y que el
+//!    grafo sea plano (ningún punto en el interior de un segmento); si no,
+//!    el barrido cuenta como uno que no cierra. Con el criterio original el resolvedor NO era
+//!    invariante por giro en abanicos plegados (`Solved` falso o `MissingVariable` según el
+//!    giro): ver la documentación de [`overlay`].
+//! 9. `error_faces` sigue también la traza de las variables forzadas en el nivel en curso
+//!    (pendientes: tienen padre en `bp` pero aún no están en `ba`). La propagación es por
+//!    niveles y Flat-Folder escribe `BA` al momento; sin esto, cuando dos restricciones del
+//!    mismo nivel forzaban valores opuestos, la explicación perdía una rama y las caras en
+//!    conflicto no bastaban para reproducir el conflicto (tira 1,1,1,1,1,2 con el primer
+//!    pliegue sin plegar y cuatro valles: faltaba la cara 1, la que lleva las taco-tortilla
+//!    que existen por su borde sin plegar). Las caras en conflicto
+//!    pueden ser MÁS que en el original; los nogoods del asignador por roles
+//!    (`assignment::nogood`) dependen de que la explicación sea completa.
+//! 10. Amplía la nº 8: un barrido tampoco cierra si en un segmento viajan líneas que NO son
+//!     colineales (los extremos de la más corta a más de `2·eps` de la recta de la más larga)
+//!     o si dos segmentos se CRUZAN por su interior sin un punto en el cruce. Medido en
+//!     abanicos plegados todo valle (tarea 2.0b): tres `eps` seguidos daban el MISMO grafo con
+//!     un segmento corto junto al vértice que llevaba pliegues a 10° entre sí (entre ellos las
+//!     dos aristas de una misma cara: `TacoTaco [2,3,3,4]`, `MissingVariable`), o con un cruce
+//!     a más de `eps` de cualquier punto que el barrido no había visto (`TacoTortilla
+//!     [1,2,3]`). El criterio de Flat-Folder (solo conteos) elige ese mismo `eps`: el original
+//!     tiene el mismo defecto. En 360 000 llamadas al azar (abanicos de 3 a 8 sectores, tres
+//!     giros, dos papeles) se pasa de 5 `MissingVariable` de restricciones, 3 del solver y 1
+//!     veredicto falso, a 0.
 //!
 //! Este módulo es ADITIVO: `layer_order`, `LayerCertificate` y `box_pleating` no se tocan.
 

@@ -30,7 +30,10 @@
 
 use std::io::Read;
 
+use engine::assignment::role::CreaseRole;
 use engine::cp::{Crease, CreaseAssignment, CreasePattern, Vertex};
+
+use crate::conventions::{self, Convention, Hue};
 
 use crate::svg_import::Affine;
 
@@ -39,6 +42,9 @@ use crate::svg_import::Affine;
 #[derive(Debug)]
 pub struct PdfOutcome {
     pub cp: CreasePattern,
+    /// El ROL de cada pliegue, en paralelo a `cp.creases` (uno por pliegue). Clasificar no
+    /// toca la asignación ni la geometría: es información añadida.
+    pub roles: Vec<CreaseRole>,
     pub notes: Vec<PdfNote>,
 }
 
@@ -64,10 +70,10 @@ pub enum PdfNote {
     /// del papel (un logotipo, un sello). Se ignoran y el papel se infiere de
     /// la caja envolvente.
     BorderIgnored { count: usize },
-    /// Trazos en GRIS NEUTRO ignorados: son lineas de construccion, no
-    /// pliegues. Colarlos como montana metería en el patron pliegues que el
-    /// autor no dibujo, asi que se dejan fuera y se dice cuantos.
-    AuxiliaryIgnored { count: usize },
+    /// Trazos en GRIS NEUTRO importados como REFERENCIA (`Flat` con rol `Reference`): son lineas
+    /// de construccion, no pliegues. No pliegan ni entran en el calculo hasta que el usuario
+    /// acepte promoverlos; antes se tiraban. Se dice cuantos.
+    AuxiliaryAsReference { count: usize },
     /// Trazos RECORTADOS hasta el vertice por el que pasaban: se dibujaron mas
     /// largos de lo debido y asomaban por el otro lado. Se dice cuantos y cuanto
     /// era el rabillo mas largo, porque recortar es borrar dibujo del autor.
@@ -136,7 +142,8 @@ const LEGEND: &[((f64, f64, f64), CreaseAssignment)] = &[
 const COLOR_TOLERANCE: f64 = 0.35;
 
 /// Un segmento ya clasificado: sus extremos y su asignacion.
-type ColoredSeg = ((f64, f64), (f64, f64), CreaseAssignment);
+/// Extremos, asignacion leida y clase de COLOR del trazo (de ella sale su rol).
+type ColoredSeg = ((f64, f64), (f64, f64), CreaseAssignment, Hue);
 
 /// Estado grafico que nos interesa: la matriz, el color y si el trazo es
 /// discontinuo.
@@ -313,7 +320,6 @@ fn proyectar(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> ((f64, f64), f64) {
 
 pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     let mut notes: Vec<PdfNote> = Vec::new();
-    let mut auxiliares = 0usize;
     let mut auxiliares_segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
     let mut segments: Vec<ColoredSeg> = Vec::new();
     let mut vio_dibujo = false;
@@ -330,13 +336,35 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
         let mut start_point: Option<(f64, f64)> = None;
         let mut pending: Vec<((f64, f64), (f64, f64))> = Vec::new();
         let mut curva_en_el_trazo = false;
+        // CONTENIDO MARCADO: una pila con un `bool` por secuencia abierta (`BMC`/`BDC` … `EMC`),
+        // cierto si esta dentro de la LEYENDA de nuestro propio export ([`crate::pdf::LEGEND_TAG`]).
+        // Sus muestras de trazo no son pliegues. Solo cuenta esa etiqueta: el contenido marcado de
+        // un PDF ajeno se lee igual que siempre.
+        let mut marcado: Vec<bool> = Vec::new();
+        let mut previo: Option<String> = None;
 
         for t in tokens {
             match t {
                 Token::Num(n) => nums.push(n),
                 Token::Array(vacio) => array_vacio = Some(vacio),
                 Token::Op(op) => {
+                    let en_leyenda = marcado.last() == Some(&true);
                     match op.as_str() {
+                        "BMC" | "BDC" => {
+                            let propia = op == "BMC"
+                                && previo.as_deref().and_then(|p| p.strip_prefix('/'))
+                                    == Some(crate::pdf::LEGEND_TAG);
+                            marcado.push(en_leyenda || propia);
+                        }
+                        "EMC" => {
+                            marcado.pop();
+                        }
+                        "s" | "S" if en_leyenda => {
+                            pending.clear();
+                            curva_en_el_trazo = false;
+                            current = None;
+                            start_point = None;
+                        }
                         "q" => stack.push(st),
                         "Q" => {
                             if let Some(s) = stack.pop() {
@@ -430,13 +458,13 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                                     notes.push(PdfNote::CurvedPath);
                                 }
                             } else if es_auxiliar(&st) {
-                                auxiliares += pending.len();
                                 auxiliares_segs.extend(pending.iter().copied());
                                 pending.clear();
                             } else {
                                 let kind = classify(&st);
+                                let hue = Hue::from_rgb(st.color);
                                 for (a, b) in pending.drain(..) {
-                                    segments.push((a, b, kind));
+                                    segments.push((a, b, kind, hue));
                                 }
                             }
                             pending.clear();
@@ -458,6 +486,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                         nums.clear();
                         array_vacio = None;
                     }
+                    previo = Some(op);
                 }
             }
         }
@@ -475,7 +504,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     let escala = {
         let (mut minx, mut maxx, mut miny, mut maxy) =
             (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-        for (a, b, _) in segments.iter() {
+        for (a, b, _, _) in segments.iter() {
             for p in [a, b] {
                 minx = minx.min(p.0);
                 maxx = maxx.max(p.0);
@@ -499,7 +528,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     {
         let (mut minx, mut maxx, mut miny, mut maxy) =
             (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-        for (a, b, _) in segments.iter() {
+        for (a, b, _, _) in segments.iter() {
             for p in [a, b] {
                 minx = minx.min(p.0);
                 maxx = maxx.max(p.0);
@@ -509,7 +538,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
         }
         let diagonal = ((maxx - minx).powi(2) + (maxy - miny).powi(2)).sqrt();
         let minimo = (diagonal * 1e-6).max(f64::MIN_POSITIVE);
-        segments.retain(|(a, b, _)| ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() > minimo);
+        segments.retain(|(a, b, _, _)| ((b.0 - a.0).powi(2) + (b.1 - a.1).powi(2)).sqrt() > minimo);
     }
 
     // Un PDF DIBUJA REPETIDO: el mismo trazo aparece dos veces porque se pinta
@@ -527,7 +556,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
             }
             (p, q)
         };
-        segments.retain(|(a, b, _)| vistos.insert(clave(a, b)));
+        segments.retain(|(a, b, _, _)| vistos.insert(clave(a, b)));
     }
 
     // PODA de anotaciones. Un PDF de patron trae mas cosas que el patron: la
@@ -553,9 +582,9 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     let anclados: std::collections::HashSet<(i64, i64)> = {
         let tolerancia = escala * 2e-4;
         let mut set = std::collections::HashSet::new();
-        for (i, (a, b, _)) in segments.iter().enumerate() {
+        for (i, (a, b, _, _)) in segments.iter().enumerate() {
             for p in [a, b] {
-                let cruza = segments.iter().enumerate().any(|(j, (c, d, _))| {
+                let cruza = segments.iter().enumerate().any(|(j, (c, d, _, _))| {
                     if j == i {
                         return false;
                     }
@@ -578,14 +607,14 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     loop {
         let mut grado: std::collections::HashMap<(i64, i64), usize> =
             std::collections::HashMap::new();
-        for (a, b, k) in segments.iter() {
+        for (a, b, k, _) in segments.iter() {
             if matches!(k, CreaseAssignment::Border) {
                 *grado.entry((quantize(a.0), quantize(a.1))).or_default() += 1;
                 *grado.entry((quantize(b.0), quantize(b.1))).or_default() += 1;
             }
         }
         let antes = segments.len();
-        segments.retain(|(a, b, k)| {
+        segments.retain(|(a, b, k, _)| {
             if !matches!(k, CreaseAssignment::Border) {
                 return true;
             }
@@ -612,7 +641,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
             let (mut minx, mut maxx, mut miny, mut maxy) =
                 (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
             let mut hay = false;
-            for (a, b, _) in segs.iter().filter(|(_, _, k)| pred(k)) {
+            for (a, b, _, _) in segs.iter().filter(|(_, _, k, _)| pred(k)) {
                 hay = true;
                 for p in [a, b] {
                     minx = minx.min(p.0);
@@ -635,9 +664,9 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
             if !contiene {
                 let n = segments
                     .iter()
-                    .filter(|(_, _, k)| matches!(k, CreaseAssignment::Border))
+                    .filter(|(_, _, k, _)| matches!(k, CreaseAssignment::Border))
                     .count();
-                segments.retain(|(_, _, k)| !matches!(k, CreaseAssignment::Border));
+                segments.retain(|(_, _, k, _)| !matches!(k, CreaseAssignment::Border));
                 notes.push(PdfNote::BorderIgnored { count: n });
             }
         }
@@ -671,11 +700,12 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     {
         let mut grado: std::collections::HashMap<(i64, i64), usize> =
             std::collections::HashMap::new();
-        for (a, b, _) in segments.iter() {
+        for (a, b, _, _) in segments.iter() {
             *grado.entry(clave(a)).or_default() += 1;
             *grado.entry(clave(b)).or_default() += 1;
         }
-        let mut puntos: Vec<(f64, f64)> = segments.iter().flat_map(|(a, b, _)| [*a, *b]).collect();
+        let mut puntos: Vec<(f64, f64)> =
+            segments.iter().flat_map(|(a, b, _, _)| [*a, *b]).collect();
         // Orden lexicografico: el destino de un grupo no puede depender de en que
         // orden venian los trazos en el fichero.
         puntos.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)));
@@ -716,7 +746,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                 destino.insert(clave(&q), objetivo);
             }
         }
-        for (a, b, _) in segments.iter_mut() {
+        for (a, b, _, _) in segments.iter_mut() {
             for p in [&mut *a, &mut *b] {
                 if let Some(q) = destino.get(&(quantize(p.0), quantize(p.1))) {
                     if clave(p) != clave(q) {
@@ -735,7 +765,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     {
         let mut grado: std::collections::HashMap<(i64, i64), usize> =
             std::collections::HashMap::new();
-        for (a, b, _) in segments.iter() {
+        for (a, b, _, _) in segments.iter() {
             *grado.entry(clave(a)).or_default() += 1;
             *grado.entry(clave(b)).or_default() += 1;
         }
@@ -747,7 +777,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                     continue; // ya conecta con algo
                 }
                 let mut mejor: Option<((f64, f64), f64)> = None;
-                for (j, (a, b, _)) in copia.iter().enumerate() {
+                for (j, (a, b, _, _)) in copia.iter().enumerate() {
                     if j == i {
                         continue;
                     }
@@ -768,9 +798,6 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
             }
         }
     }
-    if auxiliares > 0 {
-        notes.push(PdfNote::AuxiliaryIgnored { count: auxiliares });
-    }
     if curados > 0 {
         notes.push(PdfNote::HealedGaps { count: curados });
     }
@@ -790,14 +817,14 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     {
         let mut grado: std::collections::HashMap<(i64, i64), usize> =
             std::collections::HashMap::new();
-        for (a, b, _) in segments.iter() {
+        for (a, b, _, _) in segments.iter() {
             *grado.entry(clave(a)).or_default() += 1;
             *grado.entry(clave(b)).or_default() += 1;
         }
         let nudos: Vec<(f64, f64)> = {
             let mut v: Vec<(f64, f64)> = segments
                 .iter()
-                .flat_map(|(a, b, _)| [*a, *b])
+                .flat_map(|(a, b, _, _)| [*a, *b])
                 .filter(|p| grado.get(&clave(p)).copied().unwrap_or(0) >= 2)
                 .collect();
             v.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)));
@@ -862,17 +889,17 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     {
         let mut grado: std::collections::HashMap<(i64, i64), usize> =
             std::collections::HashMap::new();
-        for (a, b, _) in segments.iter() {
+        for (a, b, _, _) in segments.iter() {
             *grado.entry((quantize(a.0), quantize(a.1))).or_default() += 1;
             *grado.entry((quantize(b.0), quantize(b.1))).or_default() += 1;
         }
         let libres: Vec<(f64, f64)> = segments
             .iter()
-            .flat_map(|(a, b, _)| [*a, *b])
+            .flat_map(|(a, b, _, _)| [*a, *b])
             .filter(|p| grado.get(&(quantize(p.0), quantize(p.1))).copied().unwrap_or(0) == 1)
             .collect();
         let mut partidos: Vec<ColoredSeg> = Vec::with_capacity(segments.len());
-        for (a, b, k) in segments.iter() {
+        for (a, b, k, h) in segments.iter() {
             let (dx, dy) = (b.0 - a.0, b.1 - a.1);
             let l2 = dx * dx + dy * dy;
             let mut cortes: Vec<(f64, (f64, f64))> = Vec::new();
@@ -890,7 +917,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                 cortes.push((((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2, *p));
             }
             if cortes.is_empty() {
-                partidos.push((*a, *b, *k));
+                partidos.push((*a, *b, *k, *h));
                 continue;
             }
             cortes.sort_by(|x, y| x.0.total_cmp(&y.0));
@@ -905,7 +932,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
             cadena.push(*b);
             soldados += cadena.len() - 2;
             for tramo in cadena.windows(2) {
-                partidos.push((tramo[0], tramo[1], *k));
+                partidos.push((tramo[0], tramo[1], *k, *h));
             }
         }
         segments = partidos;
@@ -939,12 +966,12 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     // Se reclasifica lo que NO toca el borde de la caja. Lo que esta en el
     // perimetro sigue siendo borde, que es lo que un contorno es por
     // definicion: la frontera del patron.
-    if !segments.iter().any(|(_, _, k)| matches!(k, CreaseAssignment::Mountain))
-        && segments.iter().any(|(_, _, k)| matches!(k, CreaseAssignment::Valley))
+    if !segments.iter().any(|(_, _, k, _)| matches!(k, CreaseAssignment::Mountain))
+        && segments.iter().any(|(_, _, k, _)| matches!(k, CreaseAssignment::Valley))
     {
         let (mut minx, mut maxx, mut miny, mut maxy) =
             (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-        for (a, b, _) in segments.iter() {
+        for (a, b, _, _) in segments.iter() {
             for p in [a, b] {
                 minx = minx.min(p.0);
                 maxx = maxx.max(p.0);
@@ -966,7 +993,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                 || pegado(a.1, b.1, maxy)
         };
         let mut reclasificados = 0usize;
-        for (a, b, k) in segments.iter_mut() {
+        for (a, b, k, _) in segments.iter_mut() {
             if matches!(k, CreaseAssignment::Border) && !sobre_el_borde(a, b) {
                 *k = CreaseAssignment::Mountain;
                 reclasificados += 1;
@@ -986,7 +1013,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     {
         let (mut minx, mut maxx, mut miny, mut maxy) =
             (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY);
-        for (a, b, _) in segments.iter() {
+        for (a, b, _, _) in segments.iter() {
             for p in [a, b] {
                 minx = minx.min(p.0);
                 maxx = maxx.max(p.0);
@@ -1006,7 +1033,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                 *v = hi;
             }
         };
-        for (a, b, _) in segments.iter_mut() {
+        for (a, b, _, _) in segments.iter_mut() {
             pegar(&mut a.0, minx, maxx);
             pegar(&mut b.0, minx, maxx);
             pegar(&mut a.1, miny, maxy);
@@ -1020,7 +1047,9 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     let mut index: std::collections::HashMap<(i64, i64), usize> = std::collections::HashMap::new();
     let mut vertices: Vec<Vertex> = Vec::new();
     let mut creases: Vec<Crease> = Vec::new();
-    for (a, b, assignment) in segments {
+    // La clase de color de cada pliegue, en paralelo a `creases`: de ella salen los roles.
+    let mut hues: Vec<Hue> = Vec::new();
+    for (a, b, assignment, hue) in segments {
         if quantize(a.0) == quantize(b.0) && quantize(a.1) == quantize(b.1) {
             continue; // segmento degenerado
         }
@@ -1033,9 +1062,10 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
         };
         let (v0, v1) = (id_of(a), id_of(b));
         creases.push(Crease { v0, v1, assignment, target_fold_angle: 0.0 });
+        hues.push(hue);
     }
 
-    let cp = CreasePattern { vertices, creases, faces: Vec::new() };
+    let mut cp = CreasePattern { vertices, creases, faces: Vec::new() };
 
     // LAS AUXILIARES QUE PARTEN DE UN VERTICE BLOQUEANTE. Una linea gris no es un
     // pliegue y no se convierte en uno. Pero medido en el `dragon_drop` de Lang,
@@ -1072,11 +1102,78 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
         }
     }
 
-    if let Some((degree_four, maekawa_ok)) = assignment_not_mountain_valley(&cp) {
+    let no_es_monte_valle = assignment_not_mountain_valley(&cp);
+    if let Some((degree_four, maekawa_ok)) = no_es_monte_valle {
         notes.push(PdfNote::AssignmentNotMountainValley { degree_four, maekawa_ok });
     }
 
-    Ok(PdfOutcome { cp, notes })
+    // LOS ROLES. La nota de arriba (la asignacion leida no es monte/valle) y la paleta de
+    // colores deciden la convencion: sin ella, un fichero estructural sale `Free` y uno monte/
+    // valle de verdad, `MvReal`. Clasificar nunca toca la asignacion ni la geometria.
+    let convencion = conventions::detect(no_es_monte_valle.is_some(), hues.iter().copied());
+    let mut roles: Vec<CreaseRole> = cp
+        .creases
+        .iter()
+        .zip(&hues)
+        .map(|(c, hue)| {
+            if c.assignment == CreaseAssignment::Border {
+                return CreaseRole::Border;
+            }
+            match (convencion, hue) {
+                (Some(Convention::Lang), Hue::Green) => CreaseRole::Contour { parity: 0 },
+                (Some(Convention::Lang), Hue::Brown) => CreaseRole::Contour { parity: 1 },
+                (Some(Convention::Lang), Hue::Red) => CreaseRole::Ridge,
+                (Some(Convention::Lang), Hue::Blue) => CreaseRole::Hinge,
+                _ if no_es_monte_valle.is_some() => CreaseRole::Free,
+                _ => CreaseRole::MvReal,
+            }
+        })
+        .collect();
+
+    // EL GRIS ES REFERENCIA. Antes se tiraba; ahora entra como pliegue `Flat` (no pliega) con su
+    // geometria EXACTA, DESPUES de todo lo demas: no entra en el curado (no mueve nada del
+    // patron) y los vertices del patron conservan su indice. Los extremos que caen en un vertice
+    // del patron lo comparten.
+    let mut referencias = 0usize;
+    {
+        let mut vistos: std::collections::HashSet<((i64, i64), (i64, i64))> =
+            std::collections::HashSet::new();
+        for (a, b) in auxiliares_segs.iter() {
+            let (mut p, mut q) = ((quantize(a.0), quantize(a.1)), (quantize(b.0), quantize(b.1)));
+            if p == q {
+                continue; // degenerado
+            }
+            if q < p {
+                std::mem::swap(&mut p, &mut q);
+            }
+            if !vistos.insert((p, q)) {
+                continue; // el mismo trazo dibujado dos veces
+            }
+            let mut id_of = |p: (f64, f64)| {
+                *index.entry((quantize(p.0), quantize(p.1))).or_insert_with(|| {
+                    cp.vertices.push(Vertex {
+                        position: nalgebra::Point2::new(p.0, p.1),
+                        is_boundary: false,
+                    });
+                    cp.vertices.len() - 1
+                })
+            };
+            let (v0, v1) = (id_of(*a), id_of(*b));
+            cp.creases.push(Crease {
+                v0,
+                v1,
+                assignment: CreaseAssignment::Flat,
+                target_fold_angle: 0.0,
+            });
+            roles.push(CreaseRole::Reference);
+            referencias += 1;
+        }
+    }
+    if referencias > 0 {
+        notes.push(PdfNote::AuxiliaryAsReference { count: referencias });
+    }
+
+    Ok(PdfOutcome { cp, roles, notes })
 }
 
 /// `Some((vertices interiores de grado 4, cuantos cumplen Maekawa))` si la asignacion de `cp`
@@ -1195,7 +1292,7 @@ fn curar_vertices_cercanos(
     let dist = |p: &(f64, f64), q: &(f64, f64)| ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt();
     let grados = |segs: &[ColoredSeg]| {
         let mut g: std::collections::HashMap<(i64, i64), usize> = std::collections::HashMap::new();
-        for (a, b, _) in segs {
+        for (a, b, _, _) in segs {
             *g.entry(clave(a)).or_default() += 1;
             *g.entry(clave(b)).or_default() += 1;
         }
@@ -1211,7 +1308,8 @@ fn curar_vertices_cercanos(
     let mut mayor_fusion = 0.0f64;
     {
         let grado = grados(segments);
-        let mut puntos: Vec<(f64, f64)> = segments.iter().flat_map(|(a, b, _)| [*a, *b]).collect();
+        let mut puntos: Vec<(f64, f64)> =
+            segments.iter().flat_map(|(a, b, _, _)| [*a, *b]).collect();
         puntos.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)));
         puntos.dedup_by(|p, q| clave(p) == clave(q));
         let g = |p: &(f64, f64)| grado.get(&clave(p)).copied().unwrap_or(0);
@@ -1234,7 +1332,7 @@ fn curar_vertices_cercanos(
             }
         }
         if !destino.is_empty() {
-            for (a, b, _) in segments.iter_mut() {
+            for (a, b, _, _) in segments.iter_mut() {
                 for p in [&mut *a, &mut *b] {
                     if let Some(q) = destino.get(&clave(p)) {
                         *p = *q;
@@ -1246,7 +1344,7 @@ fn curar_vertices_cercanos(
             // `editor_core::import`.
             let mut vistos: std::collections::HashSet<((i64, i64), (i64, i64))> =
                 std::collections::HashSet::new();
-            segments.retain(|(a, b, _)| {
+            segments.retain(|(a, b, _, _)| {
                 let (mut p, mut q) = (clave(a), clave(b));
                 if p == q {
                     return false;
@@ -1268,13 +1366,13 @@ fn curar_vertices_cercanos(
         let grado = grados(segments);
         let mut nudos: Vec<(f64, f64)> = segments
             .iter()
-            .flat_map(|(a, b, _)| [*a, *b])
+            .flat_map(|(a, b, _, _)| [*a, *b])
             .filter(|p| grado.get(&clave(p)).copied().unwrap_or(0) >= 2)
             .collect();
         nudos.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)));
         nudos.dedup_by(|p, q| clave(p) == clave(q));
         let mut resultado: Vec<ColoredSeg> = Vec::with_capacity(segments.len());
-        for (a, b, k) in segments.iter() {
+        for (a, b, k, h) in segments.iter() {
             let (dx, dy) = (b.0 - a.0, b.1 - a.1);
             let l2 = dx * dx + dy * dy;
             let mut cortes: Vec<(f64, (f64, f64), f64)> = Vec::new();
@@ -1286,7 +1384,7 @@ fn curar_vertices_cercanos(
                 cortes.push((((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2, *p, d));
             }
             if cortes.is_empty() {
-                resultado.push((*a, *b, *k));
+                resultado.push((*a, *b, *k, *h));
                 continue;
             }
             cortes.sort_by(|x, y| x.0.total_cmp(&y.0));
@@ -1301,7 +1399,7 @@ fn curar_vertices_cercanos(
             }
             cadena.push(*b);
             for tramo in cadena.windows(2) {
-                resultado.push((tramo[0], tramo[1], *k));
+                resultado.push((tramo[0], tramo[1], *k, *h));
             }
         }
         *segments = resultado;
@@ -1310,8 +1408,39 @@ fn curar_vertices_cercanos(
 }
 
 #[cfg(test)]
+pub(crate) mod fixtures {
+    //! PDF sintéticos compartidos por los tests de este módulo y de `importers`.
+
+    /// PDF minimo con un content stream: lo que usan los tests de curado.
+    pub(crate) fn pdf_de(contenido: &str) -> Vec<u8> {
+        format!("%PDF-1.3\n<< /Length {} >>\nstream\n{}\nendstream\n", contenido.len(), contenido)
+            .into_bytes()
+    }
+
+    /// Un patrón ESTRUCTURAL de Lang en pequeño: contorno negro, cuatro verticales verdes, dos
+    /// horizontales rojas, una azul y una marrón (los CMYK del `dragon.pdf`), y una línea gris.
+    /// Cada recta conserva su color de punta a punta: 16 cruces de grado 4, ninguno 3-1.
+    pub(crate) fn lang_sintetico(con_gris: bool) -> String {
+        let mut c = String::from("0 0 0 1 K [] 0 d\n0 0 m 100 0 l 100 100 l 0 100 l h S\n");
+        c.push_str("0.68 0 0.9 0 K\n");
+        for x in [20, 40, 60, 80] {
+            c.push_str(&format!("{x} 0 m {x} 100 l S\n"));
+        }
+        c.push_str("0 0.87 0.83 0 K\n0 20 m 100 20 l S\n0 80 m 100 80 l S\n");
+        c.push_str("0.65 0.55 0 0 K\n0 40 m 100 40 l S\n");
+        c.push_str("0.28 0.42 0.57 0 K\n0 60 m 100 60 l S\n");
+        if con_gris {
+            c.push_str("0 0 0 0.5 K\n12.5 3.25 m 87.5 9.75 l S\n");
+        }
+        c
+    }
+}
+
+#[cfg(test)]
 mod tests {
+    use super::fixtures::{lang_sintetico, pdf_de};
     use super::*;
+    use engine::assignment::role::CreaseRole;
     use engine::cp::CreaseAssignment;
 
     /// GARANTIZA que el color CMYK se lee. Es EL caso real, no un extra.
@@ -1401,10 +1530,12 @@ endstream
             contenido
         );
         let out = parse_pdf(pdf.as_bytes()).expect("importa");
-        assert_eq!(out.cp.creases.len(), 1, "solo el rojo es pliegue");
+        let pliega = |c: &&Crease| c.assignment != CreaseAssignment::Flat;
+        assert_eq!(out.cp.creases.iter().filter(pliega).count(), 1, "solo el rojo es pliegue");
+        assert_eq!(out.cp.creases.len(), 2, "el gris entra, como referencia que no pliega");
         assert!(
-            out.notes.iter().any(|n| matches!(n, PdfNote::AuxiliaryIgnored { count: 1 })),
-            "y se dice que se ignoro una auxiliar: {:?}",
+            out.notes.iter().any(|n| matches!(n, PdfNote::AuxiliaryAsReference { count: 1 })),
+            "y se dice que entro como referencia: {:?}",
             out.notes
         );
     }
@@ -1709,12 +1840,6 @@ endstream
         );
     }
 
-    /// PDF minimo con un content stream: lo que usan los tests de curado.
-    fn pdf_de(contenido: &str) -> Vec<u8> {
-        format!("%PDF-1.3\n<< /Length {} >>\nstream\n{}\nendstream\n", contenido.len(), contenido)
-            .into_bytes()
-    }
-
     /// Grado de cada vertice del resultado.
     fn grados(out: &PdfOutcome) -> Vec<usize> {
         let mut grado = vec![0usize; out.cp.vertices.len()];
@@ -1849,7 +1974,8 @@ endstream
             "50 50 m 50 0 l S\n",
         );
         let out = parse_pdf(&pdf_de(contenido)).expect("importa");
-        assert_eq!(out.cp.creases.len(), 3, "la auxiliar NO es pliegue");
+        let pliegues = out.cp.creases.iter().filter(|c| c.assignment != CreaseAssignment::Flat);
+        assert_eq!(pliegues.count(), 3, "la auxiliar NO es pliegue (entra como referencia)");
         let posiciones = out.notes.iter().find_map(|n| match n {
             PdfNote::AuxiliaryAtBlockingVertex { positions } => Some(positions.clone()),
             _ => None,
@@ -1955,6 +2081,7 @@ endstream
             &editor_core::import::ImportOptions {
                 grid_divisions: 1,
                 paper_fallback: editor_core::import::PaperFallback::BoundingBox,
+                roles: None,
             },
         )
         .expect("documento");
@@ -2022,5 +2149,182 @@ endstream
             |a: CreaseAssignment| out.cp.creases.iter().filter(|c| c.assignment == a).count();
         assert_eq!(cuenta(CreaseAssignment::Mountain), 1, "la montana vuelve como montana");
         assert_eq!(cuenta(CreaseAssignment::Valley), 1, "el valle vuelve como valle");
+    }
+
+    /// 7.6: solo se descarta el contenido marcado con la etiqueta PROPIA de la leyenda del
+    /// export ([`crate::pdf::LEGEND_TAG`]), con lo que lleve anidado; lo que sigue a su `EMC` se
+    /// lee, y el contenido marcado de un PDF ajeno (`/Artifact`, `/OC … BDC`) se lee igual que
+    /// si no estuviera marcado.
+    #[test]
+    fn solo_la_leyenda_propia_se_descarta() {
+        use crate::pdf::LEGEND_TAG;
+        let cuadro = "0 0 0 RG [] 0 d\n0 0 m 100 0 l 100 100 l 0 100 l h S\n";
+        let rojo = |x: i32| format!("1 0 0 RG\n{x} 0 m {x} 100 l S\n");
+        let montanas = |c: &str| {
+            let out = parse_pdf(&fixtures::pdf_de(c)).expect("importa");
+            out.cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Mountain).count()
+        };
+        // La leyenda en MEDIO: no aporta, y su `EMC` la cierra (lo de despues se lee).
+        let propia =
+            format!("{cuadro}{}/{LEGEND_TAG} BMC\n{}EMC\n{}", rojo(20), rojo(40), rojo(60));
+        assert_eq!(montanas(&propia), 2, "20 y 60; la 40 es de la leyenda");
+        // Lo anidado DENTRO de la leyenda tambien es leyenda.
+        let anidada = format!(
+            "{cuadro}/{LEGEND_TAG} BMC\n/Artifact BMC\n{}EMC\n{}EMC\n{}",
+            rojo(20),
+            rojo(40),
+            rojo(60)
+        );
+        assert_eq!(montanas(&anidada), 1, "solo la 60, fuera de la leyenda");
+        // Etiquetas AJENAS: se leen como si no estuvieran.
+        for envoltorio in ["/Artifact BMC", "/OC /MC0 BDC", "/Span << /ActualText (x) >> BDC"] {
+            let c = format!("{cuadro}{envoltorio}\n{}{}EMC\n", rojo(20), rojo(40));
+            assert_eq!(montanas(&c), 2, "{envoltorio}: contenido marcado ajeno");
+        }
+    }
+    // ---- Roles (lote 5) ------------------------------------------------------------------
+
+    /// El índice del pliegue que va de `p` a `q` (en cualquier sentido).
+    fn pliegue_de(out: &PdfOutcome, p: (f64, f64), q: (f64, f64)) -> Option<usize> {
+        let pos = |v: usize| (out.cp.vertices[v].position.x, out.cp.vertices[v].position.y);
+        let cerca =
+            |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+        out.cp.creases.iter().position(|c| {
+            let (a, b) = (pos(c.v0), pos(c.v1));
+            (cerca(a, p) && cerca(b, q)) || (cerca(a, q) && cerca(b, p))
+        })
+    }
+
+    /// El rol del pliegue que va de `p` a `q`, o `None` si no existe.
+    fn rol_de(out: &PdfOutcome, p: (f64, f64), q: (f64, f64)) -> Option<CreaseRole> {
+        pliegue_de(out, p, q).map(|i| out.roles[i])
+    }
+
+    /// Cuántos pliegues llevan cada rol.
+    fn cuenta_roles(out: &PdfOutcome, rol: CreaseRole) -> usize {
+        out.roles.iter().filter(|r| **r == rol).count()
+    }
+
+    /// GARANTIZA la clasificación de Lang: verde -> `Contour{0}`, marrón -> `Contour{1}`,
+    /// rojo -> `Ridge`, azul -> `Hinge`, gris -> `Reference`, negro -> `Border`. Y que clasificar
+    /// NO toca la asignación leída (sigue siendo el marcador M/V de hoy) ni la geometría.
+    #[test]
+    fn clasifica_roles_lang() {
+        let out = parse_pdf(&pdf_de(&lang_sintetico(true))).expect("importa");
+        assert!(
+            out.notes.iter().any(|n| matches!(n, PdfNote::AssignmentNotMountainValley { .. })),
+            "el criterio de Maekawa falla: {:?}",
+            out.notes
+        );
+        assert_eq!(out.roles.len(), out.cp.creases.len(), "un rol por pliegue");
+        for x in [20.0, 40.0, 60.0, 80.0] {
+            assert_eq!(
+                rol_de(&out, (x, 0.0), (x, 100.0)),
+                Some(CreaseRole::Contour { parity: 0 }),
+                "vertical verde x={x}"
+            );
+        }
+        assert_eq!(rol_de(&out, (0.0, 20.0), (100.0, 20.0)), Some(CreaseRole::Ridge));
+        assert_eq!(rol_de(&out, (0.0, 80.0), (100.0, 80.0)), Some(CreaseRole::Ridge));
+        assert_eq!(rol_de(&out, (0.0, 40.0), (100.0, 40.0)), Some(CreaseRole::Hinge));
+        assert_eq!(
+            rol_de(&out, (0.0, 60.0), (100.0, 60.0)),
+            Some(CreaseRole::Contour { parity: 1 })
+        );
+        assert_eq!(rol_de(&out, (12.5, 3.25), (87.5, 9.75)), Some(CreaseRole::Reference));
+        // Todo lo que es borde en la asignación lo es en el rol, y nada más.
+        for (c, r) in out.cp.creases.iter().zip(&out.roles) {
+            assert_eq!(c.assignment == CreaseAssignment::Border, *r == CreaseRole::Border);
+        }
+        // La asignación leída no cambia: verde/rojo/marrón -> montaña, azul -> valle.
+        let asig = |p, q| out.cp.creases[pliegue_de(&out, p, q).expect("existe")].assignment;
+        assert_eq!(asig((0.0, 40.0), (100.0, 40.0)), CreaseAssignment::Valley);
+        assert_eq!(asig((20.0, 0.0), (20.0, 100.0)), CreaseAssignment::Mountain);
+    }
+
+    /// GARANTIZA que SIN convención reconocida no hay `Contour`, `Ridge` ni `Hinge`: los
+    /// pliegues quedan `Free` (el comportamiento de hoy de «Calcular montes y valles»).
+    /// Dos casos: colores fuera de toda paleta, y la paleta de Lang con UN color ajeno.
+    #[test]
+    fn colores_ambiguos_son_libres() {
+        let mut ajeno = String::from("0 0 0 1 K [] 0 d\n0 0 m 100 0 l 100 100 l 0 100 l h S\n");
+        ajeno.push_str("0.5 0 0.5 RG\n");
+        for x in [20, 40, 60, 80] {
+            ajeno.push_str(&format!("{x} 0 m {x} 100 l S\n"));
+        }
+        ajeno.push_str("1 0.6 0 RG\n");
+        for y in [20, 40, 60, 80] {
+            ajeno.push_str(&format!("0 {y} m 100 {y} l S\n"));
+        }
+        let mezclado = format!("{}0.5 0 0.5 RG\n50 0 m 50 100 l S\n", lang_sintetico(false));
+        for (nombre, contenido) in
+            [("fuera de paleta", ajeno), ("Lang con un color ajeno", mezclado)]
+        {
+            let out = parse_pdf(&pdf_de(&contenido)).expect("importa");
+            assert!(
+                out.notes.iter().any(|n| matches!(n, PdfNote::AssignmentNotMountainValley { .. })),
+                "{nombre}: la asignación no es M/V: {:?}",
+                out.notes
+            );
+            for (c, r) in out.cp.creases.iter().zip(&out.roles) {
+                let esperado = if c.assignment == CreaseAssignment::Border {
+                    CreaseRole::Border
+                } else {
+                    CreaseRole::Free
+                };
+                assert_eq!(*r, esperado, "{nombre}: ningún Contour/Ridge/Hinge sin convención");
+            }
+            assert!(cuenta_roles(&out, CreaseRole::Free) >= 8, "{nombre}: hay pliegues libres");
+        }
+    }
+
+    /// GARANTIZA que el gris NO se tira: aparece como pliegue `Flat` con rol `Reference`, con su
+    /// geometría EXACTA, y los pliegues de verdad (y sus coordenadas) son los mismos con y sin él.
+    #[test]
+    fn gris_es_referencia_no_se_tira() {
+        let con = parse_pdf(&pdf_de(&lang_sintetico(true))).expect("importa");
+        let sin = parse_pdf(&pdf_de(&lang_sintetico(false))).expect("importa");
+        let flats: Vec<_> =
+            con.cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Flat).collect();
+        assert_eq!(flats.len(), 1, "el gris es un pliegue Flat");
+        let (a, b) = (con.cp.vertices[flats[0].v0].position, con.cp.vertices[flats[0].v1].position);
+        assert_eq!(((a.x, a.y), (b.x, b.y)), ((12.5, 3.25), (87.5, 9.75)), "geometría exacta");
+        assert_eq!(rol_de(&con, (12.5, 3.25), (87.5, 9.75)), Some(CreaseRole::Reference));
+        assert!(
+            con.notes.iter().any(|n| matches!(n, PdfNote::AuxiliaryAsReference { count: 1 })),
+            "se dice que entró como referencia: {:?}",
+            con.notes
+        );
+        // Lo demás NO cambia: los mismos pliegues, en el mismo orden y con los mismos vértices.
+        let propios = |o: &PdfOutcome| {
+            o.cp.creases
+                .iter()
+                .zip(&o.roles)
+                .filter(|(c, _)| c.assignment != CreaseAssignment::Flat)
+                .map(|(c, r)| {
+                    let (a, b) = (o.cp.vertices[c.v0].position, o.cp.vertices[c.v1].position);
+                    ((a.x, a.y), (b.x, b.y), c.assignment, *r)
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(propios(&con), propios(&sin), "el gris no mueve nada del patrón");
+        // Dibujado dos veces (y al revés), o sin largo: una sola referencia.
+        let repetido = format!(
+            "{}0 0 0 0.5 K
+87.5 9.75 m 12.5 3.25 l S
+30 30 m 30 30 l S
+",
+            lang_sintetico(true)
+        );
+        let otra = parse_pdf(&pdf_de(&repetido)).expect("importa");
+        let grises = otra.cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Flat);
+        assert_eq!(grises.count(), 1, "el gris repetido o degenerado no se duplica");
+        assert!(
+            con.cp.vertices[..sin.cp.vertices.len()]
+                .iter()
+                .zip(&sin.cp.vertices)
+                .all(|(x, y)| x.position == y.position),
+            "los vértices del patrón conservan su índice"
+        );
     }
 }

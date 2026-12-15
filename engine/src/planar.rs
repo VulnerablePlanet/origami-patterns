@@ -145,6 +145,11 @@ pub enum SegmentAssignment {
     /// (ver [`apply_cuts`]) que convierte cada corte en dos labios de
     /// frontera libre.
     Cut,
+    /// Tramo «sin plegar» (D2): conserva su geometría pero el motor lo trata
+    /// como `Flat` (no-pliegue). SOLO es entrada de `planarize`; el documento
+    /// del editor lo guarda aparte (`StrokeInfo`) y su `check_integrity` lo
+    /// rechaza dentro de `ElementKind`.
+    Unfolded,
 }
 
 impl SegmentAssignment {
@@ -153,6 +158,7 @@ impl SegmentAssignment {
             SegmentAssignment::Mountain => CreaseAssignment::Mountain,
             SegmentAssignment::Valley => CreaseAssignment::Valley,
             SegmentAssignment::Cut => CreaseAssignment::Cut,
+            SegmentAssignment::Unfolded => CreaseAssignment::Flat,
         }
     }
 }
@@ -1333,5 +1339,23 @@ mod tests {
         assert_eq!(bits(&on_i), bits(&[si.b]), "el corte es el extremo, bit a bit");
         let quant = Quantizer { step: EPS };
         assert_eq!(quant.key(&on_i[0]), quant.key(&si.b), "y cae en su misma celda");
+    }
+
+    /// 3.1: un tramo «sin plegar» entra al planarizado y sale como `Flat`
+    /// (no-pliegue para el motor), conservando la geometría de un valle.
+    #[test]
+    fn planarize_unfolded_a_flat() {
+        let segs = [
+            Segment { p1: (0.0, 0.5), p2: (1.0, 0.5), assignment: SegmentAssignment::Unfolded },
+            Segment::valley((0.5, 0.0), (0.5, 1.0)),
+        ];
+        let cp = planarize(1.0, &segs).expect("planariza");
+        let flats: Vec<_> =
+            cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Flat).collect();
+        // La horizontal se parte en el cruce con el valle: dos tramos Flat.
+        assert_eq!(flats.len(), 2, "el tramo sin plegar sale como Flat: {:?}", cp.creases);
+        assert!(cp.creases.iter().all(|c| c.assignment != CreaseAssignment::Mountain));
+        let valles = cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Valley).count();
+        assert_eq!(valles, 2, "el valle vertical se parte igual y sigue siendo valle");
     }
 }

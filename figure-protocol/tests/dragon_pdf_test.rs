@@ -98,6 +98,7 @@ fn importado(bytes: &[u8]) -> (CreasePattern, Vec<formats::pdf_import::PdfNote>)
         &editor_core::import::ImportOptions {
             grid_divisions: 1,
             paper_fallback: editor_core::import::PaperFallback::BoundingBox,
+            roles: None,
         },
     )
     .expect("import");

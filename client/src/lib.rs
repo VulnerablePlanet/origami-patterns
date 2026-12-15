@@ -73,6 +73,8 @@ pub mod linux_integration;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod logging;
 pub mod mv_assign_ui;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod native_responsiveness;
 #[cfg(test)]
 mod packaging_guards;
 pub mod paper_grain;
@@ -87,8 +89,11 @@ pub mod projects_startup;
 pub mod projects_ui;
 pub mod projects_view;
 pub mod read_only;
+pub mod refinement_policy;
 pub mod rename;
 pub mod selection;
+#[cfg(test)]
+mod text_guards;
 pub mod toasts;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod track_disk_cache;
@@ -107,3 +112,6 @@ pub mod web_import;
 pub mod web_startup;
 pub mod web_storage;
 pub mod web_tabs;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod window_icon;
+pub mod worker_slot;

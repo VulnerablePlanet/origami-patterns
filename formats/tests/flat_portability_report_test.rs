@@ -19,6 +19,10 @@ use engine::flat_layers::{build_overlay, FlatInput};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
+#[path = "../../editor-core/tests/support/miura_mal_asignado.rs"]
+mod miura_support;
+use miura_support::miura_mal_asignado;
+
 /// FNV-1a de 64 bits sobre palabras de 64 bits.
 struct Fnv(u64);
 
@@ -46,7 +50,10 @@ fn generated() -> Vec<(String, CreasePattern)> {
     vec![
         ("acordeon".into(), cp_of(generators::accordion(4, 2, 3, 1.0), "acordeon")),
         ("miura_4x4".into(), cp_of(generators::miura(4, 4, 0.9, 0.6, 0.5), "miura")),
-        ("miura_4x4_beta12".into(), cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura12")),
+        (
+            "miura_4x4_beta12".into(),
+            miura_mal_asignado(cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura12"), 1.0),
+        ),
         ("tree_star_5".into(), cp_of(generators::tree_star(5, 1.0), "tree_star")),
         ("waterbomb_3".into(), cp_of(generators::waterbomb(3, 1.0), "waterbomb 3")),
         ("waterbomb_5".into(), cp_of(generators::waterbomb(5, 1.0), "waterbomb 5")),

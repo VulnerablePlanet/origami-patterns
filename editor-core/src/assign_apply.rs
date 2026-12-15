@@ -6,10 +6,16 @@
 //! correspondencia es geometrica (como en el enlace 2D-3D del cliente): un tramo es de un trazo si
 //! sus dos extremos caen sobre el. Un trazo cuyos tramos piden lo mismo cambia entero; uno con
 //! tramos distintos se PARTE en los puntos donde cambia, en su misma capa y grupo.
+//!
+//! Un tramo que el calculo deja `Flat` queda «sin plegar» (`FoldState::Unfolded`): el trazo
+//! conserva su geometria, su rol y su M/V como marcador. Todo trazo que el calculo cambia (de M/V
+//! o de estado) queda marcado `computed` («calculado, no del autor»); uno cuyo valor no cambia no
+//! se toca, asi que un `MvReal` respetado por el calculo queda intacto. Es UNA llamada sobre el
+//! documento: el historial por instantaneas la deshace con un solo Ctrl+Z.
 
 use std::collections::BTreeMap;
 
-use crate::document::{EditorDocument, ElementId, ElementKind};
+use crate::document::{EditorDocument, ElementId, ElementKind, FoldState, StrokeInfo};
 use engine::cp::{CreaseAssignment, CreasePattern};
 use engine::planar::SegmentAssignment;
 
@@ -57,7 +63,8 @@ fn point(cp: &CreasePattern, v: usize) -> P {
 }
 
 /// Por cada pliegue de `cp` (el patron de `doc`), el trazo del documento sobre el que cae, si lo
-/// hay (`None` para bordes, cortes y lo que no es pliegue). Con trazos solapados, el primero.
+/// hay (`None` para bordes y cortes). Los `Flat` tambien tienen dueno: son los tramos «sin
+/// plegar» de un trazo. Con trazos solapados, el primero.
 pub fn crease_elements(doc: &EditorDocument, cp: &CreasePattern) -> Vec<Option<ElementId>> {
     let tol = tolerance(doc);
     let creases: Vec<(ElementId, P, P)> = doc
@@ -73,7 +80,7 @@ pub fn crease_elements(doc: &EditorDocument, cp: &CreasePattern) -> Vec<Option<E
     cp.creases
         .iter()
         .map(|c| {
-            if !c.assignment.is_fold() {
+            if !(c.assignment.is_fold() || c.assignment == CreaseAssignment::Flat) {
                 return None;
             }
             let (a, b) = (point(cp, c.v0), point(cp, c.v1));
@@ -85,16 +92,32 @@ pub fn crease_elements(doc: &EditorDocument, cp: &CreasePattern) -> Vec<Option<E
         .collect()
 }
 
+/// Lo que el calculo pide para un tramo: monte, valle o «sin plegar» (`Unfolded`, desde `Flat`).
 fn segment_assignment(a: CreaseAssignment) -> Option<SegmentAssignment> {
     match a {
         CreaseAssignment::Mountain => Some(SegmentAssignment::Mountain),
         CreaseAssignment::Valley => Some(SegmentAssignment::Valley),
+        CreaseAssignment::Flat => Some(SegmentAssignment::Unfolded),
         _ => None,
     }
 }
 
+/// El M/V del tipo y el `info` de un trazo que pasa a `want`: monte/valle pliega (`Assigned`);
+/// «sin plegar» conserva el marcador M/V de `current`. Siempre `computed`.
+fn target(
+    want: SegmentAssignment,
+    current: SegmentAssignment,
+    info: StrokeInfo,
+) -> (SegmentAssignment, StrokeInfo) {
+    if want == SegmentAssignment::Unfolded {
+        (current, StrokeInfo { fold: FoldState::Unfolded, computed: true, ..info })
+    } else {
+        (want, StrokeInfo { fold: FoldState::Assigned, computed: true, ..info })
+    }
+}
+
 /// Aplica `assignment` (una por pliegue de `cp`, el patron de `doc`) a los trazos del documento.
-/// Solo cuentan los valores monte/valle; lo demas (bordes, `Flat`) no toca nada.
+/// Cuentan monte, valle y `Flat` («sin plegar»); los bordes no tocan nada.
 pub fn apply_assignment(
     doc: &mut EditorDocument,
     cp: &CreasePattern,
@@ -124,6 +147,12 @@ pub fn apply_assignment(
         let Some(mut pieces) = by_element.remove(&id) else { continue };
         let Some(element) = doc.element(id).copied() else { continue };
         let ElementKind::Crease { p1, p2, assignment: current } = element.kind else { continue };
+        // Lo que el trazo «es» hoy: su M/V, o «sin plegar».
+        let now = if element.info.fold == FoldState::Unfolded {
+            SegmentAssignment::Unfolded
+        } else {
+            current
+        };
         pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
         // Tramos consecutivos con la misma asignacion forman una carrera; entre dos carreras, el
         // corte va en el extremo comun (el final de una y el principio de la siguiente).
@@ -134,7 +163,9 @@ pub fn apply_assignment(
                 _ => runs.push((if runs.is_empty() { 0.0 } else { lo }, want)),
             }
         }
-        if runs.len() == 1 && runs[0].1 == current {
+        // Sin cambio: mismo valor y ya decidido (un `Unassigned` con el mismo M/V SI cambia: pasa a
+        // asignado por el calculo).
+        if runs.len() == 1 && runs[0].1 == now && element.info.fold != FoldState::Unassigned {
             continue;
         }
         if !doc.element_editable(&element) {
@@ -142,22 +173,33 @@ pub fn apply_assignment(
             continue;
         }
         if runs.len() == 1 {
-            if doc.set_assignment(id, runs[0].1).is_ok() {
+            let (kind, info) = target(runs[0].1, current, element.info);
+            if doc.set_assignment(id, kind).is_ok() && doc.set_stroke_info(id, info).is_ok() {
                 out.changed += 1;
             }
             continue;
         }
         let at = |t: f64| (p1.0 + t * (p2.0 - p1.0), p1.1 + t * (p2.1 - p1.1));
         let mut parts = Vec::with_capacity(runs.len());
+        let mut infos = Vec::with_capacity(runs.len());
         for (k, &(t0, a)) in runs.iter().enumerate() {
             let start = if k == 0 { p1 } else { at(t0) };
             let end = match runs.get(k + 1) {
                 Some(&(t1, _)) => at(t1),
                 None => p2,
             };
-            parts.push((start, end, a));
+            if start == end {
+                continue; // `split_crease` lo saltaria: asi ids e infos van a la par
+            }
+            let (kind, info) = target(a, current, element.info);
+            parts.push((start, end, kind));
+            infos.push(info);
         }
-        if doc.split_crease(id, &parts).is_ok() {
+        if let Ok(ids) = doc.split_crease(id, &parts) {
+            for (piece, info) in ids.into_iter().zip(infos) {
+                // El trozo acaba de nacer en la capa (editable) del trazo partido.
+                let _ = doc.set_stroke_info(piece, info);
+            }
             out.changed += 1;
             out.split += 1;
         }

@@ -9,3 +9,4 @@ client/src/update_check/testdata/generar.sh text eol=lf
 # falla y `ssh` no reconoce la clave).
 packaging/ci/*.sh text eol=lf
 packaging/ci/github_known_hosts text eol=lf
+formats/tests/fixtures/*.origami -text

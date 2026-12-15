@@ -33,6 +33,7 @@ use figure_protocol::{
 
 use crate::appearance::LayerSupport;
 use crate::editor_ui::{EditorDocumentRes, EditorModeRes};
+use crate::mv_assign_ui::MvAssignRes;
 use crate::track_stages::{approx_items, approx_summary, failure_items, failure_summary};
 use crate::track_view::TrackPose;
 
@@ -265,8 +266,44 @@ pub fn failure_of_verdict(verdict: &FigureVerdict) -> Option<FigureFailure> {
     }
 }
 
+/// Separa la frase llana del detalle técnico de un resumen (ver [`with_detail`]).
+pub fn split_detail(summary: &str) -> (&str, Option<&str>) {
+    match summary.split_once(DETAIL_MARK) {
+        Some((plain, detail)) => (plain, Some(detail)),
+        None => (summary, None),
+    }
+}
+
+/// Lo que separa, dentro de un resumen, la frase llana del detalle técnico (que el panel enseña
+/// al pasar el ratón y no como texto).
+const DETAIL_MARK: &str = "\n[detalle técnico] ";
+
+/// Une una frase llana y su detalle técnico en un resumen (ver [`split_detail`]).
+fn with_detail(plain: &str, detail: &str) -> String {
+    format!("{plain}{DETAIL_MARK}{detail}")
+}
+
 /// El cálculo murió (pánico, worker caído, protocolo viejo).
+///
+/// Si el worker NO PUDO ARRANCAR ([`crate::worker_slot::is_unavailable`]) se dice en llano; el
+/// error del navegador va aparte, como detalle. A diferencia del «Construir 3D», la figura no
+/// tiene camino alternativo en la página: se queda la aproximación.
 pub fn failure_of_crash(message: &str) -> FigureFailure {
+    if crate::worker_slot::is_unavailable(message) {
+        return FigureFailure {
+            blame: Blame::Engine,
+            summary: with_detail(
+                &format!(
+                    "{APPROXIMATE_HEAD} Esto no es un error de tu dibujo: el cálculo del plegado \
+                     completo no pudo arrancar en este navegador, así que se queda la \
+                     aproximación. Recarga la página; si sigue igual, el resto de la \
+                     aplicación funciona con normalidad."
+                ),
+                message,
+            ),
+            items: Vec::new(),
+        };
+    }
     engine_failure(&format!("el cálculo se interrumpió ({message})"))
 }
 
@@ -327,10 +364,26 @@ fn explained_head(
             "no se pueden aplanar por la forma de sus sectores",
         ),
     ];
-    let local_count: usize = kinds.iter().map(|(cause, _, _)| count(*cause)).sum();
+    // El borde se enumera tras los vértices (la lista de culpables ya viene en ese orden). Se
+    // cuenta lo que se ENCONTRÓ en el borde; no se afirma que sea la causa del conflicto.
+    let strips = match count(CulpritCause::BorderStrip) {
+        0 => None,
+        1 => Some("1 franja del borde con los dos pliegues iguales".to_string()),
+        n => Some(format!("{n} franjas del borde con los dos pliegues iguales")),
+    };
+    let fans = match count(CulpritCause::BorderFan) {
+        0 => None,
+        1 => Some("1 punto del borde cuyos pliegues no se pueden aplanar".to_string()),
+        n => Some(format!("{n} puntos del borde cuyos pliegues no se pueden aplanar")),
+    };
+    let local_count: usize = kinds.iter().map(|(cause, _, _)| count(*cause)).sum::<usize>()
+        + count(CulpritCause::BorderStrip)
+        + count(CulpritCause::BorderFan);
     let mut phrases: Vec<String> =
         kinds.iter().filter_map(|&(cause, one, many)| vertices(count(cause), one, many)).collect();
     phrases.extend(holonomy);
+    phrases.extend(strips);
+    phrases.extend(fans);
     if phrases.is_empty() {
         return plain.to_string();
     }
@@ -395,8 +448,8 @@ fn item_of(c: &Culprit) -> FailureItem {
              un pliegue."
         }
         CulpritCause::Kawasaki => {
-            "Los ángulos alrededor de este vértice no cierran (Kawasaki): ningún cambio de monte o \
-             valle lo arregla, mueve, añade o quita un pliegue."
+            "Los ángulos alrededor de este vértice no cierran: ningún cambio de monte o valle lo \
+             arregla, mueve, añade o quita un pliegue."
         }
         CulpritCause::CycleMismatch => "Un lazo de pliegues no cierra aquí.",
         CulpritCause::NotIsometric => {
@@ -411,6 +464,17 @@ fn item_of(c: &Culprit) -> FailureItem {
              papel."
         }
         CulpritCause::PinchFace => "El papel se pellizca aquí: las capas se atravesarían.",
+        // El borde no tiene la regla de Maekawa (no se cierra un ciclo alrededor): sus textos
+        // dicen lo que el motor midió, no «deben diferir en 2».
+        CulpritCause::BorderStrip => {
+            "En este borde hay una franja demasiado estrecha con los dos pliegues iguales: es más \
+             corta que las de al lado y el papel no puede doblarse así. Cambia uno de los dos \
+             pliegues (monte por valle) o ensancha la franja."
+        }
+        CulpritCause::BorderFan => {
+            "En este punto del borde los pliegues no se pueden aplanar por sí solos: con esos \
+             ángulos y esas montañas y valles el papel no cierra. Prueba a cambiar uno de ellos."
+        }
     };
     FailureItem { text: text.to_string(), detail: c.text.clone(), geom: c.geom.clone() }
 }
@@ -1093,15 +1157,41 @@ fn finished_track(hash: u64, track: Option<FoldTrack>, cp: Option<&CreasePattern
     TrackState::Approximate { hash, why }
 }
 
+/// El fallo de un patrón al que le faltan los montes y valles: culpa del dibujo, sin sitios que
+/// marcar (no hay asignación que juzgar) y con la salida en el texto.
+fn failure_needs_assignment() -> FigureFailure {
+    FigureFailure {
+        blame: Blame::Pattern,
+        summary: crate::final_figure_ui::NEEDS_ASSIGNMENT.to_string(),
+        items: Vec::new(),
+    }
+}
+
 /// Sistema: decide si hay que calcular y lo lanza. Solo en la vista 3D se EMPIEZA un cálculo; en
 /// el 2D solo se cancela uno cuyo patrón ya cambió. Lee el documento sin marcarlo.
 pub fn drive_final_figure(
     mode: Res<EditorModeRes>,
+    stage: Option<Res<crate::editor_ui::EditorStageRes>>,
     document: Res<EditorDocumentRes>,
     disk: Res<TrackDiskRes>,
+    mut mv: ResMut<MvAssignRes>,
+    built: Res<crate::build_task::Built3dRes>,
     mut figure: ResMut<FinalFigureRes>,
 ) {
-    drive_once(&document.0, mode.0, &mut figure, &disk);
+    // El criterio de «sin montes y valles» cachea su veredicto en `mv`, pero un fotograma que no
+    // lo cambia no debe marcar el recurso (lo miran otros sistemas).
+    // `mode` se deriva de la fase en `PreUpdate`: en el fotograma en que algo devuelve al editor
+    // (p. ej. cancelar el «Simular en 3D») aún dice 3D. Si la fase YA es de edición, no se empieza
+    // nada: el cálculo lanzado seguiría en el 2D sin que nadie lo pidiera.
+    let in_editor_2d = mode.0 || stage.is_some_and(|s| s.0.current().is_editor());
+    drive_once(
+        &document.0,
+        in_editor_2d,
+        &mut figure,
+        &disk,
+        mv.bypass_change_detection(),
+        built.shows_document(),
+    );
 }
 
 /// El paso testeable de [`drive_final_figure`].
@@ -1110,6 +1200,8 @@ pub fn drive_once(
     in_editor_2d: bool,
     figure: &mut FinalFigureRes,
     disk: &TrackDiskRes,
+    mv: &mut MvAssignRes,
+    shows_document: bool,
 ) {
     let hash = document.validation_hash();
     if figure.current_hash != Some(hash) {
@@ -1128,7 +1220,18 @@ pub fn drive_once(
             if cancel_first {
                 figure.cancel();
             }
+            // Lo que se ve es un modelo ajeno (preset, candidato, IA): calcular la figura del
+            // patrón del editor sería describir otra cosa. Se espera a que se construya el suyo.
+            if !shows_document {
+                return;
+            }
             if figure.reuse_cached(hash) {
+                return;
+            }
+            // Sin montes y valles no hay figura que calcular (minutos de trabajo para acabar en
+            // «error de asignación»): se dice la causa AL INSTANTE, sin lanzar nada.
+            if mv.doc_looks_unassigned(document) {
+                figure.fail_now(hash, failure_needs_assignment());
                 return;
             }
             match document.to_crease_pattern() {
@@ -1252,6 +1355,33 @@ mod tests {
         }
     }
 
+    /// GARANTIZA (S1): si el worker NO PUEDE ARRANCAR, el aviso dice en llano que el cálculo
+    /// aparte no arrancó en este navegador (y que la figura se queda aproximada: esta ranura no
+    /// tiene camino alternativo en la página) y el error técnico del navegador va APARTE, como
+    /// detalle para el hover.
+    #[test]
+    fn an_unavailable_worker_is_explained_plainly_with_the_detail_apart() {
+        let tecnico = "Failed to execute 'importScripts' on 'WorkerGlobalScope': NetworkError";
+        let message = match crate::worker_slot::unavailable(Some(1), tecnico) {
+            WorkerMsg::Crashed { message, .. } => message,
+            other => panic!("{other:?}"),
+        };
+        let f = failure_of_crash(&message);
+        let (llano, detalle) = split_detail(&f.summary);
+        assert_eq!(f.blame, Blame::Engine);
+        assert!(llano.contains(APPROXIMATE_HEAD), "{llano}");
+        assert!(llano.contains("no es un error de tu dibujo"), "{llano}");
+        assert!(llano.contains("no pudo arrancar"), "{llano}");
+        for jerga in ["importScripts", "WorkerGlobalScope", "worker", "Worker"] {
+            assert!(!llano.contains(jerga), "jerga en la frase llana: {llano}");
+        }
+        assert!(detalle.is_some_and(|d| d.contains("importScripts")), "{detalle:?}");
+        // Un fallo cualquiera de otro tipo no cambia.
+        let otro = failure_of_crash("boom");
+        assert_eq!(split_detail(&otro.summary).1, None);
+        assert!(otro.summary.contains("el cálculo se interrumpió (boom)"));
+    }
+
     /// GARANTIZA: un error de planarizado culpa al dibujo y se localiza si trae coordenadas.
     #[test]
     fn a_planar_error_blames_the_drawing_and_keeps_its_location() {
@@ -1325,6 +1455,65 @@ mod tests {
         assert!(s.contains("139 vértices tienen ángulos que no cierran"), "{s}");
         assert!(s.contains("1 sitio donde el plegado no cierra"), "{s}");
         assert!(s.contains("Marcado en el patrón: 379 sitio(s)"), "{s}");
+    }
+
+    fn border(cause: CulpritCause, geom: CulpritGeom) -> Culprit {
+        Culprit { cause, text: "detalle del motor".into(), geom }
+    }
+
+    /// GARANTIZA (3.8): los defectos del borde hablan del BORDE, en llano y con el remedio, sin
+    /// reutilizar el «deben diferir en 2» de Maekawa (que en el borde no aplica) ni dar el
+    /// texto provisional de la 3.4.
+    #[test]
+    fn the_border_defects_have_their_own_plain_texts() {
+        let strip = item_of(&border(
+            CulpritCause::BorderStrip,
+            CulpritGeom::Segment([[0.0, 1.0], [0.0, 2.0]]),
+        ));
+        assert!(
+            strip.text.contains("En este borde hay una franja demasiado estrecha"),
+            "{}",
+            strip.text
+        );
+        assert!(strip.text.contains("los dos pliegues iguales"), "{}", strip.text);
+        assert!(strip.text.contains("Cambia uno"), "dice qué hacer: {}", strip.text);
+        let fan = item_of(&border(CulpritCause::BorderFan, CulpritGeom::Point([0.0, 1.0])));
+        assert!(fan.text.contains("En este punto del borde"), "{}", fan.text);
+        assert!(fan.text.contains("no se pueden aplanar"), "{}", fan.text);
+        for t in [&strip.text, &fan.text] {
+            assert!(!t.contains("Defecto"), "texto provisional: {t}");
+            assert!(!t.contains("diferir"), "no es Maekawa: {t}");
+        }
+        assert_ne!(strip.text, fan.text);
+        assert_eq!(strip.detail, "detalle del motor", "el detalle técnico va aparte");
+    }
+
+    /// GARANTIZA (3.8): el encabezado cuenta las franjas y los abanicos del borde por separado, tras
+    /// los vértices y delante de las caras, SIN darlos como única causa del conflicto.
+    #[test]
+    fn the_head_counts_border_strips_and_fans() {
+        let mut culprits = culprits_of(CulpritCause::Maekawa, 1);
+        culprits.extend(culprits_of(CulpritCause::BorderStrip, 2));
+        culprits.extend(culprits_of(CulpritCause::BorderFan, 1));
+        culprits.extend(culprits_of(CulpritCause::UnsatisfiableFace, 3));
+        let verdict = FigureVerdict::Unsatisfiable { culprits, constraint: "c".into() };
+        let s = failure_of_verdict(&verdict).unwrap().summary;
+        assert!(s.contains("2 franjas del borde con los dos pliegues iguales"), "{s}");
+        assert!(s.contains("1 punto del borde cuyos pliegues no se pueden aplanar"), "{s}");
+        assert!(s.contains("1 vértice tiene mal la asignación monte/valle"), "{s}");
+        assert!(s.contains("además las capas se contradicen en 3 caras"), "{s}");
+        // Honestidad: se enumera lo que se encontró; no se afirma que sea LA causa.
+        assert!(!s.contains("la causa es"), "{s}");
+        assert!(!s.contains("por culpa del borde"), "{s}");
+    }
+
+    /// GARANTIZA (3.8): solo franjas, en singular, y también sin conflicto de capas (NotFlat).
+    #[test]
+    fn a_single_border_strip_is_named_in_singular() {
+        let verdict =
+            FigureVerdict::NotFlat { culprits: culprits_of(CulpritCause::BorderStrip, 1) };
+        let s = failure_of_verdict(&verdict).unwrap().summary;
+        assert!(s.contains("1 franja del borde con los dos pliegues iguales"), "{s}");
     }
 
     /// GARANTIZA: el foco de un segmento es su medio y el de un polígono su centroide.
@@ -1565,23 +1754,65 @@ mod tests {
         pool();
         let mut res = FinalFigureRes::default();
         let doc = wb3_doc();
-        drive_once(&doc, true, &mut res, &TrackDiskRes::default());
+        drive_once(
+            &doc,
+            true,
+            &mut res,
+            &TrackDiskRes::default(),
+            &mut MvAssignRes::default(),
+            true,
+        );
         assert!(matches!(res.state, FigureState::Idle), "en el 2D no se calcula");
-        drive_once(&doc, false, &mut res, &TrackDiskRes::default());
+        drive_once(
+            &doc,
+            false,
+            &mut res,
+            &TrackDiskRes::default(),
+            &mut MvAssignRes::default(),
+            true,
+        );
         let first = match res.state {
             FigureState::Computing { job, .. } => job,
             ref other => panic!("{other:?}"),
         };
-        drive_once(&doc, false, &mut res, &TrackDiskRes::default());
+        drive_once(
+            &doc,
+            false,
+            &mut res,
+            &TrackDiskRes::default(),
+            &mut MvAssignRes::default(),
+            true,
+        );
         assert!(matches!(res.state, FigureState::Computing { job, .. } if job == first));
         settle(&mut res);
         assert!(matches!(res.state, FigureState::Ready { .. }));
-        drive_once(&doc, false, &mut res, &TrackDiskRes::default());
+        drive_once(
+            &doc,
+            false,
+            &mut res,
+            &TrackDiskRes::default(),
+            &mut MvAssignRes::default(),
+            true,
+        );
         assert!(matches!(res.state, FigureState::Ready { .. }), "mismo patron: sin recalcular");
-        drive_once(&miura_doc(), false, &mut res, &TrackDiskRes::default());
+        drive_once(
+            &miura_doc(),
+            false,
+            &mut res,
+            &TrackDiskRes::default(),
+            &mut MvAssignRes::default(),
+            true,
+        );
         assert!(matches!(res.state, FigureState::Computing { job, .. } if job != first));
         // Editar en el 2D mientras calcula lo cancela.
-        drive_once(&wb3_doc(), true, &mut res, &TrackDiskRes::default());
+        drive_once(
+            &wb3_doc(),
+            true,
+            &mut res,
+            &TrackDiskRes::default(),
+            &mut MvAssignRes::default(),
+            true,
+        );
         assert!(matches!(res.state, FigureState::Idle), "{:?}", res.state);
     }
 
@@ -1595,10 +1826,60 @@ mod tests {
         world.insert_resource(EditorDocumentRes(wb3_doc()));
         world.insert_resource(FinalFigureRes::default());
         world.insert_resource(TrackDiskRes::default());
+        world.init_resource::<MvAssignRes>();
+        world.init_resource::<crate::build_task::Built3dRes>();
         world.clear_trackers();
         world.run_system_once(drive_final_figure).unwrap();
         assert!(!world.resource_ref::<EditorDocumentRes>().is_changed());
         assert!(matches!(world.resource::<FinalFigureRes>().state, FigureState::Computing { .. }));
+    }
+
+    /// Un patrón de 10×10 todo en valle: no trae montes y valles de verdad.
+    fn unassigned_doc() -> EditorDocument {
+        use engine::planar::SegmentAssignment;
+        let mut d = EditorDocument::new(10.0, 10).unwrap();
+        for k in 1..10 {
+            let k = f64::from(k);
+            for j in 0..10 {
+                let (j0, j1) = (f64::from(j), f64::from(j) + 1.0);
+                d.add_crease((k, j0), (k, j1), SegmentAssignment::Valley).unwrap();
+                d.add_crease((j0, k), (j1, k), SegmentAssignment::Valley).unwrap();
+            }
+        }
+        d
+    }
+
+    /// GARANTIZA (decisión 1): en 3D, un patrón sin montes y valles falla AL INSTANTE con la
+    /// causa («faltan los montes y valles») y sin lanzar ningún cálculo.
+    #[test]
+    fn drive_once_unassigned_fails_now() {
+        pool();
+        let mut res = FinalFigureRes::default();
+        let (disk, mut mv) = (TrackDiskRes::default(), MvAssignRes::default());
+        drive_once(&unassigned_doc(), false, &mut res, &disk, &mut mv, true);
+        assert!(!res.is_busy(), "no hay calculo en vuelo");
+        match &res.state {
+            FigureState::Failed { failure, .. } => {
+                assert_eq!(failure.blame, Blame::Pattern);
+                assert_eq!(failure.summary, crate::final_figure_ui::NEEDS_ASSIGNMENT);
+                assert!(failure.items.is_empty(), "sin sitios que marcar");
+            }
+            other => panic!("debia fallar al instante: {other:?}"),
+        }
+    }
+
+    /// GARANTIZA (#6): con un modelo ajeno a la vista (preset, candidato) la vista 3D no empieza
+    /// ningún cálculo del patrón del editor (describiría otra cosa).
+    #[test]
+    fn drive_once_does_not_start_when_a_foreign_model_is_shown() {
+        pool();
+        let mut res = FinalFigureRes::default();
+        let doc = wb3_doc();
+        let (disk, mut mv) = (TrackDiskRes::default(), MvAssignRes::default());
+        drive_once(&doc, false, &mut res, &disk, &mut mv, false);
+        assert!(matches!(res.state, FigureState::Idle), "{:?}", res.state);
+        drive_once(&doc, false, &mut res, &disk, &mut mv, true);
+        assert!(matches!(res.state, FigureState::Computing { .. }), "con el documento, si");
     }
 
     // ------------------------------------------------------------ la pista: avisos
@@ -1934,7 +2215,14 @@ mod tests {
         let doc = editor_core::import::document_from_crease_pattern(&cp, 4).expect("documento");
         let mut res = FinalFigureRes::default();
         let t0 = Instant::now();
-        drive_once(&doc, false, &mut res, &TrackDiskRes::default());
+        drive_once(
+            &doc,
+            false,
+            &mut res,
+            &TrackDiskRes::default(),
+            &mut MvAssignRes::default(),
+            true,
+        );
         let started = t0.elapsed();
         settle(&mut res);
         let total = t0.elapsed();
@@ -2036,7 +2324,14 @@ mod tests {
             res.request(1, cp.clone());
         } else {
             eprintln!("VIA: documento (camino de la app)");
-            drive_once(&doc, false, &mut res, &TrackDiskRes::default());
+            drive_once(
+                &doc,
+                false,
+                &mut res,
+                &TrackDiskRes::default(),
+                &mut MvAssignRes::default(),
+                true,
+            );
         }
         let deadline = Instant::now() + Duration::from_secs(1200);
         while res.is_busy() && Instant::now() < deadline {

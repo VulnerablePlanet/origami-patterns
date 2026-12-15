@@ -146,7 +146,6 @@ fn el_client_plugin_construye_y_corre_en_las_dos_pantallas() {
             document: editor_core::document::EditorDocument::default(),
             view: None,
             message: None,
-            rename_on_open: false,
         });
     app.world_mut().resource_mut::<AppScreenRes>().request(Transition::OpenProject(id));
     app.update();

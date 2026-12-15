@@ -18,6 +18,10 @@ use engine::flat_figure::{
 };
 use engine::flat_layers::job::{solve_flat_layers, FlatLayers, LayerParams, LayerPhase};
 
+#[path = "../../editor-core/tests/support/miura_mal_asignado.rs"]
+mod miura_support;
+use miura_support::miura_mal_asignado;
+
 fn cp_of(
     doc: Result<editor_core::document::EditorDocument, generators::GeneratorError>,
     what: &str,
@@ -124,7 +128,8 @@ fn un_grosor_explicito_manda_y_uno_invalido_es_error_tipado_sin_calcular_capas()
 #[test]
 fn cada_fallo_tiene_su_variante_y_nunca_hay_figura() {
     // Unsatisfiable: el Miura mal asignado.
-    let bad = cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2");
+    let bad =
+        miura_mal_asignado(cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2"), 1.0);
     let (out, ..) = run(&bad, FinalFigureParams::default(), 5);
     assert!(matches!(out, FinalFigureOutcome::Unsatisfiable(_)), "{out:?}");
     // NotFlat: un vértice interior movido.

@@ -27,7 +27,8 @@ Etapa 1 de actualización: aviso de versión nueva consultando la última Releas
 
 ### Requirement: silencio sin red o con error
 
-Cualquier fallo (red, HTTP incluidos 403 y 429 por límite de peticiones, JSON) MUST ser silencioso y NEVER bloquear el arranque ni la interfaz. [P/M]
+Cualquier fallo (red, HTTP incluidos 404 de Pages y 429 por límite, JSON, manifiesto inválido, firma inválida, redirección a `http`, salto no permitido, host inicial no permitido, tope de saltos) MUST ser silencioso en el aviso automático y NEVER bloquear el arranque ni la interfaz. [P/M]
+(Previously: citaba red, HTTP con 403/429 de la API y JSON)
 
 #### Scenario: sin red
 - GIVEN sin conexión
@@ -39,10 +40,25 @@ Cualquier fallo (red, HTTP incluidos 403 y 429 por límite de peticiones, JSON) 
 - WHEN se interpreta
 - THEN se descarta sin pánico
 
-#### Scenario: límite de peticiones
-- GIVEN una respuesta 403 o 429 de la API
+#### Scenario: Pages devuelve 404 o 429
+- GIVEN una respuesta 404 o 429 del feed
 - WHEN se procesa
 - THEN no hay aviso, ni error visible, ni reintento
+
+#### Scenario: redirección a http
+- GIVEN una redirección a `http://…`
+- WHEN se procesa
+- THEN se rechaza y no hay aviso ni error visible
+
+#### Scenario: salto con credenciales, con puerto o tope superado
+- GIVEN una redirección con userinfo o puerto, o una cadena mayor que el tope
+- WHEN se procesa
+- THEN no hay aviso ni error visible
+
+#### Scenario: host inicial distinto
+- GIVEN una URL inicial cuyo host no es el de `UPDATE_FEED_URL`
+- WHEN se evalúa
+- THEN se rechaza sin petición
 
 ### Requirement: ajuste desactivable
 
@@ -60,17 +76,28 @@ Cualquier fallo (red, HTTP incluidos 403 y 429 por límite de peticiones, JSON) 
 
 ### Requirement: aviso sin acción automática
 
-El aviso MUST mostrar la versión nueva y un enlace (`html_url`) a la Release que pase `is_allowed_release_url`, y NEVER descargar ni instalar. [M]
+El aviso MUST mostrar la versión nueva, y MUST ofrecer un enlace «Ver la versión» (campo `page`) solo si pasa `is_allowed_notice_url`. MUST NEVER descargar ni instalar SIN una acción explícita del usuario; «Actualizar ahora» MUST aparecer solo en instalaciones que lo admiten (ver `auto-update`). [M]
+(Previously: «NEVER descargar ni instalar», con enlace `html_url` a la Release)
 
 #### Scenario: hay versión nueva
-- GIVEN una Release publicada más nueva con enlace permitido
+- GIVEN un manifiesto con versión mayor y `page` permitido
 - WHEN termina la consulta
-- THEN se muestra aviso con enlace
+- THEN se muestra aviso con «Ver la versión» y «No avisar de esta»
 
 #### Scenario: enlace no permitido
-- GIVEN una Release más nueva cuyo `html_url` no pasa la validación
+- GIVEN un manifiesto con `page` que no pasa la validación
 - WHEN termina la consulta
-- THEN no hay aviso
+- THEN el aviso se muestra SIN «Ver la versión»
+
+#### Scenario: sin acción
+- GIVEN el aviso visible
+- WHEN no hay acción del usuario
+- THEN no se descarga ni instala nada
+
+#### Scenario: botón de actualizar solo donde se puede
+- GIVEN una instalación `.deb` o de desarrollo
+- WHEN se muestra el aviso
+- THEN no incluye «Actualizar ahora»
 
 ### Requirement: el aviso se ve y no caduca solo
 
@@ -107,52 +134,69 @@ La web MUST NOT hacer la consulta. [G]
 
 ### Requirement: origen del feed
 
-La consulta MUST ser una única petición GET por arranque a `https://api.github.com/repos/VulnerablePlanet/origami-patterns/releases/latest`, y MUST leer solo `tag_name`, `html_url`, `draft` y `prerelease`. [P]
+La consulta MUST ser una única petición GET por arranque a `UPDATE_FEED_URL` (manifiesto en GitHub Pages) y MUST leer solo `version`, `notes`, `pub_date`, el campo opcional `page` y `platforms`. MUST NOT consultar `api.github.com`. La lista de hosts permitidos se aplica solo a la URL inicial; las redirecciones siguen la regla de `auto-update` (https, sin credenciales ni puerto, con tope). [P]
+(Previously: la fuente era `api.github.com/repos/…/releases/latest` y se leían `tag_name`, `html_url`, `draft` y `prerelease`)
 
-#### Scenario: respuesta válida
-- GIVEN `{"tag_name":"v0.2.0","html_url":"https://github.com/VulnerablePlanet/origami-patterns/releases/tag/v0.2.0","draft":false,"prerelease":false}`
+#### Scenario: manifiesto válido
+- GIVEN `{"version":"0.2.0","notes":"…","pub_date":"2026-12-01T00:00:00Z","page":"https://github.com/<owner>/<repo>/releases/tag/v0.2.0","platforms":{…}}`
 - WHEN se interpreta
-- THEN devuelve etiqueta `v0.2.0` y ese enlace
+- THEN devuelve la versión `0.2.0` y el enlace `page`
 
 #### Scenario: campos ausentes
-- GIVEN un JSON sin `tag_name` o con `html_url` no textual
+- GIVEN un JSON sin `version` o con `version` no textual
 - WHEN se interpreta
 - THEN se descarta sin pánico
 
+#### Scenario: sin `page`
+- GIVEN un manifiesto válido sin `page`
+- WHEN se interpreta
+- THEN hay aviso, pero sin el botón «Ver la versión»
+
+#### Scenario: una sola petición
+- GIVEN `check_updates` activo
+- WHEN arranca la app
+- THEN se emite exactamente una petición al feed y ninguna a `api.github.com`
+
+#### Scenario: 0 apariciones de la API
+- GIVEN `client/src/update_check/` fuera de tests
+- WHEN se busca `api.github.com`, `LATEST_RELEASE_URL`, `GITHUB_API_VERSION`, `parse_latest_release` o `RELEASE_REPO`
+- THEN no hay ninguna [G]
+
 ### Requirement: solo releases publicadas y estables
 
-Una respuesta con `draft: true` o `prerelease: true` MUST descartarse como si no hubiera versión nueva. [P]
+El feed MUST contener solo versiones estables. Una `version` con sufijo de prelanzamiento MUST descartarse como si no hubiera versión nueva, y MUST ignorarse cualquier campo `draft`/`prerelease` residual. [P]
+(Previously: se descartaban respuestas de la API con `draft: true` o `prerelease: true`)
 
-#### Scenario: borrador
-- GIVEN `draft: true`
+#### Scenario: prelanzamiento en el manifiesto
+- GIVEN un manifiesto con `version` `0.3.0-rc.1`
 - WHEN se interpreta
 - THEN no hay aviso
 
-#### Scenario: prelanzamiento
-- GIVEN `prerelease: true`
+#### Scenario: versión estable
+- GIVEN un manifiesto con `version` `0.3.0`, mayor que la local
 - WHEN se interpreta
-- THEN no hay aviso
+- THEN hay aviso
 
-### Requirement: enlaces del repo permitidos
+### Requirement: enlaces del aviso permitidos
 
-`is_allowed_release_url` MUST aceptar solo `https://github.com/VulnerablePlanet/origami-patterns/…`: host EXACTO `github.com` (sin userinfo ni puerto) y prefijo de ruta `/VulnerablePlanet/origami-patterns/`. [P]
+`is_allowed_notice_url` MUST aceptar solo `https://github.com/<seg>/<seg>/releases/tag/v<versión del manifiesto>`, con host EXACTO `github.com`, segmentos `<seg>` de `[A-Za-z0-9._-]`, sin userinfo, sin puerto, sin `..` y sin `\`. El binario MUST NOT contener el nombre del repositorio (la regla es genérica). [P]
 
-#### Scenario: enlace del repo
-- GIVEN `https://github.com/VulnerablePlanet/origami-patterns/releases/tag/v0.2.0`
+#### Scenario: página de la Release de la versión
+- GIVEN `https://github.com/<owner>/<repo>/releases/tag/v0.2.0` y un manifiesto con `version` `0.2.0`
 - WHEN se valida
 - THEN es aceptado
 
-#### Scenario: otro repo del mismo host
-- GIVEN `https://github.com/otro/repo/releases/tag/v0.2.0`
+#### Scenario: etiqueta de otra versión o ruta distinta
+- GIVEN `…/releases/tag/v0.1.0` con un manifiesto `0.2.0`, o una ruta que no es `/releases/tag/v…`, o el sitio de Pages
 - WHEN se valida
 - THEN es rechazado
 
 #### Scenario: host disfrazado
-- GIVEN `https://github.com.evil.example/VulnerablePlanet/origami-patterns/` o `https://github.com@evil.example/…` o `http://github.com/…`
+- GIVEN `https://github.com.evil.example/…` o `https://github.com@evil.example/…`
 - WHEN se valida
 - THEN es rechazado
 
-#### Scenario: prefijo parecido
-- GIVEN `https://github.com/VulnerablePlanet/origami-patterns-fork/releases`
+#### Scenario: http, puerto, credenciales o escape de ruta
+- GIVEN `http://…`, `https://host:8443/…`, `https://u:p@host/…` o `https://host/../x`
 - WHEN se valida
 - THEN es rechazado

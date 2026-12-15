@@ -30,6 +30,7 @@ use crate::input_map::{self, CameraDragAction, InputPreset, PointerState};
 use crate::physics_pacing;
 use crate::picking::{self, PickRadii, PickRay, PickScene, PickTarget};
 use crate::presets;
+use crate::refinement_policy::{self, Decision, Gate};
 use crate::selection::SelectionState;
 use crate::ui::{self, UiActionMsg};
 use crate::ui_panel::UiAction;
@@ -170,10 +171,21 @@ pub struct PhysicsView {
     /// recorrido TERMINADO, que tarda unos frames, así que no se puede resolver
     /// al construir la sesión — se resuelve una vez, cuando está listo.
     pub distortion_checked: bool,
-    /// ¿Ya se intentó afinar el recorrido? Se intenta UNA vez por sesión: el
-    /// propio motor se niega si no hay nada que ganar, pero preguntárselo en
-    /// cada frame le costaría reconstruir el estado plegado cada vez.
-    pub refinement_tried: bool,
+    /// Lo que se decidió sobre el afinado (ver `refinement_policy`): `None` = aún sin decidir (se
+    /// espera a saber si la pista gobierna, o se soltó porque gobierna). El resto es DEFINITIVO
+    /// para esta sesión: se decide UNA vez, porque el motor reconstruye el estado plegado cada vez
+    /// que se le pregunta.
+    pub refine_decision: Option<crate::refinement_policy::Decision>,
+    /// Tiempo de TRABAJO (no de pared: no cuenta la pestaña en segundo plano) que costó calcular
+    /// el recorrido. Es lo que el motor escala para estimar el afinado.
+    pub build_work: std::time::Duration,
+    /// Tiempo de trabajo del afinado en marcha, para la red de seguridad del tope.
+    pub refine_work: std::time::Duration,
+    /// Última pasada del afinado en la que se miró el tope.
+    pub refine_pass_seen: u32,
+    /// Huella del documento con el que nació la vista (la primera vez que se vio). Si cambia, el
+    /// afinado ya no sirve a nadie y se libera.
+    pub fingerprint: Option<u64>,
     /// Si el afinado estaba en marcha en el frame anterior. Sirve para detectar
     /// el instante en que TERMINA y rehacer el aviso.
     pub refining_last_frame: Option<bool>,
@@ -181,23 +193,62 @@ pub struct PhysicsView {
     pub elastic: Option<crate::elastic_notice::ElasticNotice>,
     /// El último texto elástico entregado a la barra de estado, para reconocerlo como propio.
     pub elastic_shown: Option<String>,
+    /// Lo que ya se sabe del solver rígido de `cp`: `SolveFailed` si ya falló (lo trae el
+    /// resultado del «Construir 3D»). F5 lo reutiliza y NO repite una pregunta que cuesta segundos
+    /// o minutos en el hilo principal. `Unknown` (la sesión no lo sabe) = F5 pregunta, como
+    /// siempre: es el caso de una sesión que no salió de un «Construir 3D».
+    pub rigid_hint: engine::physics::RigidHint,
+    /// La sesión nació con el recorrido del solver rígido ya puesto (ver [`PhysicsView::new`]).
+    pub rigid_adopted: bool,
 }
 
 impl PhysicsView {
+    /// ¿Se descartó el afinado por caro? Es lo que el panel «Plegado» avisa.
+    pub fn refinement_skipped_for_cost(&self) -> bool {
+        self.refine_decision == Some(crate::refinement_policy::Decision::SkipCost)
+    }
+
     /// Una vista nueva de `session` sobre su patrón `cp`: calcula UNA vez de qué hojas de la
     /// malla de la sesión es cada pliegue (las líneas del patrón se levantan sobre ellas).
     pub fn new(session: PhysicsSession, cp: engine::cp::CreasePattern) -> Self {
         let pattern_lines = crate::pattern_lines::PatternLines::new(&session.mesh.triangles, &cp);
+        // Una sesión que nace con el recorrido ya completo adoptó el del solver rígido (la de
+        // física lo va calculando a trozos): F5 puede reutilizarlo en vez de preguntar otra vez.
+        let rigid_adopted = session.trajectory_is_ready();
         Self {
+            rigid_adopted,
             session,
             cp,
             pattern_lines,
             distortion_checked: false,
-            refinement_tried: false,
+            refine_decision: None,
+            build_work: std::time::Duration::ZERO,
+            refine_work: std::time::Duration::ZERO,
+            refine_pass_seen: 0,
+            fingerprint: None,
             refining_last_frame: None,
             elastic: None,
             elastic_shown: None,
+            rigid_hint: engine::physics::RigidHint::Unknown,
         }
+    }
+
+    /// Anota lo que se sabe del solver rígido de este patrón (ver [`PhysicsView::rigid_hint`]).
+    ///
+    /// Una sesión que se está construyendo por FÍSICA nació después de preguntar al solver rígido
+    /// y recibir un «no» (si no, habría adoptado su trayectoria), aunque quien la monta no lo
+    /// supiera: se anota como `SolveFailed` para que F5 no repita esa pregunta en el hilo
+    /// principal. Con los objetivos del patrón distintos de los del editor, `folded_from_pattern_with`
+    /// ignora la pista, así que anotarla nunca da una respuesta equivocada.
+    pub fn with_rigid_hint(mut self, hint: engine::physics::RigidHint) -> Self {
+        self.rigid_hint = if hint == engine::physics::RigidHint::Unknown
+            && self.session.is_building_trajectory()
+        {
+            engine::physics::RigidHint::SolveFailed
+        } else {
+            hint
+        };
+        self
     }
 }
 
@@ -426,6 +477,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorStageRes>()
             .init_resource::<editor_ui::EditorConstraintStateRes>()
             .init_resource::<editor_ui::EditorGridViewRes>()
+            .init_resource::<crate::final_figure_ui::MarksVisibleRes>()
             .init_resource::<generators_ui::EditorGeneratorRes>()
             .init_resource::<editor_ui::EditorSelectionRes>()
             .init_resource::<editor_ui::EditorClipboardRes>()
@@ -569,7 +621,12 @@ impl Plugin for ClientPlugin {
                         )
                             .chain(),
                         // Lanzar y recoger la construcción 3D, en ese orden.
-                        (editor_ui::editor_build, editor_ui::editor_build_finish).chain(),
+                        (
+                            editor_ui::editor_cancel_build,
+                            editor_ui::editor_build,
+                            editor_ui::editor_build_finish,
+                        )
+                            .chain(),
                         editor_ui::editor_fold_physics,
                         editor_ui::edit_current_pattern.run_if(crate::read_only::editor_writable),
                         // Arranca/detiene la simulación física del modelo 3D (8.7).
@@ -608,6 +665,8 @@ impl Plugin for ClientPlugin {
                             crate::appearance_render::apply_paper_texture,
                             crate::final_figure_ui::draw_figure_failure_2d,
                             crate::mv_assign_ui::draw_mv_assign_marks_2d,
+                            crate::mv_assign_ui::draw_mv_proposals_2d,
+                            crate::mv_assign_ui::draw_roles_2d,
                             crate::final_figure_ui::figure_focus_on_enter,
                         )
                             .chain(),
@@ -647,6 +706,8 @@ impl Plugin for ClientPlugin {
         // «Exportar» desde la lista entrega el `.origami` en las dos plataformas
         // («Guardar como…» en escritorio, descarga en el navegador).
         app.add_systems(Update, file_io::projects_export_dialog.in_set(ScreenSet::Projects));
+        // El «documento cargado» de la barra de estado caduca solo.
+        app.add_systems(Update, file_io::expire_loaded_status);
         // El diálogo de alerta de un import fallido, en las DOS pantallas: lo que la
         // lista (o un arrastre) no pudo importar pasa a él, y «Abrir igualmente como
         // .cp» lo adopta el editor.
@@ -1002,7 +1063,7 @@ fn cycle_candidates(
             orbit.0.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
             model.0 = new_model;
             // El 3D ya no sale del documento del editor (ver `Built3dRes`).
-            built.invalidate();
+            built.show_foreign(crate::build_task::ForeignModel::Candidate);
             // La sesión de física vieja pertenece al patrón anterior: si
             // sobrevive, slider y malla le obedecen a ELLA y no al modelo nuevo.
             physics.0 = None;
@@ -1080,7 +1141,7 @@ fn select_predefined_shape(
             orbit.0.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
             model.0 = new_model;
             // El 3D ya no sale del documento del editor (ver `Built3dRes`).
-            built.invalidate();
+            built.show_foreign(crate::build_task::ForeignModel::Preset);
             // La sesión de física vieja pertenece al patrón anterior: si
             // sobrevive, slider y malla le obedecen a ELLA y no al modelo nuevo.
             physics.0 = None;
@@ -1214,7 +1275,7 @@ fn consume_inference_response(
             orbit.0.frame_points(&new_model.current_positions(), fov_y, aspect, 0.5);
             model.0 = new_model;
             // El 3D ya no sale del documento del editor (ver `Built3dRes`).
-            built.invalidate();
+            built.show_foreign(crate::build_task::ForeignModel::Generated);
             // La sesión de física vieja pertenece al patrón anterior: si
             // sobrevive, slider y malla le obedecen a ELLA y no al modelo nuevo.
             physics.0 = None;
@@ -1576,16 +1637,43 @@ fn physics_mode_toggle(
     // Con una sesión viva se reinicia sobre SU MISMO patrón; sin ella, sobre el
     // del modelo rígido. Así F5 nunca puede mostrar algo que no sea lo que hay
     // en pantalla.
-    let cp = match session.0.as_ref() {
-        Some(view) => view.cp.clone(),
-        None => model.0.cp.clone(),
+    //
+    // Y sobre el MISMO patrón vale lo que la sesión ya sabe del solver rígido: si falló, no se
+    // repite (en un patrón grande eso eran decenas de segundos con la ventana congelada).
+    //
+    // Sin sesión, el modelo rígido que se ve YA TIENE resuelto el solver (es su trayectoria): se
+    // le pasa a la sesión en vez de preguntarlo otra vez. Con un Miura de 16×16 repetir esa
+    // llamada en este hilo congelaba la página 95,7 s. La sesión reutiliza la trayectoria solo si
+    // responde a la misma pregunta (`folded_from_pattern_with_solved`).
+    let (cp, hint) = match session.0.as_ref() {
+        Some(view) => (view.cp.clone(), view.rigid_hint),
+        None => (model.0.cp.clone(), engine::physics::RigidHint::Unknown),
     };
-    match PhysicsSession::folded_from_pattern(&cp, &PhysicsParams::default(), Material::default()) {
+    let (params, material) = (PhysicsParams::default(), Material::default());
+    let built_session = match session.0.as_ref() {
+        // La sesión ya adoptó la trayectoria rígida: se reutiliza (y no hay pista de fallo).
+        Some(view) if view.rigid_adopted && hint != engine::physics::RigidHint::SolveFailed => {
+            PhysicsSession::folded_from_pattern_with_frames(
+                &cp,
+                &params,
+                material,
+                view.session.trajectory.as_ref().expect("adoptada: hay recorrido"),
+            )
+        }
+        Some(_) => PhysicsSession::folded_from_pattern_with(&cp, &params, material, hint),
+        None => PhysicsSession::folded_from_pattern_with_solved(
+            &cp,
+            &params,
+            material,
+            &model.0.trajectory,
+        ),
+    };
+    match built_session {
         Ok(s) => {
             // Una sesión nueva descarta el plegado y el afinado anteriores: lo
             // anotado ya no describe lo que hay en memoria (ver `Built3dRes`).
             built.invalidate();
-            session.0 = Some(PhysicsView::new(s, cp))
+            session.0 = Some(PhysicsView::new(s, cp).with_rigid_hint(hint))
         }
         Err(err) => warn!("simular física: no se pudo construir la sesión: {err}"),
     }
@@ -1608,6 +1696,8 @@ fn sync_physics_mesh(
     mut meshes: ResMut<Assets<Mesh>>,
     mut feedback: ResMut<crate::editor_ui::EditorFeedbackRes>,
     figure: Res<crate::final_figure::FinalFigureRes>,
+    mode: Res<EditorModeRes>,
+    built: Res<crate::build_task::Built3dRes>,
 ) {
     // Con la PISTA al mando la física calla: ni integra ni escribe la malla, y con ella el
     // recorrido que estaba construyendo deja de gastar CPU. Si la pista se suelta, sigue.
@@ -1621,6 +1711,27 @@ fn sync_physics_mesh(
     let Some(view) = session.0.as_mut() else {
         return;
     };
+    let shows_document = built.shows_document();
+    // La huella del documento con el que nació la vista. Si cambia, lo que se afinaba ya no
+    // describe nada que se vea: se libera y no se vuelve a decidir. Solo cuenta cuando se ve el
+    // documento; con un modelo ajeno la sesión no es de él.
+    if shows_document {
+        match (view.fingerprint, figure.current_hash) {
+            (None, hash) => view.fingerprint = hash,
+            (Some(nacio), Some(ahora)) if nacio != ahora => {
+                view.session.release_refinement();
+                view.refine_decision = Some(Decision::SkipSilently);
+                view.fingerprint = Some(ahora);
+            }
+            _ => {}
+        }
+    }
+    // En el 2D se edita: el trabajo aplazable (recorrido y afinado) se PAUSA y se reanuda al
+    // volver. La malla no se escribe: el papel del 3D está oculto.
+    if mode.0 {
+        refresh_elastic_warning(view, &figure, &mut feedback.0);
+        return;
+    }
     let sess = &mut view.session;
     // ASENTADO = no hay nada que INTEGRAR (seguir simulando dejaría el modelo
     // temblando y quemando CPU). Pero la malla se escribe IGUAL: es el único
@@ -1648,7 +1759,9 @@ fn sync_physics_mesh(
     // recorrido—, donde un paso es una muestra entera: medido, 60 ms con un
     // patrón de 886 creases, así que ocho eran medio segundo por fotograma y la
     // vista parecía colgada. Ver `physics_pacing`.
-    let deferrable = sess.is_building_trajectory() || sess.is_refining();
+    let construyendo = sess.is_building_trajectory();
+    let afinando = sess.is_refining();
+    let deferrable = construyendo || afinando;
     let inicio = bevy::platform::time::Instant::now();
     let mut dados = 0;
     while physics_pacing::keep_stepping(dados, inicio.elapsed(), deferrable) {
@@ -1658,22 +1771,67 @@ fn sync_physics_mesh(
         sess.step();
         dados += 1;
     }
+    // El TRABAJO de lo aplazable, que es lo que el motor escala para estimar el afinado y lo que
+    // acota su coste real. No es tiempo de pared: no cuenta lo que la pestaña estuvo dormida.
+    if construyendo {
+        view.build_work += inicio.elapsed();
+    } else if afinando {
+        view.refine_work += inicio.elapsed();
+    }
     // Con el recorrido ya calculado se puede medir cuánto se aleja de isométrico
     // la forma que se va a enseñar. El texto habla del SIMULADOR y no del
     // dibujo, y la diferencia importa: un Miura 4×2 que `bar_hinge_solve` pliega
     // con 0.00 % de deformación sale de aquí con un 4.95 %. Decir «tu figura no
     // cierra» sería culpar al usuario de un límite nuestro.
-    // AFINADO EN SEGUNDO PLANO. Con el recorrido ya calculado se intenta mejorar
-    // sobre una tabla aparte; el mando sigue leyendo la buena mientras tanto y no
-    // ve nada a medias. El motor se niega solo si no hay nada que ganar.
-    if !view.refinement_tried && view.session.trajectory_is_ready() {
-        view.refinement_tried = true;
-        let cp = view.cp.clone();
-        view.session.begin_refinement(&cp);
+    // AFINADO EN SEGUNDO PLANO. Solo si aporta y cuesta poco: ver `refinement_policy`. La puerta
+    // se mira en cada fotograma (es barata), de modo que si la pista llega mientras se afina, se
+    // suelta. Lo caro —preguntar al motor— solo se paga con la puerta abierta y UNA vez.
+    let gate = refinement_policy::gate(&figure, shows_document);
+    if gate == Gate::Never && view.session.is_refining() {
+        view.session.release_refinement();
+    }
+    if view.session.trajectory_is_ready() {
+        match gate {
+            // Gobierna la pista: lo decidido (arrancar o no) deja de valer.
+            Gate::Never => view.refine_decision = None,
+            _ if view.refine_decision.is_none() => {
+                let (sess, cp, trabajo) = (&view.session, &view.cp, view.build_work);
+                let decision = refinement_policy::decide(
+                    gate,
+                    || sess.can_refine(cp),
+                    || sess.refinement_estimate(trabajo),
+                );
+                match decision {
+                    Decision::Start => {
+                        let cp = view.cp.clone();
+                        if view.session.begin_refinement(&cp) {
+                            view.refine_decision = Some(Decision::Start);
+                        } else {
+                            view.refine_decision = Some(Decision::SkipSilently);
+                        }
+                    }
+                    Decision::SkipSilently | Decision::SkipCost => {
+                        view.refine_decision = Some(decision)
+                    }
+                    Decision::Wait | Decision::Release => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    // RED DE SEGURIDAD: la estimación es una cota, no una promesa. Al cerrar cada pasada, si el
+    // trabajo REAL ya pasó el tope, se para: se adopta la mejor candidata limpia si la hay.
+    if let Some(estado) = view.session.refinement_status() {
+        if estado.pass != view.refine_pass_seen {
+            view.refine_pass_seen = estado.pass;
+            if view.refine_work > refinement_policy::COST_CAP {
+                view.session.stop_refinement();
+            }
+        }
     }
     // Al terminar de afinar, el aviso hay que rehacerlo: la figura que se enseña
     // ya no es la que se midió.
-    if view.distortion_checked && view.refinement_tried && !view.session.is_refining() {
+    if view.distortion_checked && view.refine_decision.is_some() && !view.session.is_refining() {
         if let Some(p) = view.refining_last_frame.take() {
             if p {
                 view.distortion_checked = false;
@@ -1757,8 +1915,14 @@ fn refresh_elastic_warning(
     }
     let ours =
         matches!(&*feedback, BuildFeedback::Warning(w) if Some(w) == view.elastic_shown.as_ref());
-    let free =
-        ours || (view.elastic_shown.is_none() && !matches!(&*feedback, BuildFeedback::Rejected(_)));
+    let free = ours
+        || (view.elastic_shown.is_none()
+            && !matches!(
+                &*feedback,
+                BuildFeedback::Rejected(_)
+                    | BuildFeedback::EditNote(_)
+                    | BuildFeedback::NeedsAssignment
+            ));
     if free {
         match &texto {
             Some(t) => *feedback = BuildFeedback::Warning(t.clone()),
@@ -2461,11 +2625,11 @@ fn nota_del_afinado(desenlace: Option<engine::physics::RefinementOutcome>) -> Op
     match desenlace? {
         R::Adopted { .. } => None,
         R::NotWorthIt { mejor, .. } => Some(format!(
-            " Se intento afinar el recorrido en segundo plano y se llego a un {:.0} %              de estirado, pero la mejora no basto para sustituir al recorrido que ya              habia, asi que se descarto.",
+            " Se intento afinar el recorrido en segundo plano y se llego a un {:.0} % de estirado, pero la mejora no basto para sustituir al recorrido que ya habia, asi que se descarto.",
             mejor * 100.0
         )),
         R::NoCleanBand { .. } => Some(
-            " Se intento afinar el recorrido en segundo plano y no se pudo usar nada:              las formas intermedias que salian atravesaban el papel."
+            " Se intento afinar el recorrido en segundo plano y no se pudo usar nada: las formas intermedias que salian atravesaban el papel."
                 .to_string(),
         ),
     }
@@ -2527,7 +2691,7 @@ mod afinado_tests {
 #[cfg(test)]
 mod built_invalidation_tests {
     use super::*;
-    use crate::build_task::{BuildRequest, Built3dRes};
+    use crate::build_task::{BuildRequest, Built3dRes, ForeignModel};
     use crate::editor::BuildFeedback;
     use crate::fold_model::MIURA_3X3_JSON;
     use crate::presets::PredefinedShape;
@@ -2639,6 +2803,7 @@ mod built_invalidation_tests {
         press(&mut world, KeyCode::Digit1);
         world.run_system_once(select_predefined_shape).unwrap();
         assert!(!still_reusable(&world));
+        assert_eq!(world.resource::<Built3dRes>().foreign(), Some(ForeignModel::Preset));
     }
 
     /// GARANTIZA: cambiar de candidato (PageUp/PageDown) invalida la copia.
@@ -2648,6 +2813,7 @@ mod built_invalidation_tests {
         press(&mut world, KeyCode::PageDown);
         world.run_system_once(cycle_candidates).unwrap();
         assert!(!still_reusable(&world));
+        assert_eq!(world.resource::<Built3dRes>().foreign(), Some(ForeignModel::Candidate));
     }
 
     /// GARANTIZA: un candidato de IA que llega de `/infer` (tecla G) invalida la
@@ -2662,6 +2828,7 @@ mod built_invalidation_tests {
         world.resource::<InferenceChannelRes>().sender.send(Ok(body)).unwrap();
         world.run_system_once(consume_inference_response).unwrap();
         assert!(!still_reusable(&world));
+        assert_eq!(world.resource::<Built3dRes>().foreign(), Some(ForeignModel::Generated));
     }
 
     /// GARANTIZA: reiniciar la física (F5) invalida la copia: la sesión nueva
@@ -2673,6 +2840,175 @@ mod built_invalidation_tests {
         world.run_system_once(physics_mode_toggle).unwrap();
         assert!(world.resource::<PhysicsSessionRes>().0.is_some(), "la sesión se montó");
         assert!(!still_reusable(&world));
+    }
+
+    /// Sesión VIVA sobre un Miura del generador (sus objetivos son los ±0,99·π del editor, así que
+    /// la pista del solver SE APLICA: con los del fixture, `rigid_targets_match` la ignoraría) con
+    /// `hint` anotado en la vista.
+    fn with_live_planar_miura(world: &mut World, hint: engine::physics::RigidHint) {
+        let cp = editor_core::generators::miura(4, 4, 0.9, 0.6, 0.5)
+            .unwrap()
+            .to_crease_pattern()
+            .unwrap();
+        let session = PhysicsSession::folded_from_pattern_with(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+            engine::physics::RigidHint::Unknown,
+        )
+        .unwrap();
+        assert!(session.trajectory_is_ready(), "el Miura del generador pliega rígido");
+        world.resource_mut::<PhysicsSessionRes>().0 =
+            Some(PhysicsView::new(session, cp).with_rigid_hint(hint));
+    }
+
+    /// GARANTIZA (3.6): F5 sobre una sesión que YA sabe que el solver rígido falló no lo repite.
+    /// El Miura SÍ tiene trayectoria rígida: si F5 preguntara otra vez, la sesión nueva la
+    /// adoptaría (`trajectory_is_ready`); con la pista guardada se monta por física.
+    #[test]
+    fn f5_con_sesion_viva_usa_solve_failed() {
+        let mut world = world();
+        with_live_planar_miura(&mut world, engine::physics::RigidHint::SolveFailed);
+        press(&mut world, KeyCode::F5);
+        world.run_system_once(physics_mode_toggle).unwrap();
+        let view = world.resource::<PhysicsSessionRes>().0.as_ref().unwrap();
+        assert!(!view.session.trajectory_is_ready(), "no se volvió a preguntar al solver rígido");
+        assert!(view.session.is_building_trajectory(), "se construye por física");
+        assert_eq!(view.rigid_hint, engine::physics::RigidHint::SolveFailed, "y la pista sigue");
+    }
+
+    /// CONTROL de la anterior: sin pista guardada (la sesión no sabe qué dijo el solver) F5
+    /// pregunta, como siempre, y adopta la rígida si la hay. Es el caso en que F5 no se ahorra nada.
+    #[test]
+    fn f5_con_sesion_que_no_sabe_pregunta_al_solver() {
+        let mut world = world();
+        with_live_planar_miura(&mut world, engine::physics::RigidHint::Unknown);
+        press(&mut world, KeyCode::F5);
+        world.run_system_once(physics_mode_toggle).unwrap();
+        let view = world.resource::<PhysicsSessionRes>().0.as_ref().unwrap();
+        assert!(view.session.trajectory_is_ready(), "el Miura tiene rígida y se adopta");
+    }
+
+    /// Pone en el mundo el modelo RÍGIDO de un Miura del generador (objetivos ±0,99·π del
+    /// editor, como el de un documento real) y SIN sesión de física: el estado de «Simular en 3D»
+    /// recién hecho, antes de pulsar F5.
+    fn with_planar_miura_model(world: &mut World) {
+        let cp = editor_core::generators::miura(4, 4, 0.9, 0.6, 0.5)
+            .unwrap()
+            .to_crease_pattern()
+            .unwrap();
+        world.resource_mut::<FoldModelRes>().0 = FoldModel::from_cp(cp).unwrap();
+    }
+
+    /// Posiciones de la sesión recién montada al `progress` dado.
+    fn positions_at(world: &mut World, progress: f64) -> Vec<nalgebra::Point3<f64>> {
+        let view = world.resource_mut::<PhysicsSessionRes>();
+        let session = &mut view.into_inner().0.as_mut().unwrap().session;
+        assert!(session.trajectory_is_ready(), "el Miura tiene trayectoria rígida");
+        session.set_fold_progress(progress);
+        session.positions().to_vec()
+    }
+
+    /// GARANTIZA (5.A): F5 sin sesión viva sobre el modelo rígido monta la MISMA sesión que antes
+    /// (la que pregunta al solver), pero con la trayectoria que el modelo ya tiene.
+    #[test]
+    fn f5_sin_sesion_monta_la_misma_sesion_que_preguntando_al_solver() {
+        let mut world = world();
+        with_planar_miura_model(&mut world);
+        let cp = world.resource::<FoldModelRes>().0.cp.clone();
+        let mut antes = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .unwrap();
+        press(&mut world, KeyCode::F5);
+        world.run_system_once(physics_mode_toggle).unwrap();
+        for progress in [0.0, 0.37, 1.0] {
+            antes.set_fold_progress(progress);
+            let ahora = positions_at(&mut world, progress);
+            assert_eq!(ahora.as_slice(), antes.positions(), "fotograma al {progress}");
+        }
+    }
+
+    /// GARANTIZA (5.A): F5 sin sesión viva NO vuelve a resolver el solver rígido: usa la
+    /// trayectoria del modelo. Se prueba con una trayectoria ADULTERADA (el doble de grande): si
+    /// F5 resolviera, la sesión saldría a tamaño normal.
+    #[test]
+    fn f5_sin_sesion_usa_la_trayectoria_del_modelo_rigido() {
+        let mut w = world();
+        with_planar_miura_model(&mut w);
+        press(&mut w, KeyCode::F5);
+        w.run_system_once(physics_mode_toggle).unwrap();
+        let normal = positions_at(&mut w, 0.0);
+        let extent = |v: &[nalgebra::Point3<f64>]| v.iter().map(|p| p.x.abs()).fold(0.0, f64::max);
+
+        let mut w = world();
+        with_planar_miura_model(&mut w);
+        for f in w.resource_mut::<FoldModelRes>().0.trajectory.frames.iter_mut() {
+            for p in f.positions.iter_mut() {
+                p.coords *= 2.0;
+            }
+        }
+        press(&mut w, KeyCode::F5);
+        w.run_system_once(physics_mode_toggle).unwrap();
+        let doble = positions_at(&mut w, 0.0);
+        assert!(extent(&doble) > 1.9 * extent(&normal), "se usó la trayectoria del modelo");
+    }
+
+    /// GARANTIZA (5.A): F5 sobre una sesión viva que ADOPTÓ la trayectoria rígida (la pista no
+    /// dice que falló: «Plegar por física» de un patrón que sí pliega rígido) la reutiliza en vez
+    /// de preguntar otra vez al solver en el hilo principal. Trayectoria ADULTERADA (doble de
+    /// grande): si F5 resolviera, la sesión nueva saldría a tamaño normal.
+    #[test]
+    fn f5_con_sesion_rigida_viva_reutiliza_su_trayectoria() {
+        let extent = |v: &[nalgebra::Point3<f64>]| v.iter().map(|p| p.x.abs()).fold(0.0, f64::max);
+        let mut w = world();
+        with_live_planar_miura(&mut w, engine::physics::RigidHint::Unknown);
+        let normal = positions_at(&mut w, 0.0);
+        let mut w = world();
+        with_live_planar_miura(&mut w, engine::physics::RigidHint::Unknown);
+        let view = w.resource_mut::<PhysicsSessionRes>().into_inner().0.as_mut().unwrap();
+        // `frames` es privado: se adultera por su forma serializada (cada punto es [x, y, z]).
+        let mut json = serde_json::to_value(view.session.trajectory.as_ref().unwrap()).unwrap();
+        for frame in json["frames"].as_array_mut().unwrap() {
+            for point in frame.as_array_mut().unwrap() {
+                for c in point.as_array_mut().unwrap() {
+                    *c = serde_json::json!(c.as_f64().unwrap() * 2.0);
+                }
+            }
+        }
+        view.session.trajectory = Some(serde_json::from_value(json).unwrap());
+        press(&mut w, KeyCode::F5);
+        w.run_system_once(physics_mode_toggle).unwrap();
+        let doble = positions_at(&mut w, 0.0);
+        assert!(extent(&doble) > 1.9 * extent(&normal), "se reutilizó la trayectoria de la sesión");
+    }
+
+    /// GARANTIZA (5.A): una sesión que nace por FÍSICA (recorrido a trozos) nació después de
+    /// preguntar al solver rígido y recibir un «no»; la vista lo anota aunque quien la monta no lo
+    /// supiera (`Unknown`), y la F5 siguiente no vuelve a preguntar. Con una adoptada, no.
+    #[test]
+    fn una_sesion_de_fisica_anota_que_el_solver_rigido_ya_dijo_que_no() {
+        let cp = engine::cp::CreasePattern::from_json_str(include_str!(
+            "../../engine/tests/fixtures/non_rigid.json"
+        ))
+        .unwrap();
+        let fisica = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .unwrap();
+        assert!(fisica.is_building_trajectory(), "no es rígido: se construye por física");
+        let view =
+            PhysicsView::new(fisica, cp).with_rigid_hint(engine::physics::RigidHint::Unknown);
+        assert_eq!(view.rigid_hint, engine::physics::RigidHint::SolveFailed);
+
+        let mut w = world();
+        with_live_planar_miura(&mut w, engine::physics::RigidHint::Unknown);
+        let rigida = w.resource::<PhysicsSessionRes>().0.as_ref().unwrap();
+        assert_eq!(rigida.rigid_hint, engine::physics::RigidHint::Unknown, "adoptada: no se sabe");
     }
 
     /// Monta una sesión de física VIVA (la de un plegado por física anterior).
@@ -2916,5 +3252,178 @@ mod tests_inference_endpoint {
     fn la_web_sin_variable_usa_infer_mismo_origen() {
         assert_eq!(WEB_INFERENCE_ENDPOINT, "/infer");
         assert_eq!(inference_endpoint(None, false, true), Some(WEB_INFERENCE_ENDPOINT));
+    }
+}
+
+/// El afinado en el sistema que mueve la física: cuándo arranca, cuándo se suelta y qué pasa en
+/// el 2D. La política pura está en `refinement_policy`; aquí se prueba que el sistema la obedece.
+#[cfg(test)]
+mod refinement_gate_tests {
+    use super::*;
+    use crate::final_figure::{Approximation, FinalFigureRes, TrackState};
+    use crate::refinement_policy::Decision;
+    use crate::track_view::TrackPose;
+    use bevy::ecs::system::RunSystemOnce;
+    use editor_core::generators;
+    use engine::fold_track::{FoldTrack, TrackStatus};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    const HASH: u64 = 7;
+
+    /// Mundo mínimo de `sync_physics_mesh`: una vista de waterbomb 2×2 (que SÍ se afina: 3,80 %
+    /// de extremo y ancla válida) sobre el documento de huella `HASH`.
+    fn world() -> World {
+        let cp = generators::waterbomb(2, 0.3).unwrap().to_crease_pattern().unwrap();
+        let session = PhysicsSession::folded_from_pattern(
+            &cp,
+            &PhysicsParams::default(),
+            Material::default(),
+        )
+        .unwrap();
+        let mut w = World::new();
+        w.insert_resource(PhysicsSessionRes(Some(PhysicsView::new(session, cp))));
+        w.insert_resource(PaperMesh(Handle::default()));
+        w.insert_resource(Assets::<Mesh>::default());
+        w.init_resource::<crate::editor_ui::EditorFeedbackRes>();
+        w.insert_resource(EditorModeRes(false));
+        w.init_resource::<crate::build_task::Built3dRes>();
+        let mut figure = FinalFigureRes::default();
+        figure.current_hash = Some(HASH);
+        w.insert_resource(figure);
+        w
+    }
+
+    fn view(w: &World) -> &PhysicsView {
+        w.resource::<PhysicsSessionRes>().0.as_ref().unwrap()
+    }
+
+    /// Da fotogramas hasta que el recorrido está entero.
+    fn until_trajectory(w: &mut World) {
+        for _ in 0..100_000 {
+            w.run_system_once(sync_physics_mesh).unwrap();
+            if view(w).session.trajectory_is_ready() {
+                return;
+            }
+        }
+        panic!("el recorrido no termina");
+    }
+
+    fn complete_track() -> TrackState {
+        let t = FoldTrack {
+            status: TrackStatus::Complete,
+            metrics: Default::default(),
+            diagonal: 1.0,
+            paper: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+            triangles: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            frames: vec![0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+            fold_t: vec![1.0],
+            arc: vec![1.0],
+            pen_offsets: vec![],
+            pen_tris: vec![],
+        };
+        TrackState::Complete {
+            hash: HASH,
+            pose: TrackPose::of(&t).unwrap(),
+            track: Arc::new(t),
+            approx: None,
+        }
+    }
+
+    fn approximate_track() -> TrackState {
+        TrackState::Approximate {
+            hash: HASH,
+            why: Approximation { summary: String::new(), items: Vec::new() },
+        }
+    }
+
+    /// GARANTIZA que con la pista CALCULANDO no se afina, ni siquiera con el recorrido entero y
+    /// el patrón afinable; al llegar la pista completa, tampoco; y el recorrido SÍ se construyó
+    /// (esperar no es parar).
+    #[test]
+    fn sync_physics_mesh_pista_computing_no_afina() {
+        let mut w = world();
+        w.resource_mut::<FinalFigureRes>().track =
+            TrackState::Computing { job: 1, hash: HASH, fold_t: 0.5, stage: None };
+        until_trajectory(&mut w);
+        for _ in 0..3 {
+            w.run_system_once(sync_physics_mesh).unwrap();
+        }
+        assert!(!view(&w).session.is_refining(), "calculando la pista: se espera, no se afina");
+        assert_eq!(view(&w).refine_decision, None, "y no se decide nada");
+
+        w.resource_mut::<FinalFigureRes>().track = complete_track();
+        w.run_system_once(sync_physics_mesh).unwrap();
+        assert!(!view(&w).session.is_refining(), "con la pista completa no se afina");
+    }
+
+    /// GARANTIZA que si la pista llega MIENTRAS se afina, el afinado se suelta.
+    #[test]
+    fn con_pista_completa_se_suelta_lo_que_se_afinaba() {
+        let mut w = world();
+        w.resource_mut::<FinalFigureRes>().track = approximate_track();
+        until_trajectory(&mut w);
+        w.run_system_once(sync_physics_mesh).unwrap();
+        assert!(view(&w).session.is_refining(), "control: sin pista, el waterbomb se afina");
+        assert_eq!(view(&w).refine_decision, Some(Decision::Start));
+        w.resource_mut::<FinalFigureRes>().track = complete_track();
+        w.run_system_once(sync_physics_mesh).unwrap();
+        assert!(!view(&w).session.is_refining(), "llegó la pista: se suelta");
+        assert_eq!(view(&w).refine_decision, None, "y puede decidirse de nuevo");
+    }
+
+    /// GARANTIZA que un recorrido CARO de calcular no se afina: con las magnitudes de Hu Tao
+    /// (12,7 s de trabajo) se descarta por coste y el panel puede avisarlo; con el patrón
+    /// pequeño de antes, no.
+    #[test]
+    fn un_recorrido_caro_no_se_afina_y_lo_avisa() {
+        let mut w = world();
+        w.resource_mut::<FinalFigureRes>().track = approximate_track();
+        // El trabajo medido de Hu Tao, antes de que el recorrido acabe (la decisión se toma al
+        // terminar y es definitiva).
+        w.resource_mut::<PhysicsSessionRes>().0.as_mut().unwrap().build_work =
+            Duration::from_millis(12_736);
+        until_trajectory(&mut w);
+        w.run_system_once(sync_physics_mesh).unwrap();
+        assert!(!view(&w).session.is_refining(), "Hu Tao no arranca el afinado");
+        assert_eq!(view(&w).refine_decision, Some(Decision::SkipCost));
+        assert!(view(&w).refinement_skipped_for_cost());
+    }
+
+    /// GARANTIZA que en el 2D el trabajo aplazable se PAUSA (el recorrido no avanza) y que al
+    /// volver sigue donde iba.
+    #[test]
+    fn el_2d_pausa_el_recorrido() {
+        let mut w = world();
+        w.run_system_once(sync_physics_mesh).unwrap();
+        w.run_system_once(sync_physics_mesh).unwrap();
+        let hecho = |w: &World| view(w).session.trajectory.as_ref().unwrap().completeness();
+        let antes = hecho(&w);
+        assert!(view(&w).session.is_building_trajectory(), "debe seguir construyéndose");
+        w.insert_resource(EditorModeRes(true));
+        for _ in 0..5 {
+            w.run_system_once(sync_physics_mesh).unwrap();
+        }
+        assert_eq!(hecho(&w), antes, "en el 2D no avanza");
+        w.insert_resource(EditorModeRes(false));
+        w.run_system_once(sync_physics_mesh).unwrap();
+        assert!(hecho(&w) > antes, "al volver reanuda");
+    }
+
+    /// GARANTIZA que si la huella del documento cambia, el afinado se libera y no se vuelve a
+    /// decidir sobre una figura que ya no existe.
+    #[test]
+    fn la_huella_cambiada_libera_el_afinado() {
+        let mut w = world();
+        w.resource_mut::<FinalFigureRes>().track = approximate_track();
+        until_trajectory(&mut w);
+        w.run_system_once(sync_physics_mesh).unwrap();
+        assert!(view(&w).session.is_refining(), "control: está afinando");
+        w.resource_mut::<FinalFigureRes>().current_hash = Some(HASH + 1);
+        w.run_system_once(sync_physics_mesh).unwrap();
+        assert!(!view(&w).session.is_refining(), "otro documento: se libera");
+        w.run_system_once(sync_physics_mesh).unwrap();
+        assert!(!view(&w).session.is_refining(), "y no se reanuda");
     }
 }

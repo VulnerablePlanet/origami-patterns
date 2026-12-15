@@ -38,6 +38,7 @@ use crate::file_io::{
     AutosaveRes, FileActionRes, FileStatusRes, NewProjectConfirmRes, PasteImportRes,
 };
 use crate::final_figure::FinalFigureRes;
+use crate::final_figure_ui::MarksVisibleRes;
 use crate::generators_ui::EditorGeneratorRes;
 use crate::mv_assign_ui::MvAssignRes;
 use crate::project_session::ProjectSessionRes;
@@ -142,6 +143,7 @@ macro_rules! for_each_session_resource {
             EditorStageRes,
             EditorConstraintStateRes,
             EditorGridViewRes,
+            MarksVisibleRes,
             EditorGeneratorRes,
             // Gestos y menús a medias.
             EditorSelectGestureRes,
@@ -358,6 +360,7 @@ pub(crate) mod tests {
             w.resource_mut::<FileStatusRes>().0 = Some("Cargado A".into());
             w.resource_mut::<NewProjectConfirmRes>().0 = true;
             w.resource_mut::<EditorGridViewRes>().show = false;
+            w.resource_mut::<crate::final_figure_ui::MarksVisibleRes>().0 = false;
         }
 
         // Volver NO limpia: quien guarda (L13) aun necesita el documento de A.
@@ -377,6 +380,7 @@ pub(crate) mod tests {
         assert_eq!(w.resource::<FileStatusRes>().0, None, "aviso de A");
         assert!(!w.resource::<NewProjectConfirmRes>().0);
         assert!(w.resource::<EditorGridViewRes>().show, "vuelve al valor de arranque");
+        assert!(w.resource::<crate::final_figure_ui::MarksVisibleRes>().0, "las marcas vuelven");
         assert!(!w.resource::<EditorClipboardRes>().0.is_empty(), "el portapapeles se CONSERVA");
         assert_eq!(w.resource::<AppScreenRes>().screen(), AppScreen::Editor(Some(b)));
     }
@@ -398,7 +402,6 @@ pub(crate) mod tests {
                 document,
                 view: None,
                 message: None,
-                rename_on_open: false,
             });
         request(&mut app, Transition::OpenProject(a));
         app.update();
@@ -835,9 +838,10 @@ pub(crate) mod tests {
         (a, editado)
     }
 
-    /// T16.4: la miniatura se regenera al crear y al salir, y NUNCA en el autoguardado.
+    /// T16.4 (revisado por #16): la miniatura se regenera al crear, al salir y en el
+    /// autoguardado SOLO en el primero de la sesion y despues como mucho una vez por minuto.
     #[test]
-    fn la_miniatura_se_regenera_al_crear_y_al_salir_pero_no_en_el_autoguardado() {
+    fn la_miniatura_se_regenera_al_crear_al_salir_y_en_el_autoguardado_con_tope() {
         let mut app = app_en_proyectos();
         let miniaturas =
             |app: &mut App| almacen(app).inline_store().unwrap().vfs().write_count("thumb.png");
@@ -849,26 +853,32 @@ pub(crate) mod tests {
         avanzar(&mut app, 3);
         assert_eq!(miniaturas(&mut app), 1, "al crear");
 
-        // Se dibuja y el autoguardado corre varias veces: guarda, pero sin miniatura.
+        // Se dibuja y el autoguardado corre cuatro rondas, con un trazo nuevo en cada una. El
+        // `Time` de este test no se reinicia entre los dos `update`, asi que cada ronda aporta
+        // 2 x 21 s: regenera en la primera (miniatura nueva), no a los 42 s, otra vez a los
+        // 84 s (>= 1 min) y no a los 42 s siguientes.
         let antes = guardados(&mut app);
         let mut doc = EditorDocument::default();
-        trazo(&mut doc, (0.2, 0.2), (0.8, 0.8));
-        app.world_mut().resource_mut::<EditorDocumentRes>().0 = doc;
-        for _ in 0..4 {
+        let mut despues_de_cada_ronda = Vec::new();
+        for ronda in 0..4 {
+            let y = 0.2 + 0.1 * f64::from(ronda);
+            trazo(&mut doc, (0.1, y), (0.9, y));
+            app.world_mut().resource_mut::<EditorDocumentRes>().0 = doc.clone();
             app.world_mut()
                 .resource_mut::<Time>()
                 .advance_by(Duration::from_secs_f32(AUTOSAVE_PERIOD_SECS + 1.0));
             app.update();
             app.update();
+            despues_de_cada_ronda.push(miniaturas(&mut app));
         }
-        assert!(guardados(&mut app) > antes, "el autoguardado sí guardó el proyecto");
-        assert_eq!(miniaturas(&mut app), 1, "pero no regeneró la miniatura");
+        assert!(guardados(&mut app) >= antes + 4, "el autoguardado guardo cada ronda");
+        assert_eq!(despues_de_cada_ronda, vec![2, 2, 3, 3], "primero y luego al minuto");
 
-        // Al volver a la lista, sí.
+        // Al volver a la lista, tambien.
         app.world_mut().resource_mut::<ProjectSessionRes>().begin_leave(AfterLeave::ToProjects);
         avanzar(&mut app, 10);
         assert_eq!(screen(&app), AppScreen::Projects);
-        assert_eq!(miniaturas(&mut app), 2, "al salir");
+        assert_eq!(miniaturas(&mut app), 4, "al salir");
     }
 
     /// P4, de extremo a extremo: abrir un proyecto y volver sin tocar nada NO es una
@@ -1400,19 +1410,21 @@ pub(crate) mod tests {
         assert!(!app.world().resource::<DropRes>().hovering());
     }
 
-    // ---- S1: el nombre del proyecto nuevo queda en edicion (PM-NEW-1) ----
+    // ---- S1: el proyecto nuevo entra SIN el titulo en edicion; se renombra con un clic ----
 
     #[test]
-    fn un_proyecto_nuevo_entra_con_el_nombre_en_edicion_y_escape_conserva_sin_titulo() {
+    fn un_proyecto_nuevo_entra_sin_el_nombre_en_edicion_y_escape_conserva_sin_titulo() {
         use crate::project_session::ProjectSessionRes;
         let mut app = app_en_proyectos();
         pedir(&mut app, Intent::New);
         hasta_el_editor(&mut app);
         {
             let s = app.world().resource::<ProjectSessionRes>();
-            assert!(s.is_renaming(), "el nombre esta en edicion");
-            assert_eq!(s.rename_text(), Some("Sin título 1"));
+            assert!(!s.is_renaming(), "el titulo no roba el foco: los atajos funcionan ya");
+            assert_eq!(s.name(), "Sin título 1");
         }
+        // El clic en el titulo empieza a renombrar; Escape conserva el nombre por defecto.
+        assert!(app.world_mut().resource_mut::<ProjectSessionRes>().begin_rename());
         app.world_mut().resource_mut::<ProjectSessionRes>().cancel_rename();
         let s = app.world().resource::<ProjectSessionRes>();
         assert!(!s.is_renaming());

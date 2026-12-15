@@ -12,16 +12,17 @@
 
 use crate::cp::{CreaseAssignment, CreasePattern, VertexId};
 use nalgebra::{Point2, Point3};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FoldState {
     /// Ángulo de pliegue por crease (mismo orden que `CreasePattern::creases`).
     /// Valle positivo, montaña negativo; `Border`/`Flat` siempre 0.
     pub fold_angles: Vec<f64>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FoldFrame {
     pub state: FoldState,
     /// Posiciones 3D de los vértices en este fotograma (mismo orden que

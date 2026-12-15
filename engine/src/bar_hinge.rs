@@ -11,8 +11,12 @@
 use crate::cp::{CreaseId, CreasePattern, VertexId};
 use crate::fold_state::{FoldFrame, FoldState};
 use nalgebra::{DMatrix, DVector, Matrix3, Point3, Rotation3, Unit, Vector3};
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use thiserror::Error;
+
+/// Valor por defecto de [`BarHingeConfig::max_dense_folds`].
+pub const DEFAULT_MAX_DENSE_FOLDS: usize = 1500;
 
 #[derive(Debug, Clone)]
 pub struct BarHingeConfig {
@@ -21,6 +25,15 @@ pub struct BarHingeConfig {
     /// Tolerancia de convergencia de Newton-Raphson sobre el sistema aumentado.
     pub newton_tolerance: f64,
     pub max_newton_iterations: usize,
+    /// Tope de pliegues para entrar en el álgebra DENSA cuando la ruta rápida no certifica el
+    /// rango (ver [`sparse_route`]). Por encima, el solver devuelve
+    /// [`RigidFoldError::TooLargeToCheck`] sin formar ninguna matriz densa: en un tablero de
+    /// 12×12 serían horas y gigas. Hu Tao, el mayor patrón medido que termina, tiene 1 432.
+    pub max_dense_folds: usize,
+    /// Desde cuántos pliegues se prueba la ruta rápida (ver [`sparse_route`]). Por debajo, el
+    /// solver es el de siempre bit a bit. Los bancos lo bajan para medir la ruta en patrones
+    /// pequeños; producción deja el valor por defecto.
+    pub fast_min_folds: usize,
 }
 
 impl Default for BarHingeConfig {
@@ -32,11 +45,13 @@ impl Default for BarHingeConfig {
             // al umbral duro de los tests (< 1e-9).
             newton_tolerance: 1e-12,
             max_newton_iterations: 50,
+            max_dense_folds: DEFAULT_MAX_DENSE_FOLDS,
+            fast_min_folds: sparse_route::FAST_MIN_FOLDS,
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FoldTrajectory {
     /// Secuencia de fotogramas aceptados (cada uno satisface cierre de lazos
     /// y conservación de longitudes de barra dentro de tolerancia).
@@ -77,6 +92,18 @@ pub enum RigidFoldError {
          sin pliegues no es un mecanismo, no hay nada que plegar"
     )]
     NoFoldCreases,
+    /// El patrón es demasiado grande para COMPROBAR si pliega sin deformarse: la ruta rápida no
+    /// certificó el rango y el álgebra densa que quedaba pasa del tope
+    /// ([`BarHingeConfig::max_dense_folds`]).
+    ///
+    /// NO es un veredicto sobre el papel: no dice que sea rígido, ni que tenga 0 GDL, ni que no
+    /// pliegue. Dice que no se midió. Quien lo consuma no puede deducir de aquí ningún conteo de
+    /// grados de libertad ni ningún bloqueo.
+    #[error(
+        "demasiado grande para comprobar si pliega sin deformarse: {folds} pliegues y el \
+         álgebra rápida no certifica el rango (el álgebra densa se limita a {limit})"
+    )]
+    TooLargeToCheck { folds: usize, limit: usize },
 }
 
 // ---------------------------------------------------------------------------
@@ -157,6 +184,108 @@ pub fn bar_hinge_solve(
     cp: &CreasePattern,
     config: &BarHingeConfig,
 ) -> Result<FoldTrajectory, RigidFoldError> {
+    bar_hinge_solve_route(cp, config, SolverRoute::Auto)
+}
+
+/// Qué álgebra usa el solver para proyectar la semilla y medir el rango.
+///
+/// `Auto` es la de producción: con [`sparse_route::FAST_MIN_FOLDS`] pliegues o más prueba antes la
+/// ruta rápida (Cholesky dispersa) y solo si certifica rango completo la da por buena. `Dense` es
+/// el solver de SIEMPRE, sin ruta rápida: queda alcanzable para que las pruebas y los bancos
+/// comparen contra él.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SolverRoute {
+    Auto,
+    Dense,
+}
+
+/// El gancho de cancelación, con memoria: una vez que `keep_going` dice `false` no se vuelve a
+/// llamar y todo lo que queda sale rápido. El solver entero es una cadena de piezas caras
+/// (cada SVD, cada paso de Newton, cada candidato de rama, cada paso de continuación) y cada una
+/// consulta [`Go::ok`] ANTES de empezar; si dice `false` la pieza devuelve lo que devolvería un
+/// fallo cualquiera, y quien llamó mira [`Go::cancelled`] para tirar el resultado.
+///
+/// `pub` para que `validate` lo reutilice; no forma parte de la API pública del crate.
+#[doc(hidden)]
+pub struct Go<'a> {
+    keep_going: &'a dyn Fn() -> bool,
+    cancelled: std::cell::Cell<bool>,
+}
+
+fn siempre() -> bool {
+    true
+}
+
+impl<'a> Go<'a> {
+    pub fn new(keep_going: &'a dyn Fn() -> bool) -> Self {
+        Self { keep_going, cancelled: std::cell::Cell::new(false) }
+    }
+
+    /// El gancho de las firmas de siempre: nunca cancela.
+    pub fn always() -> Go<'static> {
+        Go { keep_going: &siempre, cancelled: std::cell::Cell::new(false) }
+    }
+
+    /// ¿Se sigue? `false` para siempre en cuanto el gancho lo dijo una vez.
+    pub fn ok(&self) -> bool {
+        if self.cancelled.get() {
+            return false;
+        }
+        if (self.keep_going)() {
+            true
+        } else {
+            self.cancelled.set(true);
+            false
+        }
+    }
+
+    pub fn cancelled(&self) -> bool {
+        self.cancelled.get()
+    }
+}
+
+/// Lo que devuelve el solver al cancelarse. NADIE lo ve: [`bar_hinge_solve_with`] mira
+/// `Go::cancelled` y devuelve `None` en su lugar.
+fn cancelado() -> RigidFoldError {
+    RigidFoldError::NoFoldCreases
+}
+
+/// [`bar_hinge_solve`] con un gancho de cancelación: `keep_going` se consulta antes de cada
+/// pieza cara (cada paso de Newton, cada SVD, cada candidato de rama, cada paso de continuación
+/// y de varios GDL). Si dice `false`, devuelve `None` en cuanto acaba la pieza en curso; el
+/// resultado parcial se tira. Con `|| true` da EXACTAMENTE lo de [`bar_hinge_solve`].
+pub fn bar_hinge_solve_with(
+    cp: &CreasePattern,
+    config: &BarHingeConfig,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<Result<FoldTrajectory, RigidFoldError>> {
+    let go = Go::new(keep_going);
+    let r = solve_core(cp, config, SolverRoute::Auto, &go);
+    (!go.cancelled()).then_some(r)
+}
+
+/// El cuerpo de [`bar_hinge_solve`], con la ruta del álgebra a elegir. Pública y oculta solo para
+/// que las pruebas y los bancos de otros crates comparen contra la ruta `Dense`.
+#[doc(hidden)]
+pub fn bar_hinge_solve_route(
+    cp: &CreasePattern,
+    config: &BarHingeConfig,
+    route: SolverRoute,
+) -> Result<FoldTrajectory, RigidFoldError> {
+    solve_core(cp, config, route, &Go::always())
+}
+
+/// Lo que de verdad resuelve; ver [`bar_hinge_solve_with`] y [`bar_hinge_solve_route`].
+pub(crate) fn solve_core(
+    cp: &CreasePattern,
+    config: &BarHingeConfig,
+    route: SolverRoute,
+    go: &Go,
+) -> Result<FoldTrajectory, RigidFoldError> {
+    let tol = config.newton_tolerance;
+    if !go.ok() {
+        return Err(cancelado());
+    }
     let interior: Vec<VertexId> = cp.interior_vertices().collect();
     let n_creases = cp.creases.len();
 
@@ -358,48 +487,11 @@ pub fn bar_hinge_solve(
     // pliegue simple. Se proyecta la semilla a la variedad (Newton en mínimos
     // cuadrados sobre TODAS las creases plegables) antes de medir el Jacobiano;
     // los signos de la semilla preservan la rama elegida por los targets.
-    let raw_seed = seed.clone();
-    let tol = config.newton_tolerance;
-    for _ in 0..config.max_newton_iterations.max(1) {
-        let g = constraints(cp, &interior, &seed);
-        if g.norm() < tol {
-            break;
-        }
-        let j = constraint_jacobian(cp, &interior, &seed, &fold_creases);
-        let delta = least_squares_step(&j, &g);
-        if !delta.iter().all(|x| x.is_finite()) {
-            break;
-        }
-        // Paso ACOTADO. Sin esto Newton se DISPARA, y no de forma visible: ver
-        // [`SEED_STEP_LIMIT`].
-        let norm = delta.iter().fold(0.0_f64, |m, x| m + x * x).sqrt();
-        let escala = if norm > SEED_STEP_LIMIT { SEED_STEP_LIMIT / norm } else { 1.0 };
-        for (idx, &c) in fold_creases.iter().enumerate() {
-            seed[c] += delta[idx] * escala;
-        }
+    let SeedRank { dof, kernel: kernel_row } =
+        project_seed_and_rank(cp, &interior, &fold_creases, config, route, go, seed)?;
+    if go.cancelled() {
+        return Err(cancelado());
     }
-    // La semilla proyectada tiene que seguir siendo lo que es: un estado
-    // LIGERAMENTE plegado. Si se salió de ahí —por abajo colapsando al plano o
-    // por arriba disparándose— no sirve para medir el rango, y se vuelve a la
-    // cruda: mejor un núcleo contaminado que uno medido sobre ruido.
-    let seed_amplitude = fold_creases.iter().map(|&c| seed[c].abs()).fold(0.0, f64::max);
-    // El rango es cerrado por los dos lados a propósito, y `seed_amplitude`
-    // nunca es NaN: sale de `fold(0.0, f64::max)`, y `f64::max` devuelve el otro
-    // operando ante un NaN, así que el acumulador arranca y se queda en números.
-    if !(SEED_FOLD * 0.1..=SEED_MAX_ANGLE).contains(&seed_amplitude) {
-        seed = raw_seed;
-    }
-
-    // Detección de GDL: rango del Jacobiano de restricciones en la semilla.
-    // Se usa J^T·J (p×p) para poder recuperar TAMBIÉN el vector del núcleo
-    // (modo de mecanismo), que un SVD reducido de J (3n×p, con 3n<p) no expone.
-    let j_seed = constraint_jacobian(cp, &interior, &seed, &fold_creases);
-    let gram = j_seed.transpose() * &j_seed;
-    let svd = gram.clone().svd(true, true);
-    let sv = &svd.singular_values;
-    // Los valores singulares de J^T·J son los cuadrados de los de J.
-    let rank = sv.iter().filter(|&&s| s.sqrt() > RANK_TOL).count();
-    let dof = p.saturating_sub(rank);
     if dof == 0 {
         // Sin grados de libertad no hay mecanismo: el papel es rígido.
         return Err(RigidFoldError::NotSingleDof { detected: dof });
@@ -408,17 +500,23 @@ pub fn bar_hinge_solve(
         // VARIOS grados de libertad: no hay una conductora que los fije todos, y
         // el recorrido se elige conduciendo TODAS las creases hacia su objetivo.
         // Ver [`multi_dof_trajectory`].
-        let recorrido = multi_dof_trajectory(cp, &interior, &fold_creases, n_creases, config)
+        let recorrido = multi_dof_trajectory(cp, &interior, &fold_creases, n_creases, config, go)
             .ok_or(RigidFoldError::NotSingleDof { detected: dof })?;
+        if go.cancelled() {
+            return Err(cancelado());
+        }
         let frames: Vec<FoldFrame> = recorrido.iter().map(|a| build_frame(cp, a)).collect();
         return Ok(FoldTrajectory { frames, dof });
     }
 
-    // Modo de mecanismo: vector singular derecho del menor valor singular.
-    let v_t = svd.v_t.as_ref().expect("SVD calculado con vectores singulares");
+    // Modo de mecanismo: vector singular derecho del menor valor singular (con 1 GDL,
+    // `project_seed_and_rank` lo devuelve siempre).
+    // Con 1 GDL el rango entrega siempre el modo; el `ok_or` es para que ni lo imposible sea un
+    // panic (en wasm un panic mata la app).
+    let kernel_row = kernel_row.ok_or(RigidFoldError::NotSingleDof { detected: dof })?;
     let mut kernel = vec![0.0; n_creases];
     for (idx, &c) in fold_creases.iter().enumerate() {
-        kernel[c] = v_t[(p - 1, idx)];
+        kernel[c] = kernel_row[idx];
     }
 
     // RAMA DE SEGUNDO ORDEN. El modo de arriba sale del núcleo medido en la
@@ -432,11 +530,14 @@ pub fn bar_hinge_solve(
     let deseo: Vec<f64> =
         fold_creases.iter().map(|&c| branch_sign(cp.creases[c].target_fold_angle)).collect();
     if let Some(v) =
-        second_order_branch(cp, &interior, &fold_creases, &vec![0.0; n_creases], &deseo)
+        second_order_branch(cp, &interior, &fold_creases, &vec![0.0; n_creases], &deseo, go)
     {
         for (idx, &c) in fold_creases.iter().enumerate() {
             kernel[c] = v[idx];
         }
+    }
+    if go.cancelled() {
+        return Err(cancelado());
     }
 
     // Crease conductora: la de mayor amplitud en el modo de mecanismo.
@@ -474,7 +575,9 @@ pub fn bar_hinge_solve(
 
     // CAMINO HACIA ATRÁS primero, si el estado plegado del dibujo cierra: ahí la
     // rama no hay que adivinarla. Ver [`backward_trajectory`].
-    if let Some(recorrido) = backward_trajectory(cp, &interior, &fold_creases, n_creases, config) {
+    if let Some(recorrido) =
+        backward_trajectory(cp, &interior, &fold_creases, n_creases, config, go)
+    {
         let frames: Vec<FoldFrame> = recorrido.iter().map(|a| build_frame(cp, a)).collect();
         return Ok(FoldTrajectory { frames, dof });
     }
@@ -483,6 +586,9 @@ pub fn bar_hinge_solve(
     // Frame plano (t=0): cierra trivialmente y conserva longitudes.
     frames.push(build_frame(cp, &vec![0.0; n_creases]));
 
+    if go.cancelled() {
+        return Err(cancelado());
+    }
     for k in 1..=n {
         let dk = (k as f64 / n as f64) * target_drive;
         fold_angles[driver] = dk;
@@ -490,6 +596,9 @@ pub fn bar_hinge_solve(
         // Newton-Raphson (mínimos cuadrados) sobre los ángulos libres.
         let mut converged = false;
         for _ in 0..config.max_newton_iterations.max(1) {
+            if !go.ok() {
+                return Err(cancelado());
+            }
             let g = constraints(cp, &interior, &fold_angles);
             if g.norm() < tol {
                 converged = true;
@@ -523,6 +632,120 @@ pub fn bar_hinge_solve(
     }
 
     Ok(FoldTrajectory { frames, dof })
+}
+
+/// Se llama justo ANTES de formar cualquier matriz densa de `J`. Con la ruta `Auto` y más
+/// pliegues que `max_dense_folds`, el solver se niega: [`RigidFoldError::TooLargeToCheck`].
+fn ensure_dense_allowed(
+    p: usize,
+    route: SolverRoute,
+    config: &BarHingeConfig,
+) -> Result<(), RigidFoldError> {
+    if route == SolverRoute::Auto && p > config.max_dense_folds {
+        return Err(RigidFoldError::TooLargeToCheck { folds: p, limit: config.max_dense_folds });
+    }
+    #[cfg(test)]
+    sparse_route::cuenta_denso();
+    Ok(())
+}
+
+/// Lo que entrega [`project_seed_and_rank`].
+struct SeedRank {
+    /// Grados de libertad: `p − rango(J)` en la semilla.
+    dof: usize,
+    /// Modo de mecanismo (fila `p−1` de `Vᵀ` del Gram), SOLO con `dof == 1`.
+    kernel: Option<Vec<f64>>,
+}
+
+/// Proyecta la semilla a la variedad (Newton acotado) y mide el rango de `J` en ella.
+///
+/// Con `route == Auto` y [`sparse_route::FAST_MIN_FOLDS`] pliegues o más, el paso de Newton y el
+/// rango se intentan primero por la ruta rápida (Cholesky dispersa, ver [`sparse_route`]), que
+/// solo actúa si certifica rango completo; si no, es el álgebra de siempre, sin cambios. Por
+/// debajo de ese tamaño el código es el de siempre bit a bit.
+fn project_seed_and_rank(
+    cp: &CreasePattern,
+    interior: &[VertexId],
+    fold_creases: &[usize],
+    config: &BarHingeConfig,
+    route: SolverRoute,
+    go: &Go,
+    mut seed: Vec<f64>,
+) -> Result<SeedRank, RigidFoldError> {
+    let p = fold_creases.len();
+    let fast = (route == SolverRoute::Auto && p >= config.fast_min_folds)
+        .then(|| sparse_route::FastRoute::new(cp, interior, fold_creases));
+    let raw_seed = seed.clone();
+    let tol = config.newton_tolerance;
+    for _ in 0..config.max_newton_iterations.max(1) {
+        if !go.ok() {
+            return Ok(SeedRank { dof: 0, kernel: None });
+        }
+        let g = constraints(cp, interior, &seed);
+        if g.norm() < tol {
+            break;
+        }
+        let delta = match fast.as_ref().and_then(|f| f.step(&seed, &g)) {
+            Some(d) => DVector::from_vec(d),
+            None => {
+                ensure_dense_allowed(p, route, config)?;
+                let j = constraint_jacobian(cp, interior, &seed, fold_creases);
+                least_squares_step(&j, &g)
+            }
+        };
+        if !delta.iter().all(|x| x.is_finite()) {
+            break;
+        }
+        // Paso ACOTADO. Sin esto Newton se DISPARA, y no de forma visible: ver
+        // [`SEED_STEP_LIMIT`].
+        let norm = delta.iter().fold(0.0_f64, |m, x| m + x * x).sqrt();
+        let escala = if norm > SEED_STEP_LIMIT { SEED_STEP_LIMIT / norm } else { 1.0 };
+        for (idx, &c) in fold_creases.iter().enumerate() {
+            seed[c] += delta[idx] * escala;
+        }
+    }
+    // La semilla proyectada tiene que seguir siendo lo que es: un estado
+    // LIGERAMENTE plegado. Si se salió de ahí —por abajo colapsando al plano o
+    // por arriba disparándose— no sirve para medir el rango, y se vuelve a la
+    // cruda: mejor un núcleo contaminado que uno medido sobre ruido.
+    let seed_amplitude = fold_creases.iter().map(|&c| seed[c].abs()).fold(0.0, f64::max);
+    // El rango es cerrado por los dos lados a propósito, y `seed_amplitude`
+    // nunca es NaN: sale de `fold(0.0, f64::max)`, y `f64::max` devuelve el otro
+    // operando ante un NaN, así que el acumulador arranca y se queda en números.
+    if !(SEED_FOLD * 0.1..=SEED_MAX_ANGLE).contains(&seed_amplitude) {
+        seed = raw_seed;
+    }
+
+    // Detección de GDL: rango del Jacobiano de restricciones en la semilla.
+    // Se usa J^T·J (p×p) para poder recuperar TAMBIÉN el vector del núcleo
+    // (modo de mecanismo), que un SVD reducido de J (3n×p, con 3n<p) no expone.
+    //
+    // La ruta rápida da el rango sin formar ninguna matriz densa cuando CERTIFICA rango completo
+    // por bloques. Con 0 o con 2 o más GDL eso basta (no hace falta el núcleo); con 1 GDL se
+    // necesita el vector del núcleo y sale del Gram denso de siempre.
+    if !go.ok() {
+        return Ok(SeedRank { dof: 0, kernel: None });
+    }
+    let certificado = fast.as_ref().and_then(|f| f.dof(&seed));
+    if let Some(dof) = certificado.filter(|&d| d != 1) {
+        return Ok(SeedRank { dof, kernel: None });
+    }
+    if !go.ok() {
+        return Ok(SeedRank { dof: 0, kernel: None });
+    }
+    ensure_dense_allowed(p, route, config)?;
+    let j_seed = constraint_jacobian(cp, interior, &seed, fold_creases);
+    let gram = j_seed.transpose() * &j_seed;
+    let svd = gram.clone().svd(true, true);
+    let sv = &svd.singular_values;
+    // Los valores singulares de J^T·J son los cuadrados de los de J.
+    let rank = sv.iter().filter(|&&s| s.sqrt() > RANK_TOL).count();
+    let dof = p.saturating_sub(rank);
+    let kernel = (dof == 1).then(|| {
+        let v_t = svd.v_t.as_ref().expect("SVD calculado con vectores singulares");
+        (0..p).map(|idx| v_t[(p - 1, idx)]).collect()
+    });
+    Ok(SeedRank { dof, kernel })
 }
 
 /// Cuánto puede desviarse de recta un par de creases y seguir contando como
@@ -948,7 +1171,11 @@ fn backward_trajectory(
     fold_creases: &[usize],
     n_creases: usize,
     config: &BarHingeConfig,
+    go: &Go,
 ) -> Option<Vec<Vec<f64>>> {
+    if !go.ok() {
+        return None;
+    }
     // El estado plegado que el dibujo declara.
     let mut plegado = vec![0.0; n_creases];
     for &c in fold_creases {
@@ -962,9 +1189,12 @@ fn backward_trajectory(
     // Dirección de salida: TODAS las creases abriéndose.
     let deseo: Vec<f64> =
         fold_creases.iter().map(|&c| -branch_sign(cp.creases[c].target_fold_angle)).collect();
-    let modo = second_order_branch(cp, interior, fold_creases, &plegado, &deseo)
+    let modo = second_order_branch(cp, interior, fold_creases, &plegado, &deseo, go)
         // Sin bifurcación en este extremo, la dirección deseada vale tal cual.
         .unwrap_or_else(|| deseo.clone());
+    if go.cancelled() {
+        return None;
+    }
 
     // Conductora: la de mayor amplitud en ese modo.
     let (idx_drv, _) =
@@ -991,6 +1221,9 @@ fn backward_trajectory(
         x[driver] = inicio * (1.0 - k as f64 / n as f64);
         let mut ok = false;
         for _ in 0..config.max_newton_iterations.max(1) {
+            if !go.ok() {
+                return None;
+            }
             let g = constraints(cp, interior, &x);
             if g.norm() < tol {
                 ok = true;
@@ -1089,7 +1322,11 @@ fn second_order_branch(
     fold_creases: &[usize],
     base_point: &[f64],
     deseo: &[f64],
+    go: &Go,
 ) -> Option<Vec<f64>> {
+    if !go.ok() {
+        return None;
+    }
     let p = fold_creases.len();
     let plano = base_point.to_vec();
     let j0 = constraint_jacobian(cp, interior, &plano, fold_creases);
@@ -1106,6 +1343,9 @@ fn second_order_branch(
     // Núcleo por la DERECHA: direcciones `v` con `J·v = 0`. Se saca del Gram
     // porque el SVD fino de `J` no expone las columnas sobrantes cuando hay más
     // pliegues que ecuaciones.
+    if !go.ok() {
+        return None;
+    }
     let gram = j0.transpose() * &j0;
     let svd_g = gram.svd(true, true);
     let vt = svd_g.v_t.as_ref()?;
@@ -1149,6 +1389,9 @@ fn second_order_branch(
     // sistema cuadrático.
     let mut coef = vec![vec![vec![0.0_f64; k]; k]; izquierda.len()];
     for i in 0..k {
+        if !go.ok() {
+            return None;
+        }
         for j in i..k {
             let qij = q(&base[i], &base[j]);
             for (a, uv) in izquierda.iter().enumerate() {
@@ -1178,7 +1421,7 @@ fn second_order_branch(
         let mut r = residuo(&c);
         let mut paso = 0.5_f64;
         for _ in 0..200 {
-            if r <= 1e-12 {
+            if r <= 1e-12 || !go.ok() {
                 break;
             }
             let h = 1e-6;
@@ -1257,6 +1500,10 @@ fn second_order_branch(
 
     let mut mejor: Option<(Vec<f64>, f64)> = None;
     for a in &arranques {
+        // Un candidato de rama es una pieza cara (hasta 200 descensos de gradiente).
+        if !go.ok() {
+            return None;
+        }
         let Some((c, r)) = desciende(a) else { continue };
         if r > SECOND_ORDER_TOL {
             continue;
@@ -1375,9 +1622,10 @@ fn multi_dof_trajectory(
     fold_creases: &[usize],
     n_creases: usize,
     config: &BarHingeConfig,
+    go: &Go,
 ) -> Option<Vec<Vec<f64>>> {
     let p = fold_creases.len();
-    if p == 0 {
+    if p == 0 || !go.ok() {
         return None;
     }
     // PUERTA POR MOTIVO, antes que por tamaño.
@@ -1456,6 +1704,9 @@ fn multi_dof_trajectory(
     for k in 1..=n {
         let t = k as f64 / n as f64;
         for _ in 0..config.max_newton_iterations.max(1) {
+            if !go.ok() {
+                return None;
+            }
             let g = constraints(cp, interior, &x);
             let j = constraint_jacobian(cp, interior, &x, fold_creases);
             // UN SOLO SVD por iteración: la pseudoinversa sirve para las dos
@@ -1677,6 +1928,12 @@ fn place_face(
         }
     }
 }
+
+mod sparse_route;
+
+#[cfg(test)]
+#[path = "bar_hinge_cost_bench.rs"]
+mod cost_bench;
 
 #[cfg(test)]
 mod tests {

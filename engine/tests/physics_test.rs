@@ -1522,10 +1522,13 @@ fn the_trajectory_finishes_itself_through_the_viewers_own_loop() {
         "construir la sesion NO debe bloquear calculando el recorrido entero"
     );
 
-    // El bucle del visor, tal cual: ocho pasos por frame y corta si esta asentada.
+    // El bucle del visor, tal cual: con el recorrido en construcción (trabajo
+    // aplazable) da hasta 64 pasos por frame —un paso es UNA integración, la
+    // octava parte de una muestra— y corta si esta asentada. Antes eran ocho
+    // pasos de una muestra entera cada uno; el reparto en frames es el mismo.
     let mut frames = 0;
     while !s.trajectory_is_ready() {
-        for _ in 0..8 {
+        for _ in 0..64 {
             if s.is_settled() {
                 break;
             }
@@ -1538,7 +1541,7 @@ fn the_trajectory_finishes_itself_through_the_viewers_own_loop() {
             s.trajectory.as_ref().unwrap().completeness() * 100.0
         );
     }
-    // 120 muestras a ocho por frame: quince frames, un cuarto de segundo.
+    // 120 muestras de ocho integraciones a 64 por frame: quince frames, un cuarto de segundo.
     assert!(frames <= 20, "el recorrido deberia estar listo en ~15 frames, tardo {frames}");
 }
 

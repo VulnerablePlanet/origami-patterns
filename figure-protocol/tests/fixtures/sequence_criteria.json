@@ -1,0 +1,28 @@
+{
+  "version": 2,
+  "aprobado": "2026-12-14",
+  "naturaleza": "objetivos de calidad, no limites: ningun patron se rechaza, oculta ni bloquea por incumplirlos; cada incumplimiento exige causa medida (o 'causa sin identificar') y soluciones evaluadas; ningun umbral se relaja para dar por bueno un patron",
+  "objetivos": {
+    "aproximado_max_pct": 25.0,
+    "estirado_p99_max": 0.10,
+    "tiempo_total_max_s": 120.0,
+    "tiempo_referencia_pliegues": 500,
+    "traspaso_max_sobre_linea_base": 0.0,
+    "traspaso_unidad": "pct_barra",
+    "barra_final_pct": 100.0,
+    "tolerancia_repeticion_rel": 0.05
+  },
+  "medida_del_traspaso": {
+    "cambio": "2026-12-14, aprobado por el usuario: el traspaso se mide como % de la BARRA (posicion 0-100 %) con traspaso, ponderando cada fotograma por el tramo de barra que cubre (de la mitad del hueco con el anterior a la mitad del hueco con el siguiente); sustituye al % de fotogramas",
+    "motivo": "el numero de fotogramas de una etapa depende del metodo (una interpolacion de colapso tiene 2 165-2 788 fotogramas, el muelle unos 240): contar fotogramas cambia el % sin que cambie el papel",
+    "umbral": "sin cambios: traspaso_max_sobre_linea_base sigue en 0.0, ahora sobre una linea base medida con la misma unidad"
+  },
+  "conocido_de_antemano": {
+    "bookman": {
+      "etapas_aproximadas": 6,
+      "etapas_totales": 6,
+      "estirado_p99_rango": [0.28, 0.41]
+    },
+    "dragon_asignado": { "etapas_aproximadas": 3 }
+  }
+}

@@ -77,3 +77,56 @@ fn bytes_ilegibles_son_crashed_sin_job_y_nunca_panico() {
         assert!(matches!(&msgs[0], WorkerMsg::Crashed { job: None, .. }), "{msgs:?}");
     }
 }
+
+// --- Construir 3D (protocolo 8) ---
+
+use figure_protocol::{BuildKind, BuildOutcome, BuildReason, BuildWireRequest};
+
+fn miura() -> engine::cp::CreasePattern {
+    engine::cp::CreasePattern::from_json_str(include_str!(
+        "../../engine/tests/fixtures/miura_3x3.json"
+    ))
+    .unwrap()
+}
+
+#[test]
+fn una_peticion_de_build_acaba_en_un_solo_built() {
+    let req = BuildWireRequest::new(7, miura(), BuildKind::Rigid);
+    // Reloj que avanza 60 ms por consulta: aun asi, el build no emite progreso (no tiene fases).
+    let mut t = 0.0;
+    let msgs = serve(&encode(&req), || {
+        t += 60.0;
+        t
+    });
+    assert_eq!(msgs.len(), 1, "{msgs:?}");
+    let WorkerMsg::Built { job, outcome } = &msgs[0] else { panic!("{msgs:?}") };
+    assert_eq!(*job, 7);
+    assert!(matches!(**outcome, BuildOutcome::Ready { .. }), "{outcome:?}");
+}
+
+#[test]
+fn un_build_de_fisica_pedida_lleva_su_motivo() {
+    let req = BuildWireRequest::new(8, miura(), BuildKind::Physics);
+    let msgs = serve(&encode(&req), || 0.0);
+    let [WorkerMsg::Built { outcome, .. }] = msgs.as_slice() else { panic!("{msgs:?}") };
+    let BuildOutcome::Physics { reason, .. } = &**outcome else { panic!("{outcome:?}") };
+    assert_eq!(*reason, BuildReason::Requested);
+}
+
+#[test]
+fn un_build_con_otro_protocolo_es_crashed_y_no_calcula() {
+    let mut req = BuildWireRequest::new(5, miura(), BuildKind::Rigid);
+    req.protocol = PROTOCOL + 1;
+    let msgs = serve(&encode(&req), || 0.0);
+    let [WorkerMsg::Crashed { job, message }] = msgs.as_slice() else { panic!("{msgs:?}") };
+    assert_eq!(*job, Some(5));
+    assert!(message.contains("protocolo"), "{message}");
+}
+
+#[test]
+fn una_peticion_de_figura_no_se_confunde_con_un_build() {
+    // Mismo resultado que antes de existir el build: el ultimo mensaje es el `Done` de la figura.
+    let msgs = serve(&encode(&request(2, PROTOCOL)), || 0.0);
+    assert!(matches!(msgs.last(), Some(WorkerMsg::Done { job: 2, .. })), "{msgs:?}");
+    assert!(msgs.iter().all(|m| !matches!(m, WorkerMsg::Built { .. })));
+}

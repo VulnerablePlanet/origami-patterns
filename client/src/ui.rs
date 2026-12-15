@@ -120,6 +120,15 @@ pub fn workspace_ui(
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
 
+    // «Cancelar» se ofrece mientras haya ALGO que cancelar: la construcción o, en 3D, lo que el 3D
+    // calcula (ver `build_task::CancelTarget`), con la misma regla que `editor_cancel_build`.
+    let cancellable = crate::build_task::cancel_target(crate::build_task::work_in_flight(
+        editor_feedback.0 == BuildFeedback::Computing,
+        editor_mode.0,
+        &bar.physics,
+        &bar.figure,
+    ))
+    .is_some();
     // Barra compacta superior (7.3): menús (Archivo/Insertar/IA/Ayuda) + los
     // controles esenciales del flujo. El panel derecho de acciones se retiró
     // para maximizar el papel; su contenido vive ahora en la barra y los menús.
@@ -128,13 +137,16 @@ pub fn workspace_ui(
         &inference,
         &editor_mode,
         &editor_feedback,
+        cancellable,
         &mut file_action,
         &mut generator,
         &mut project,
         &mut writer,
     );
     fold_bar(ctx, &editor_mode, &mut bar, &mut diagnosis, &mut writer);
-    status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen, &cursor, &file_status);
+    if status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen, &cursor, &file_status) {
+        writer.write(UiActionMsg(UiAction::CancelBuild));
+    }
     help_window(ctx, &mut overlay.0);
     palette_window(ctx, &mut palette, &mut writer);
     crate::generators_ui::generator_dialog(ctx, &mut generator);
@@ -306,7 +318,7 @@ fn fold_bar(
         if physics_active {
             ui.horizontal(|ui| {
                 ui.checkbox(&mut diagnosis.enabled, "Diagnóstico de pliegues").on_hover_text(
-                    "pinta cada pliegue segun lo que hace frente a lo que pide el mando:                      verde alcanza, ambar se queda corto, morado se dobla al reves",
+                    "pinta cada pliegue segun lo que hace frente a lo que pide el mando: verde alcanza, ambar se queda corto, morado se dobla al reves",
                 );
                 if diagnosis.enabled {
                     if let Some(ds) = crate::fold_diagnosis::current_diagnoses(&bar.physics) {
@@ -566,6 +578,7 @@ fn top_bar(
     inference: &InferenceStateRes,
     editor_mode: &EditorModeRes,
     editor_feedback: &EditorFeedbackRes,
+    cancellable: bool,
     file_action: &mut crate::file_io::FileActionRes,
     generator: &mut crate::generators_ui::EditorGeneratorRes,
     project: &mut crate::project_session::ProjectHeaderParams,
@@ -621,7 +634,7 @@ fn top_bar(
             // En solo lectura el menú Insertar se ve apagado (T17.1).
             ui.add_enabled_ui(writable, |ui| crate::generators_ui::insert_menu(ui, generator));
             ui.separator();
-            toolbar(ui, editor_mode, editor_feedback, writer);
+            toolbar(ui, editor_mode, editor_feedback, cancellable, writer);
             // IA (7.3) al FINAL de la barra: es asistencia opcional, no el flujo
             // principal — el orden del header refleja la prioridad de uso.
             ui.separator();
@@ -644,26 +657,19 @@ fn top_bar(
 /// `Toolbar`, pintado con contexto — resalta la herramienta/modo activo,
 /// muestra las herramientas y "Simular en 3D" solo en modo editor, y el
 /// plegado solo en 3D. "Simular en 3D" en rojo si el último intento falló.
+///
+/// `cancellable`: hay algo que «Cancelar» detendría (ver `build_task::cancel_target`).
 fn toolbar(
     ui: &mut egui::Ui,
     editor_mode: &EditorModeRes,
     editor_feedback: &EditorFeedbackRes,
+    cancellable: bool,
     writer: &mut MessageWriter<UiActionMsg>,
 ) {
     let editing = editor_mode.0;
+    let computing = cancellable;
     for spec in ui_panel::actions_in(Surface::Toolbar) {
-        let (visible, active) = match spec.action {
-            UiAction::ToggleEditor => (true, editing),
-            UiAction::BuildFromSketch => (editing, false),
-            // Plegado por física: alternativa al rígido, solo en el editor.
-            UiAction::FoldPhysics => (editing, false),
-            // Editar el patrón visible: solo tiene sentido EN 3D.
-            UiAction::EditCurrentPattern => (!editing, false),
-            UiAction::ToggleFoldPlayback => (!editing, false),
-            // Simular física: solo en 3D, como el plegado (8.7).
-            UiAction::SimulatePhysics => (!editing, false),
-            _ => (true, false),
-        };
+        let (visible, active) = toolbar_entry(spec.action, editing, computing);
         if !visible {
             continue;
         }
@@ -682,6 +688,26 @@ fn toolbar(
     }
 }
 
+/// Si una acción de la barra se pinta y si está activa, según la vista (`editing`) y si hay un
+/// cálculo que «Cancelar» detendría (`computing`: la construcción o, en 3D, lo que el 3D calcula).
+/// Pura, para poder probarla sin egui.
+fn toolbar_entry(action: UiAction, editing: bool, computing: bool) -> (bool, bool) {
+    match action {
+        UiAction::ToggleEditor => (true, editing),
+        UiAction::BuildFromSketch => (editing, false),
+        // Plegado por física: alternativa al rígido, solo en el editor.
+        UiAction::FoldPhysics => (editing, false),
+        // «Cancelar» solo existe mientras se calcula, en cualquiera de las dos vistas.
+        UiAction::CancelBuild => (computing, false),
+        // Editar el patrón visible: solo tiene sentido EN 3D.
+        UiAction::EditCurrentPattern => (!editing, false),
+        UiAction::ToggleFoldPlayback => (!editing, false),
+        // Simular física: solo en 3D, como el plegado (8.7).
+        UiAction::SimulatePhysics => (!editing, false),
+        _ => (true, false),
+    }
+}
+
 /// Barra de estado inferior: modo activo, pluma del editor, estado de la
 /// inferencia y veredicto del último build — la información que antes solo
 /// vivía en el log pasa a estar siempre visible.
@@ -693,7 +719,8 @@ fn status_bar(
     pen: &EditorPenRes,
     cursor: &EditorCursorRes,
     file_status: &crate::file_io::FileStatusRes,
-) {
+) -> bool {
+    let mut cancel_clicked = false;
     egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
         ui.horizontal(|ui| {
             ui.label(if editor_mode.0 { "Editor 2D" } else { "Visor 3D" });
@@ -720,6 +747,9 @@ fn status_bar(
                     SegmentAssignment::Cut => {
                         ("Pluma: corte", egui::Color32::from_rgb(158, 89, 217))
                     }
+                    SegmentAssignment::Unfolded => {
+                        ("Pluma: sin plegar", egui::Color32::from_rgb(140, 140, 148))
+                    }
                 };
                 ui.colored_label(color, label);
             }
@@ -745,8 +775,17 @@ fn status_bar(
                     ui.separator();
                     ui.spinner();
                     ui.label("Calculando el plegado…");
+                    // Misma accion y misma regla de visibilidad que el boton de la barra de
+                    // herramientas (`toolbar_entry`): solo existe mientras se calcula.
+                    if toolbar_entry(UiAction::CancelBuild, editor_mode.0, true).0
+                        && ui.button("Cancelar").clicked()
+                    {
+                        cancel_clicked = true;
+                    }
                 }
                 BuildFeedback::Rejected(_)
+                | BuildFeedback::EditNote(_)
+                | BuildFeedback::NeedsAssignment
                 | BuildFeedback::Warning(_)
                 | BuildFeedback::Idle
                 | BuildFeedback::Built => {}
@@ -766,6 +805,7 @@ fn status_bar(
                 });
         }
     });
+    cancel_clicked
 }
 
 /// Alto maximo de la fila del mensaje antes de pasar a scroll (puntos egui).
@@ -800,6 +840,11 @@ fn feedback_note(feedback: &BuildFeedback) -> Option<(NoteKind, String)> {
         BuildFeedback::Rejected(reason) => {
             Some((NoteKind::Rejected, format!("Construir 3D rechazado: {reason}")))
         }
+        BuildFeedback::EditNote(text) => Some((NoteKind::Rejected, text.clone())),
+        BuildFeedback::NeedsAssignment => Some((
+            NoteKind::Warning,
+            "Faltan los montes y valles: pulsa Calcular montes y valles".to_string(),
+        )),
         BuildFeedback::Warning(reason) => Some((NoteKind::Warning, format!("Aviso: {reason}"))),
         BuildFeedback::Computing | BuildFeedback::Idle | BuildFeedback::Built => None,
     }
@@ -816,9 +861,9 @@ fn help_window(ctx: &egui::Context, overlay: &mut HelpOverlay) {
         .default_width(520.0)
         .show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                // Se salta la primera línea ("Atajos de teclado"): ya es el
-                // título de la ventana.
-                ui.monospace(ui_panel::help_lines()[1..].join("\n"));
+                let rows: Vec<ui_panel::HelpRow> =
+                    ui_panel::help_rows().into_iter().copied().collect();
+                ui_panel::help_grid(ui, &rows);
             });
         });
     if open != overlay.is_visible() {
@@ -864,6 +909,43 @@ mod feedback_note_tests {
         let (kind, text) = feedback_note(&BuildFeedback::Rejected("no pliega".into())).unwrap();
         assert_eq!(kind, NoteKind::Rejected);
         assert_eq!(text, "Construir 3D rechazado: no pliega");
+    }
+
+    /// Un aviso de EDICION (p. ej. un corte que no abarca el papel) no es un fallo
+    /// del 3D: ni lleva el prefijo «Construir 3D rechazado» ni tine el boton.
+    #[test]
+    fn an_edit_note_has_no_build_prefix_and_is_not_a_rejection() {
+        let nota = BuildFeedback::EditNote("Corte inválido: de borde a borde".into());
+        assert!(!nota.is_rejected(), "no debe teñir de rojo el botón del 3D");
+        let (kind, text) = feedback_note(&nota).unwrap();
+        assert_eq!(kind, NoteKind::Rejected);
+        assert_eq!(text, "Corte inválido: de borde a borde");
+        assert!(!text.contains("Construir 3D"));
+    }
+
+    /// Sin asignar: aviso ambar con la salida concreta, sin teñir el boton.
+    #[test]
+    fn needs_assignment_is_an_amber_note_that_names_the_way_out() {
+        let nota = BuildFeedback::NeedsAssignment;
+        assert!(!nota.is_rejected());
+        let (kind, text) = feedback_note(&nota).unwrap();
+        assert_eq!(kind, NoteKind::Warning);
+        assert_eq!(text, "Faltan los montes y valles: pulsa Calcular montes y valles");
+    }
+
+    /// GARANTIZA (spec fold-3d-responsiveness): «Cancelar» solo existe mientras se calcula, en
+    /// cualquiera de las dos vistas; y el resto de la barra no cambia por calcular.
+    #[test]
+    fn the_cancel_button_exists_only_while_computing() {
+        for editing in [true, false] {
+            assert!(!toolbar_entry(UiAction::CancelBuild, editing, false).0, "en reposo no se ve");
+            assert!(toolbar_entry(UiAction::CancelBuild, editing, true).0, "calculando se ve");
+        }
+        // Lo demás sigue como estaba.
+        assert_eq!(toolbar_entry(UiAction::BuildFromSketch, true, true), (true, false));
+        assert_eq!(toolbar_entry(UiAction::BuildFromSketch, false, false), (false, false));
+        assert_eq!(toolbar_entry(UiAction::ToggleEditor, true, false), (true, true));
+        assert_eq!(toolbar_entry(UiAction::EditCurrentPattern, false, true), (true, false));
     }
 
     /// Sin texto que mostrar no se reserva fila: ni calculando, ni en reposo.
@@ -1029,6 +1111,90 @@ mod status_bar_tests {
             );
         })
         .shapes
+    }
+
+    /// Textos pintados que contienen `aguja`: su posicion.
+    fn texto_en(shapes: &[egui::epaint::ClippedShape], aguja: &str) -> Option<egui::Pos2> {
+        fn walk(shape: &egui::Shape, aguja: &str, out: &mut Option<egui::Pos2>) {
+            match shape {
+                egui::Shape::Text(t) if t.galley.text().contains(aguja) => {
+                    *out = Some(t.visual_bounding_rect().center())
+                }
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, aguja, out)),
+                _ => {}
+            }
+        }
+        let mut out = None;
+        shapes.iter().for_each(|s| walk(&s.shape, aguja, &mut out));
+        out
+    }
+
+    /// Un fotograma con `feedback`; devuelve lo pintado y si se pulso «Cancelar».
+    fn fotograma_con(
+        ctx: &egui::Context,
+        feedback: BuildFeedback,
+        t: f64,
+        eventos: Vec<egui::Event>,
+    ) -> (Vec<egui::epaint::ClippedShape>, bool) {
+        let pantalla = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(ANCHO, 300.0));
+        let input = egui::RawInput {
+            screen_rect: Some(pantalla),
+            time: Some(t),
+            events: eventos,
+            ..Default::default()
+        };
+        let mut pulsado = false;
+        let out = ctx.run(input, |ctx| {
+            pulsado = status_bar(
+                ctx,
+                &InferenceStateRes::default(),
+                &EditorFeedbackRes(feedback.clone()),
+                &EditorModeRes(true),
+                &EditorPenRes(SegmentAssignment::Mountain),
+                &EditorCursorRes(None),
+                &FileStatusRes(None),
+            );
+        });
+        (out.shapes, pulsado)
+    }
+
+    /// GARANTIZA (design D3): junto a «Calculando el plegado…» de la barra de estado hay un
+    /// «Cancelar», con la MISMA regla de visibilidad que el de la barra de herramientas (solo
+    /// calculando), y pulsarlo pide la MISMA accion.
+    #[test]
+    fn the_status_bar_offers_cancel_only_while_computing_and_it_clicks() {
+        for feedback in [
+            BuildFeedback::Idle,
+            BuildFeedback::Built,
+            BuildFeedback::Warning("aviso".into()),
+            BuildFeedback::Computing,
+        ] {
+            let ctx = egui::Context::default();
+            let mut shapes = Vec::new();
+            for i in 0..3 {
+                shapes = fotograma_con(&ctx, feedback.clone(), f64::from(i) * 0.05, vec![]).0;
+            }
+            let visible = texto_en(&shapes, "Cancelar").is_some();
+            let regla =
+                toolbar_entry(UiAction::CancelBuild, true, feedback == BuildFeedback::Computing).0;
+            assert_eq!(visible, regla, "{feedback:?}");
+        }
+        let ctx = egui::Context::default();
+        let mut shapes = Vec::new();
+        for i in 0..3 {
+            shapes = fotograma_con(&ctx, BuildFeedback::Computing, f64::from(i) * 0.05, vec![]).0;
+        }
+        let pos = texto_en(&shapes, "Cancelar").expect("calculando: hay boton");
+        let boton = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        };
+        fotograma_con(&ctx, BuildFeedback::Computing, 0.2, vec![egui::Event::PointerMoved(pos)]);
+        fotograma_con(&ctx, BuildFeedback::Computing, 0.25, vec![boton(true)]);
+        let (_, pulsado) = fotograma_con(&ctx, BuildFeedback::Computing, 0.3, vec![boton(false)]);
+        assert!(pulsado, "pulsarlo pide cancelar");
     }
 
     fn reposo(ctx: &egui::Context, texto: &str) -> Vec<egui::epaint::ClippedShape> {

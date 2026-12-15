@@ -55,8 +55,6 @@ pub struct PendingOpen {
     pub view: Option<ViewPrefs>,
     /// Lo que el editor debe decir al llegar (p. ej. «solo lectura»).
     pub message: Option<String>,
-    /// Recién creado con «+ Nuevo proyecto»: el nombre entra en edición en línea.
-    pub rename_on_open: bool,
 }
 
 /// El documento recién abierto, a la espera de que la transición de pantalla lo
@@ -83,6 +81,9 @@ pub struct Notice {
     pub details: Option<String>,
     /// Segundos que le quedan antes de desaparecer solo (`None`: se queda hasta cerrarlo).
     pub ttl: Option<f32>,
+    /// Lo dijo una importacion: la siguiente importacion (o abrir otro proyecto) lo retira,
+    /// para que un aviso viejo no conviva con el nuevo ni su «Abrir» lleve al proyecto anterior.
+    pub from_import: bool,
 }
 
 /// Qué es una tarjeta de la lista.
@@ -462,8 +463,6 @@ pub struct ProjectsScreenRes {
     report_after_open: Option<(ProjectId, String)>,
     /// Las alertas de los archivos que no se pudieron importar, pendientes del diálogo.
     import_alerts: Vec<crate::import_alert::ImportAlert>,
-    /// El proyecto recién creado con «+ Nuevo proyecto», hasta que se entra en él.
-    just_created: Option<ProjectId>,
     /// Avisos no modales con «Deshacer».
     pub toasts: crate::toasts::ToastsRes,
     /// Lo que pidieron los botones del aviso de actualización (lo ejecuta `update_check`).
@@ -525,7 +524,6 @@ impl Default for ProjectsScreenRes {
             import_report: None,
             report_after_open: None,
             import_alerts: Vec::new(),
-            just_created: None,
             toasts: crate::toasts::ToastsRes::default(),
             update_requests: Vec::new(),
             view: ListView::Projects,
@@ -649,7 +647,6 @@ impl ProjectsScreenRes {
         }
         self.flow = Flow::Idle;
         self.flow_secs = 0.0;
-        self.just_created = None;
         self.push_notice(
             Level::Warning,
             "El almacén de proyectos no responde. Inténtalo de nuevo; si sigue igual, \
@@ -666,7 +663,19 @@ impl ProjectsScreenRes {
         // Los informativos caducan solos; los avisos y errores se quedan hasta que se
         // cierran (el usuario debe poder leerlos), pero con tope y sin repetidos.
         let ttl = (level == Level::Info).then_some(NOTICE_INFO_SECS);
-        self.add_notice(Notice { text: text.into(), level, open, details: None, ttl });
+        self.add_notice(Notice {
+            text: text.into(),
+            level,
+            open,
+            details: None,
+            ttl,
+            from_import: false,
+        });
+    }
+
+    /// Retira los avisos que dejo una importacion anterior.
+    fn clear_import_notices(&mut self) {
+        self.notices.retain(|n| !n.from_import);
     }
 
     /// Un fallo del almacén: la frase clara arriba y el error técnico plegado en
@@ -678,6 +687,7 @@ impl ProjectsScreenRes {
             open: None,
             details: Some(error.to_string()),
             ttl: None,
+            from_import: false,
         });
     }
 
@@ -812,6 +822,7 @@ impl ProjectsScreenRes {
         if self.is_busy() {
             return false;
         }
+        self.clear_import_notices();
         if let Some(p) = self.projects.iter().find(|p| p.meta.id == id) {
             if let Health::Damaged(reason) = &p.health {
                 let text = format!(
@@ -1070,8 +1081,12 @@ impl ProjectsScreenRes {
             (true, Some((id, _)), Some(text)) => self.report_after_open = Some((*id, text)),
             (_, _, report) => self.import_report = report,
         }
+        self.clear_import_notices();
         for (level, text, open) in said {
             self.push_notice(level, text, open);
+            if let Some(last) = self.notices.last_mut() {
+                last.from_import = true;
+            }
         }
     }
 
@@ -1089,7 +1104,6 @@ impl ProjectsScreenRes {
     fn fail(&mut self, summary: &str, error: &StoreError) {
         // Si no se pudo abrir, el resumen ya esta en los avisos de la lista.
         self.report_after_open = None;
-        self.just_created = None;
         self.flow = Flow::Idle;
         self.push_failure(summary, error);
         // «No existe»: la lista que se enseña está vieja (otra ventana lo borró).
@@ -1141,7 +1155,6 @@ impl ProjectsScreenRes {
             (Tag::Prefs | Tag::SetSort | Tag::AckDurability, _) => {}
             (Tag::Create, Ok(StoreReply::Created(meta))) => {
                 self.highlight = Some(meta.id);
-                self.just_created = Some(meta.id);
                 self.begin_open(meta.id, client);
             }
             (Tag::Abandoned(inner), result) => self.on_late_reply(*inner, result, client),
@@ -1187,7 +1200,6 @@ impl ProjectsScreenRes {
                     document: opened.file.document.clone(),
                     view: opened.file.view,
                     message,
-                    rename_on_open: self.just_created.take() == Some(id),
                 });
             }
             (Tag::Open { id, writable }, Err(e)) => {
@@ -2004,16 +2016,7 @@ pub(crate) fn adopt_opened(world: &mut World, opened: PendingOpen) {
     use crate::history::{History, DEFAULT_CAPACITY};
     use crate::project_session::ProjectSessionRes;
 
-    let PendingOpen {
-        id,
-        name,
-        writable,
-        fingerprint,
-        mut document,
-        view,
-        message,
-        rename_on_open,
-    } = opened;
+    let PendingOpen { id, name, writable, fingerprint, mut document, view, message } = opened;
     // LA MALLA DEL PATRON NO DESAPARECE al entrar: por aqui pasan abrir, reanudar,
     // reabrir y duplicar desde el gestor. Se corrige ANTES del historial y de la
     // base de «lo guardado», asi que no ensucia el proyecto ni se reescribe solo.
@@ -2029,10 +2032,6 @@ pub(crate) fn adopt_opened(world: &mut World, opened: PendingOpen) {
     *world.resource_mut::<ProjectSessionRes>() =
         ProjectSessionRes::begin(id, writable, fingerprint, document.clone(), adopted_view)
             .named(name);
-    if rename_on_open && writable {
-        // «+ Nuevo proyecto»: el nombre queda en edición; Escape conserva «Sin título N».
-        world.resource_mut::<ProjectSessionRes>().begin_rename();
-    }
     world.resource_mut::<EditorDocumentRes>().0 = document;
     world.resource_mut::<FileStatusRes>().0 = message;
 }
@@ -2367,19 +2366,29 @@ mod tests {
         assert_eq!((open.id, open.name.as_str(), open.writable), (id, "Grulla", true));
     }
 
-    /// PM-NEW-1 (S1): un proyecto recién CREADO se entrega pidiendo poner el
-    /// nombre en edición; uno existente, no.
+    /// Un proyecto recién CREADO se abre SIN el título en edición (los atajos M/V/E/Enter
+    /// funcionan ya); el nombre se cambia haciendo clic en él.
     #[test]
-    fn solo_el_proyecto_recien_creado_pide_editar_su_nombre() {
+    fn new_project_not_renaming() {
+        use crate::app::{SavedOrbitRes, ViewTransitionRes};
+        use crate::editor_ui::{EditorDocumentRes, EditorHistoryRes, EditorViewRes};
+        use crate::file_io::FileStatusRes;
+        use crate::project_session::ProjectSessionRes;
         let (mut state, mut c) = (ProjectsScreenRes::default(), client());
         assert!(state.new_project(0.0, &mut c));
         let nuevo = pump(&mut state, &mut c).expect("entra al nuevo");
-        assert!(nuevo.rename_on_open, "el nombre queda en edicion");
-        let id = existing(&mut c, "Grulla");
-        listed(&mut state, &mut c);
-        assert!(state.open_project(id, &mut c));
-        let abierto = pump(&mut state, &mut c).expect("abre");
-        assert!(!abierto.rename_on_open, "abrir uno existente no renombra");
+        let mut world = World::new();
+        world.init_resource::<EditorHistoryRes>();
+        world.init_resource::<EditorViewRes>();
+        world.init_resource::<EditorDocumentRes>();
+        world.init_resource::<FileStatusRes>();
+        world.init_resource::<ProjectSessionRes>();
+        world.init_resource::<SavedOrbitRes>();
+        world.init_resource::<ViewTransitionRes>();
+        adopt_opened(&mut world, nuevo);
+        let session = world.resource::<ProjectSessionRes>();
+        assert!(session.writable(), "el proyecto nuevo es editable");
+        assert!(!session.is_renaming(), "el titulo no queda en edicion");
     }
 
     #[test]
@@ -2835,6 +2844,52 @@ mod tests {
         assert!(
             resumen.contains("Se importó «bueno.cp»") && resumen.contains("malo.fold"),
             "{resumen}"
+        );
+    }
+
+    /// E.1: una importacion NUEVA reemplaza los avisos de la anterior: ni el
+    /// «papel inferido» de A ni su «Abrir» sobreviven cuando se importa B.
+    #[test]
+    fn una_importacion_nueva_reemplaza_los_avisos_de_la_anterior() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        importar(&mut state, &mut c, vec![archivo("suelto.cp", b"2 0 0 100 100\n3 0 100 100 0\n")]);
+        assert!(state.notices().iter().any(|n| n.text.contains("suelto")), "A avisa");
+        importar(&mut state, &mut c, vec![archivo("otro.fold", FOLD_CUADRADO.as_bytes())]);
+        assert!(
+            state.notices().iter().all(|n| !n.text.contains("suelto")),
+            "el aviso de A sigue: {:?}",
+            state.notices()
+        );
+        assert!(state.notices().iter().any(|n| n.text.contains("otro")), "B avisa");
+    }
+
+    /// E.2: el «Abrir» que queda a la vista es el del proyecto RECIEN importado,
+    /// nunca el de uno anterior (los dos avisos convivian y se podia pulsar el viejo).
+    #[test]
+    fn el_abrir_de_los_avisos_es_solo_el_del_ultimo_proyecto_importado() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        importar(&mut state, &mut c, vec![archivo("uno.fold", FOLD_CUADRADO.as_bytes())]);
+        importar(&mut state, &mut c, vec![archivo("dos.fold", FOLD_CUADRADO.as_bytes())]);
+        listed(&mut state, &mut c);
+        let con_abrir: Vec<_> = state.notices().iter().filter(|n| n.open.is_some()).collect();
+        assert_eq!(con_abrir.len(), 1, "{:?}", state.notices());
+        assert!(con_abrir[0].text.contains("dos"), "{}", con_abrir[0].text);
+        let id_dos = state.cards(UtcMillis(0)).iter().find(|t| t.name == "dos").unwrap().id;
+        assert_eq!(con_abrir[0].open, Some(id_dos));
+    }
+
+    /// E.1: abrir otro proyecto limpia los avisos de importacion que quedaban.
+    #[test]
+    fn abrir_un_proyecto_limpia_los_avisos_de_importacion() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        importar(&mut state, &mut c, vec![archivo("suelto.cp", b"2 0 0 100 100\n3 0 100 100 0\n")]);
+        listed(&mut state, &mut c);
+        let id = state.cards(UtcMillis(0))[0].id;
+        assert!(state.open_project(id, &mut c));
+        assert!(
+            state.notices().iter().all(|n| !n.text.contains("suelto")),
+            "{:?}",
+            state.notices()
         );
     }
 

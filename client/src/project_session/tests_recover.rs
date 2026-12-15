@@ -116,7 +116,7 @@ fn tras_continuar_se_guarda_con_la_huella_del_open() {
         panic!("debio guardar")
     };
     assert_eq!(expected, Some(fp()), "la huella con la que se abrió");
-    assert_eq!(thumb, ThumbPolicy::Skip);
+    assert_eq!(thumb, ThumbPolicy::regenerate(), "primer autoguardado de la sesión");
 }
 
 #[test]

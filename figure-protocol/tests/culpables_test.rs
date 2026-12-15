@@ -207,3 +207,121 @@ fn el_orden_de_los_culpables_no_depende_de_la_numeracion_de_entrada() {
         assert_eq!(secuencia(renumerado(&cp, paso)), base, "numeracion {paso}");
     }
 }
+
+// --- Defectos del BORDE (D4 de `secuencia-plegado-3d`) ---
+
+use editor_core::document::EditorDocument;
+use engine::planar::SegmentAssignment;
+
+/// Papel de 9x4 con dos pliegues perpendiculares de lado a lado, en x = 5 y x = 6 (tramos de 5, 1
+/// y 3). Sin vertices interiores: el unico fallo posible es de capas. Con la misma M/V es la
+/// tira rota de Hu Tao (el tramo corto queda entre dos largos del mismo lado: se cruzan), y el
+/// borde de arriba y el de abajo la tienen; con M/V opuestas es un crimp y pliega.
+fn papel_con_tira(a: SegmentAssignment, b: SegmentAssignment) -> CreasePattern {
+    let mut doc = EditorDocument::with_rect_paper(9.0, 4.0, 1).unwrap();
+    doc.add_crease((5.0, 0.0), (5.0, 4.0), a).unwrap();
+    doc.add_crease((6.0, 0.0), (6.0, 4.0), b).unwrap();
+    doc.to_crease_pattern().expect("planariza")
+}
+
+fn culpables_de(verdict: FigureVerdict) -> Vec<figure_protocol::Culprit> {
+    match verdict {
+        FigureVerdict::NotFlat { culprits }
+        | FigureVerdict::Unsatisfiable { culprits, .. }
+        | FigureVerdict::Pinch { culprits } => culprits,
+        otro => panic!("sin figura debia haber culpables: {otro:?}"),
+    }
+}
+
+#[test]
+fn una_tira_rota_del_borde_sale_antes_que_las_caras_del_conflicto() {
+    let cp = papel_con_tira(SegmentAssignment::Valley, SegmentAssignment::Valley);
+    let culprits = culpables_de(report_of(cp).verdict);
+    let tiras: Vec<_> = culprits.iter().filter(|c| c.cause == CulpritCause::BorderStrip).collect();
+    // Una en el lado de abajo y otra en el de arriba.
+    assert_eq!(tiras.len(), 2, "{culprits:?}");
+    // El editor coloca los puntos con ~1e-11 de error: se compara con tolerancia.
+    let segmento_en = |y: f64| {
+        tiras.iter().any(|c| match &c.geom {
+            CulpritGeom::Segment([a, b]) => {
+                let cerca =
+                    |p: &[f64; 2], x: f64| (p[0] - x).abs() < 1e-9 && (p[1] - y).abs() < 1e-9;
+                cerca(a, 5.0) && cerca(b, 6.0)
+            }
+            _ => false,
+        })
+    };
+    assert!(segmento_en(0.0) && segmento_en(4.0), "{tiras:?}");
+    assert!(tiras.iter().all(|c| c.text.contains("tira")), "{tiras:?}");
+    let ultima_tira = culprits.iter().rposition(|c| c.cause == CulpritCause::BorderStrip).unwrap();
+    let primera_cara = culprits
+        .iter()
+        .position(|c| c.cause == CulpritCause::UnsatisfiableFace)
+        .expect("las caras del conflicto siguen ahi");
+    assert!(ultima_tira < primera_cara, "las tiras van delante de las caras: {culprits:?}");
+}
+
+#[test]
+fn una_tira_con_pliegues_opuestos_pliega_y_no_se_acusa() {
+    let cp = papel_con_tira(SegmentAssignment::Valley, SegmentAssignment::Mountain);
+    // Con figura certificada no hay culpables de ninguna clase: el borde NO cambia el veredicto.
+    assert!(matches!(report_of(cp).verdict, FigureVerdict::Figure(_)));
+}
+
+#[test]
+fn un_abanico_roto_del_borde_sale_como_culpable_en_su_vertice() {
+    // Tres montes que salen de (4.5, 0) hasta el lado de arriba, a 60, 90 y 120 grados: sectores
+    // 60/30/30/60 con las tres iguales (Big-Little-Big).
+    let mut doc = EditorDocument::with_rect_paper(9.0, 4.0, 1).unwrap();
+    for grados in [60.0_f64, 90.0, 120.0] {
+        let r = grados.to_radians();
+        let x = 4.5 + 4.0 * r.cos() / r.sin();
+        doc.add_crease((4.5, 0.0), (x, 4.0), SegmentAssignment::Mountain).unwrap();
+    }
+    let culprits = culpables_de(report_of(doc.to_crease_pattern().expect("planariza")).verdict);
+    let abanicos: Vec<_> = culprits.iter().filter(|c| c.cause == CulpritCause::BorderFan).collect();
+    assert_eq!(abanicos.len(), 1, "{culprits:?}");
+    let CulpritGeom::Point(p) = abanicos[0].geom else { panic!("{:?}", abanicos[0]) };
+    assert!((p[0] - 4.5).abs() < 1e-9 && p[1].abs() < 1e-9, "{p:?}");
+    assert!(culprits.iter().all(|c| c.cause != CulpritCause::BorderStrip));
+}
+
+#[test]
+fn el_patron_roto_sin_borde_roto_no_gana_culpables_de_borde() {
+    // El Miura del primer test: el borde esta sano, asi que la lista es la de siempre.
+    let (cp, _) = miura_con_un_pliegue_invertido();
+    let culprits = culpables_de(report_of(cp).verdict);
+    assert!(
+        culprits
+            .iter()
+            .all(|c| !matches!(c.cause, CulpritCause::BorderStrip | CulpritCause::BorderFan)),
+        "{culprits:?}"
+    );
+}
+
+#[test]
+fn la_tira_va_tras_los_fallos_locales_y_antes_de_las_caras() {
+    // La tira rota de siempre, mas un pliegue horizontal que cruza los dos verticales: los dos
+    // cruces quedan con 2 montes y 2 valles (Maekawa).
+    let mut doc = EditorDocument::with_rect_paper(9.0, 4.0, 1).unwrap();
+    doc.add_crease((5.0, 0.0), (5.0, 4.0), SegmentAssignment::Valley).unwrap();
+    doc.add_crease((6.0, 0.0), (6.0, 4.0), SegmentAssignment::Valley).unwrap();
+    doc.add_crease((0.0, 2.0), (9.0, 2.0), SegmentAssignment::Mountain).unwrap();
+    let culprits = culpables_de(report_of(doc.to_crease_pattern().unwrap()).verdict);
+    let pos_tiras: Vec<usize> =
+        (0..culprits.len()).filter(|&i| culprits[i].cause == CulpritCause::BorderStrip).collect();
+    assert!(!pos_tiras.is_empty(), "{culprits:?}");
+    let es_cara = |c: &figure_protocol::Culprit| {
+        matches!(c.cause, CulpritCause::UnsatisfiableFace | CulpritCause::PinchFace)
+    };
+    let locales: Vec<usize> =
+        (0..culprits.len()).filter(|&i| gravedad(culprits[i].cause) > 0).collect();
+    assert!(!locales.is_empty(), "debia haber fallos locales: {culprits:?}");
+    assert!(locales.iter().all(|l| pos_tiras.iter().all(|t| l < t)), "{culprits:?}");
+    assert!(
+        (0..culprits.len())
+            .filter(|&i| es_cara(&culprits[i]))
+            .all(|f| pos_tiras.iter().all(|t| t < &f)),
+        "{culprits:?}"
+    );
+}

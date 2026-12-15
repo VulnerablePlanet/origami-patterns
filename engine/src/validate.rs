@@ -6,7 +6,8 @@
 //! futuro.
 
 use crate::bar_hinge::{
-    bar_hinge_solve, rigid_blocking_vertices, BarHingeConfig, FoldTrajectory, RigidFoldError,
+    rigid_blocking_vertices, solve_core, BarHingeConfig, FoldTrajectory, Go, RigidFoldError,
+    SolverRoute,
 };
 use crate::collision::{moller_intersect, IntersectResult, Triangle3};
 use crate::cp::{CreasePattern, Face, VertexId};
@@ -14,6 +15,7 @@ use crate::flat_fold::{local_flat_foldability_check, FlatFoldViolation};
 use crate::fold_state::FoldFrame;
 use crate::kawasaki::{kawasaki_check, KawasakiViolation};
 use crate::maekawa::{maekawa_check, MaekawaViolation};
+use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone)]
 pub struct ValidationConfig {
@@ -38,7 +40,7 @@ impl Default for ValidationConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StageStatus {
     Passed,
     Failed,
@@ -49,7 +51,7 @@ pub enum StageStatus {
 
 /// Un vértice interior que deja el papel rígido: lo que hace localizable el
 /// aviso de 0 GDL en el lienzo.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RigidBlocker {
     pub vertex: VertexId,
     /// Posición en el papel sin plegar (x, y).
@@ -58,7 +60,7 @@ pub struct RigidBlocker {
     pub degree: usize,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ValidationReport {
     pub kawasaki: StageStatus,
     pub kawasaki_violations: Vec<KawasakiViolation>,
@@ -94,6 +96,11 @@ pub struct ValidationReport {
     /// [`rigid_blocking_vertices`]). Vacío en cualquier otro caso, y también si
     /// el bloqueo no es local: mejor no señalar nada que señalar un sitio falso.
     pub rigid_blockers: Vec<RigidBlocker>,
+    /// `true` si el solver rígido NO pudo comprobar el patrón porque es demasiado grande
+    /// ([`RigidFoldError::TooLargeToCheck`]). Entonces `rigid_foldability` es `Failed` (no hay
+    /// certificado) pero `rigid_dof` es `None` y `rigid_blockers` está vacío: no se midió nada, y
+    /// el informe no puede decir que el papel sea rígido ni que tenga 0 GDL.
+    pub rigid_too_large: bool,
     pub collision_free: StageStatus,
     /// true solo si todas las etapas obligatorias pasan. Un CP con
     /// `is_valid == false` NUNCA se muestra al usuario.
@@ -141,6 +148,24 @@ pub struct Validated {
 /// error para saber que por el camino rígido no hay nada que buscar. Tirarla
 /// obligaba a calcularla otra vez.
 pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Validated {
+    validate_core(cp, config, &Go::always())
+}
+
+/// [`validate_and_solve`] con un gancho de cancelación: `keep_going` se consulta en cada pieza
+/// cara del solver rígido (ver [`crate::bar_hinge::bar_hinge_solve_with`]) y antes de cada
+/// fotograma de Möller. Si dice `false`, devuelve `None` en cuanto acaba la pieza en curso. Con
+/// `|| true` da EXACTAMENTE lo de [`validate_and_solve`].
+pub fn validate_and_solve_with(
+    cp: &CreasePattern,
+    config: &ValidationConfig,
+    keep_going: &dyn Fn() -> bool,
+) -> Option<Validated> {
+    let go = Go::new(keep_going);
+    let validated = validate_core(cp, config, &go);
+    (!go.cancelled()).then_some(validated)
+}
+
+fn validate_core(cp: &CreasePattern, config: &ValidationConfig, go: &Go) -> Validated {
     // Etapa 1: Kawasaki (Warning o fallo duro según `strict_flat_foldability`,
     // igual que Maekawa y por la MISMA razón).
     //
@@ -180,6 +205,7 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
             rigid_foldability: StageStatus::Skipped,
             rigid_dof: None,
             rigid_blockers: Vec::new(),
+            rigid_too_large: false,
             collision_free: StageStatus::Skipped,
             is_valid: false,
         };
@@ -205,6 +231,7 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
             rigid_foldability: StageStatus::Skipped,
             rigid_dof: None,
             rigid_blockers: Vec::new(),
+            rigid_too_large: false,
             collision_free: StageStatus::Skipped,
             is_valid: false,
         };
@@ -231,6 +258,7 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
             rigid_foldability: StageStatus::Skipped,
             rigid_dof: None,
             rigid_blockers: Vec::new(),
+            rigid_too_large: false,
             collision_free: StageStatus::Skipped,
             is_valid: false,
         };
@@ -246,7 +274,7 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
     // patrón con varios grados de libertad no tiene una forma plegada, tiene una
     // familia, y presentarla como «la» trayectoria sería exactamente la mentira
     // que esta etapa existe para evitar.
-    let resultado = bar_hinge_solve(cp, &config.bar_hinge);
+    let resultado = solve_core(cp, &config.bar_hinge, SolverRoute::Auto, go);
     // El GDL medido se guarda en el informe para que el rechazo pueda NOMBRAR
     // la causa; ver el doc de `ValidationReport::rigid_dof`.
     let dof = match &resultado {
@@ -269,6 +297,7 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
                 rigid_foldability: StageStatus::Failed,
                 rigid_dof: dof,
                 rigid_blockers,
+                rigid_too_large: matches!(&resultado, Err(RigidFoldError::TooLargeToCheck { .. })),
                 collision_free: StageStatus::Skipped,
                 is_valid: false,
             };
@@ -278,10 +307,13 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
 
     // Etapa 5: Möller sobre cada frame de la trayectoria (las colisiones
     // intermedias invalidan aunque el estado final sea limpio). Fallo duro.
+    //
+    // Un fotograma es una pieza cara en un patrón grande (todos los pares de caras): el gancho de
+    // cancelación se consulta antes de cada uno y, dentro, antes de cada cara.
     let penetration = trajectory
         .frames
         .iter()
-        .any(|frame| frame_has_penetration(cp, frame, config.collision_epsilon));
+        .any(|frame| go.ok() && frame_has_penetration(cp, frame, config.collision_epsilon, go));
     let collision_free = if penetration { StageStatus::Failed } else { StageStatus::Passed };
 
     // Un Warning de Maekawa o de plano-plegabilidad local NO invalida
@@ -298,6 +330,7 @@ pub fn validate_and_solve(cp: &CreasePattern, config: &ValidationConfig) -> Vali
         rigid_foldability: StageStatus::Passed,
         rigid_dof: Some(1),
         rigid_blockers: Vec::new(),
+        rigid_too_large: false,
         collision_free,
         is_valid,
     };
@@ -326,9 +359,13 @@ fn blockers_of(cp: &CreasePattern) -> Vec<RigidBlocker> {
 /// tienen contacto legítimo (bisagra o esquina común) y se excluyen del test;
 /// entre ellas Möller reportaría `Touching` (legal), pero excluirlas aguas
 /// arriba evita falsos positivos numéricos en la propia bisagra.
-fn frame_has_penetration(cp: &CreasePattern, frame: &FoldFrame, epsilon: f64) -> bool {
+fn frame_has_penetration(cp: &CreasePattern, frame: &FoldFrame, epsilon: f64, go: &Go) -> bool {
     let triangulations: Vec<Vec<[VertexId; 3]>> = cp.faces.iter().map(fan_triangulate).collect();
     for i in 0..cp.faces.len() {
+        if !go.ok() {
+            // Cancelado: el resultado se tira, no importa lo que devuelva.
+            return false;
+        }
         for j in (i + 1)..cp.faces.len() {
             if faces_share_vertex(&cp.faces[i], &cp.faces[j]) {
                 continue;

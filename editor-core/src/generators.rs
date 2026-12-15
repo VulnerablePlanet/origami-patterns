@@ -120,8 +120,14 @@ fn reassign_for_flat_foldability(cp: &mut CreasePattern, row_height: f64) {
         }
         let (a, b) = (cp.vertices[crease.v0].position, cp.vertices[crease.v1].position);
         let horizontal = (a.y - b.y).abs() <= row_height * 1e-9;
-        // Alterna por COLUMNA, y las dos familias en FASES OPUESTAS.
-        let columna = (a.x.min(b.x) / row_height).round() as i64;
+        // Alterna por COLUMNA, y las dos familias en FASES OPUESTAS. La columna es el TECHO
+        // (11.0c): un pliegue que arranca en una fila desplazada (x = j + s, con s = cot β > 0 en
+        // filas) cae SIEMPRE en la columna siguiente a la de su vecino sin desplazar (x = j). Con
+        // `round` eso solo pasaba si s ≥ 0,5, es decir con β < ~1,107: con β 1,2, el valor por
+        // defecto del diálogo, las filas desplazadas no cambiaban de fase y la M/V rompía
+        // Big-Little-Big. La guardia −1e-9 es para el x = j exacto con ruido de coma flotante por
+        // encima, que el techo subiría una columna entera.
+        let columna = (a.x.min(b.x) / row_height - 1e-9).ceil() as i64;
         let paridad = if horizontal { 0 } else { 1 };
         let valley = (columna + paridad).rem_euclid(2) == 0;
         crease.assignment =
@@ -492,6 +498,51 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// GARANTIZA (11.0c) que el Miura pliega con TODO β del rango de la gramática, que es el del
+    /// diálogo (1,05..=1,48; por defecto 1,2), en todos los tamaños, con ρ y escala en sus extremos.
+    /// La escala 0,72 está por la guardia −1e-9 del techo: sus múltiplos caen a veces un ulp POR
+    /// ENCIMA del entero (x = j exacto se leería como columna j + 1; medido con 4 columnas).
+    ///
+    /// El test de arriba solo barría β ≤ 1,0, y por eso no vio que con β > ~1,107 (desfase de fila
+    /// cot β < 0,5) la columna calculada por `round` no cambiaba de fase en las filas desplazadas:
+    /// el Miura POR DEFECTO de la app no plegaba (3×3: 2 vértices rotos; 4×4: 6).
+    #[test]
+    fn miura_folds_over_the_whole_dialog_beta_range() {
+        use engine::flat_fold::local_flat_foldability_check;
+        use engine::kawasaki::kawasaki_check;
+        use engine::maekawa::maekawa_check;
+
+        let (lo, hi) = grammar::BETA_BASE_RANGE;
+        let pasos = 44;
+        let mut casos = 0;
+        for k in 0..=pasos {
+            let beta = lo + (hi - lo) * k as f64 / pasos as f64;
+            for cols in 2..=4 {
+                for rows in 2..=4 {
+                    for rho in [grammar::RHO_DRIVE_RANGE.0, 0.8, grammar::RHO_DRIVE_RANGE.1] {
+                        for scale in [grammar::SCALE_RANGE.0, 0.72, 1.0, grammar::SCALE_RANGE.1] {
+                            let ctx =
+                                format!("miura {cols}×{rows} β={beta} ρ={rho} escala={scale}");
+                            let cp = miura(cols, rows, beta, rho, scale)
+                                .unwrap_or_else(|e| panic!("{ctx}: inválido: {e}"))
+                                .to_crease_pattern()
+                                .unwrap_or_else(|e| panic!("{ctx}: no planariza: {e:?}"));
+                            assert!(kawasaki_check(&cp, 1e-9).is_ok(), "{ctx}: Kawasaki violado");
+                            assert!(maekawa_check(&cp).is_ok(), "{ctx}: Maekawa violado");
+                            assert!(
+                                local_flat_foldability_check(&cp, 1e-9).is_ok(),
+                                "{ctx}: no pliega plano -> {:?}",
+                                local_flat_foldability_check(&cp, 1e-9).err().map(|v| v.len())
+                            );
+                            casos += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(casos, 45 * 9 * 3 * 4, "el barrido cubre lo que dice");
     }
 
     /// GARANTIZA que la reasignación conserva lo que NO le toca cambiar: la

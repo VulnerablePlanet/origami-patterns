@@ -226,7 +226,63 @@ fn report_verdict(
         all.append(culprits);
         *culprits = all;
     }
+    // Sin figura: el borde. Se consulta SOLO aqui (nunca cambia un veredicto con figura; D4 y
+    // ADR-0009: avisa, no veta), y va tras los fallos locales y delante de las caras del conflicto.
+    match &mut verdict {
+        FigureVerdict::NotFlat { culprits }
+        | FigureVerdict::Unsatisfiable { culprits, .. }
+        | FigureVerdict::Pinch { culprits } => insert_border_culprits(culprits, &req.cp),
+        _ => {}
+    }
     verdict
+}
+
+/// Los defectos del borde de `cp` como culpables (geometria de papel: no necesitan traducir
+/// indices).
+fn border_culprits(cp: &CreasePattern) -> Vec<Culprit> {
+    let defects = engine::border_fold::border_defects(cp);
+    let fans = defects.fans.iter().map(|f| Culprit {
+        cause: CulpritCause::BorderFan,
+        text: format!(
+            "vertice {} del borde: sus pliegues no se pueden aplanar por si solos",
+            f.vertex
+        ),
+        geom: CulpritGeom::Point([f.position.0, f.position.1]),
+    });
+    let strips = defects.strips.iter().map(|s| Culprit {
+        cause: CulpritCause::BorderStrip,
+        text: format!(
+            "tira del borde entre los vertices {} y {}: sus dos pliegues son iguales y el tramo \
+             de en medio ({:.3}) es mas corto que los de al lado ({:.3} y {:.3})",
+            s.vertices[0], s.vertices[1], s.lengths[1], s.lengths[0], s.lengths[2]
+        ),
+        geom: CulpritGeom::Segment([
+            [s.positions[0].0, s.positions[0].1],
+            [s.positions[1].0, s.positions[1].1],
+        ]),
+    });
+    fans.chain(strips).collect()
+}
+
+/// Mete los culpables de borde de `cp` en `culprits`: detras de todo lo que no sea una cara del
+/// conflicto y delante de la primera cara.
+fn insert_border_culprits(culprits: &mut Vec<Culprit>, cp: &CreasePattern) {
+    let border = border_culprits(cp);
+    if border.is_empty() {
+        return;
+    }
+    let at = culprits
+        .iter()
+        .position(|c| {
+            matches!(
+                c.cause,
+                CulpritCause::UnsatisfiableFace
+                    | CulpritCause::PinchFace
+                    | CulpritCause::NonConvexFace
+            )
+        })
+        .unwrap_or(culprits.len());
+    culprits.splice(at..at, border);
 }
 
 /// Los fallos locales de vertice del patron convexificado `convex`, tal como los vio el job.
@@ -344,7 +400,7 @@ fn point_of(cp: &CreasePattern, v: usize) -> Option<[f64; 2]> {
     (p.x.is_finite() && p.y.is_finite()).then_some([p.x, p.y])
 }
 
-fn vertex_geom(cp: &CreasePattern, v: usize) -> CulpritGeom {
+pub(crate) fn vertex_geom(cp: &CreasePattern, v: usize) -> CulpritGeom {
     point_of(cp, v).map_or(CulpritGeom::None, CulpritGeom::Point)
 }
 

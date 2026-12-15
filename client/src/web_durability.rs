@@ -28,7 +28,8 @@ pub const NOTICE_TEXT: &str = "Tu navegador no ha prometido conservar tus proyec
 /// El pie permanente de la lista de proyectos.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Footer {
-    pub text: &'static str,
+    /// `None` cuando el aviso único ya dice lo mismo: el pie no lo repite.
+    pub text: Option<&'static str>,
     /// Se pinta como advertencia (no es lo normal) y no como nota discreta.
     pub warning: bool,
     /// «Exportar todo» tiene algo que exportar.
@@ -54,14 +55,15 @@ pub fn durability_view(
     let can_export_all = project_count > 0;
     let (footer, notice) = match (&status.mode, status.durability) {
         (StorageMode::Memory { .. }, _) => {
-            (Some(Footer { text: FOOTER_MEMORY, warning: true, can_export_all }), false)
+            (Some(Footer { text: Some(FOOTER_MEMORY), warning: true, can_export_all }), false)
         }
         (StorageMode::Opfs, Some(Durability::Persistent)) => {
-            (Some(Footer { text: FOOTER_PROTECTED, warning: false, can_export_all }), false)
+            (Some(Footer { text: Some(FOOTER_PROTECTED), warning: false, can_export_all }), false)
         }
         (StorageMode::Opfs, Some(Durability::BestEffort)) => {
             let notice = ack == Some(false) && can_export_all && !status.persist_pending;
-            (Some(Footer { text: FOOTER_WARNING, warning: true, can_export_all }), notice)
+            let text = if notice { None } else { Some(FOOTER_WARNING) };
+            (Some(Footer { text, warning: true, can_export_all }), notice)
         }
         // Comprobando el navegador, o aún sin respuesta de `persisted()`.
         _ => (None, false),
@@ -138,10 +140,16 @@ mod tests {
     fn sin_garantia_hay_aviso_unico_y_pie_de_advertencia() {
         let v = durability_view(&opfs(Some(Durability::BestEffort)), Some(false), 2);
         assert!(v.notice);
-        assert_eq!(
-            v.footer,
-            Some(Footer { text: FOOTER_WARNING, warning: true, can_export_all: true })
-        );
+        assert_eq!(v.footer, Some(Footer { text: None, warning: true, can_export_all: true }));
+    }
+
+    /// Con el aviso unico en pantalla, el pie NO repite el mismo mensaje (#17): sin texto, pero
+    /// con «Exportar todo».
+    #[test]
+    fn best_effort_with_notice_hides_footer_text() {
+        let v = durability_view(&opfs(Some(Durability::BestEffort)), Some(false), 2);
+        assert!(v.notice);
+        assert_eq!(v.footer.expect("pie").text, None);
     }
 
     #[test]
@@ -156,7 +164,7 @@ mod tests {
     fn tras_el_entendido_el_aviso_no_vuelve_pero_el_pie_si_esta() {
         let v = durability_view(&opfs(Some(Durability::BestEffort)), Some(true), 2);
         assert!(!v.notice);
-        assert_eq!(v.footer.map(|f| f.text), Some(FOOTER_WARNING));
+        assert_eq!(v.footer.and_then(|f| f.text), Some(FOOTER_WARNING));
     }
 
     #[test]
@@ -188,7 +196,7 @@ mod tests {
         assert!(!v.notice);
         assert_eq!(
             v.footer,
-            Some(Footer { text: FOOTER_PROTECTED, warning: false, can_export_all: true })
+            Some(Footer { text: Some(FOOTER_PROTECTED), warning: false, can_export_all: true })
         );
     }
 
@@ -199,7 +207,7 @@ mod tests {
         assert!(!v.notice, "el aviso rojo permanente ya cubre este caso");
         assert_eq!(
             v.footer,
-            Some(Footer { text: FOOTER_MEMORY, warning: true, can_export_all: true })
+            Some(Footer { text: Some(FOOTER_MEMORY), warning: true, can_export_all: true })
         );
     }
 

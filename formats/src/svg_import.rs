@@ -198,8 +198,11 @@ const LEGEND: &[((u8, u8, u8), Meaning)] = &[
     ((0x33, 0x73, 0xe6), Meaning::Assignment(CreaseAssignment::Valley)),
     ((0x00, 0x00, 0x00), Meaning::Assignment(CreaseAssignment::Border)),
     ((0xff, 0xff, 0x00), Meaning::Assignment(CreaseAssignment::Flat)), // faceta: no pliega
-    ((0x00, 0xff, 0x00), Meaning::Unsupported),                        // corte
-    ((0xff, 0x00, 0xff), Meaning::Unsupported),                        // libre
+    // Gris de construccion de la leyenda de ORIPA, el que emite `crate::svg` para las auxiliares
+    // y los tramos «sin plegar»: vuelven como `Flat` (referencia) y no se pierden en silencio.
+    ((0x73, 0x8c, 0x9e), Meaning::Assignment(CreaseAssignment::Flat)),
+    ((0x00, 0xff, 0x00), Meaning::Unsupported), // corte
+    ((0xff, 0x00, 0xff), Meaning::Unsupported), // libre
 ];
 
 /// Acepta `#rgb`, `#rrggbb`, `rgb(r,g,b)` y los nombres de la leyenda.
@@ -541,6 +544,15 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
     // Contadores de los avisos de CONTENIDO (ver `SvgContentNote`).
     let mut images = 0usize;
     let mut partial_opacity = 0usize;
+    // El perfil de IMPRESION de este proyecto (`crate::svg::PRINT_MARK`): montana y contorno van
+    // en negro continuo y solo los distingue el GROSOR (el contorno, el `polygon`, mas grueso).
+    // Con la marca, una recta negra continua MAS FINA que el contorno es una montana (11.6b); sin
+    // ella (un SVG ajeno) el negro continuo sigue siendo ambiguo y se avisa, como siempre.
+    let marcado = doc.root_element().attribute("data-origami-patterns") == Some("impresion");
+    let ancho_contorno = marcado
+        .then(|| doc.descendants().find(|n| n.has_tag_name("polygon")))
+        .flatten()
+        .and_then(|n| num(n, "stroke-width"));
 
     for node in doc.descendants().filter(|n| n.is_element()) {
         if node.tag_name().name() == "image" {
@@ -558,11 +570,21 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
         // El GUION manda sobre el color: un contorno de papel jamas se dibuja
         // discontinuo, asi que un trazo negro a rayas es un valle, no un borde.
         // Es la convencion de los patrones de libro y la del perfil de
-        // Impresion de este proyecto.
-        let significado = if dashed(node) {
+        // Impresion de este proyecto. La excepcion es el color de lo que NO pliega (el gris de
+        // construccion que emite `crate::svg` con guion, o el amarillo de faceta): esos
+        // trazos son `Flat` aunque vayan a rayas, o una referencia volveria como valle.
+        let por_color = meaning_of(&raw);
+        let no_pliega = matches!(por_color, Some(Meaning::Assignment(CreaseAssignment::Flat)));
+        let mas_fina_que_el_contorno =
+            ancho_contorno.is_some_and(|c| num(node, "stroke-width").is_some_and(|w| w < c));
+        let significado = if dashed(node) && !no_pliega {
             Some(Meaning::Assignment(CreaseAssignment::Valley))
+        } else if por_color == Some(Meaning::Assignment(CreaseAssignment::Border))
+            && mas_fina_que_el_contorno
+        {
+            Some(Meaning::Assignment(CreaseAssignment::Mountain))
         } else {
-            meaning_of(&raw)
+            por_color
         };
         match significado {
             Some(Meaning::Assignment(a)) => {

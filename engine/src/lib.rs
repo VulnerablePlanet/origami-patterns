@@ -6,7 +6,9 @@
 //! confía ciegamente en la salida del modelo de IA.
 
 pub mod analytic;
+pub mod assignment;
 pub mod bar_hinge;
+pub mod border_fold;
 pub mod box_pleating;
 pub mod ccd;
 pub mod collision;
@@ -30,6 +32,7 @@ pub mod packing;
 pub mod physics;
 pub mod planar;
 pub mod projection;
+pub mod proposals;
 pub mod skeleton;
 pub mod tree;
 pub mod validate;

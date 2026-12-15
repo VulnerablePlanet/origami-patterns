@@ -19,8 +19,8 @@
 //! menos los márgenes, y el pie declara el tamaño IMPRESO resultante en
 //! milímetros. Imprimir «al 100 %» (sin ajuste de página) reproduce ese tamaño.
 
-use crate::style::{stroke_for, ExportProfile, Stroke, BASE_WIDTH};
-use editor_core::document::{EditorDocument, ElementKind};
+use crate::style::{stroke_for_element, ExportProfile, Stroke, BASE_WIDTH};
+use editor_core::document::EditorDocument;
 
 /// Puntos PostScript por milímetro: la unidad del PDF es 1/72 de pulgada.
 const MM_TO_PT: f64 = 72.0 / 25.4;
@@ -73,8 +73,43 @@ impl Default for PdfOptions {
     }
 }
 
+/// Grosor base del trazo en el PDF, en milímetros, como TOPE absoluto. El `BASE_WIDTH` compartido
+/// (0.6 % del lado) da ~1.1 mm en una hoja de 180 mm: bien en pantalla y en SVG, pero grueso en
+/// papel, donde un crease pattern se dibuja entre «hairline» y ~0.35 mm. En hojas pequeñas manda
+/// el valor relativo (no engorda); en las grandes, este tope.
+const PDF_BASE_MM: f64 = 0.30;
+
+/// Tope del factor de grosor de la auxiliar en el PDF: una referencia nunca compite con un pliegue.
+const PDF_AUX_MAX_FACTOR: f64 = 0.6;
+
+/// Punteado de la auxiliar en el PDF, en milímetros absolutos `(punto, hueco)`: granular, para que
+/// se note la referencia sin el espaciado ancho del guion relativo. Con remate redondo (`1 J`) el
+/// punto se ve algo mayor y el hueco algo menor que estas cifras.
+const PDF_AUX_DASH_MM: (f64, f64) = (0.5, 0.7);
+
+/// Color, grosor (pt) y guion (pt) de un trazo en el PDF.
+type PdfStroke = ((u8, u8, u8), f64, Option<(f64, f64)>);
+
+/// Grosor (pt) y guiones (pt) con que el PDF pinta un trazo. Es SOLO del PDF: el SVG y el raster
+/// siguen con [`crate::style`] tal cual. `rel_base` es el grosor relativo al papel (pt);
+/// `dash_scale` convierte el guion relativo del estilo a pt.
+fn pdf_stroke(profile: ExportProfile, stroke: Stroke, rel_base: f64, dash_scale: f64) -> PdfStroke {
+    let st = profile.style(stroke);
+    let base = rel_base.min(PDF_BASE_MM * MM_TO_PT);
+    if stroke == Stroke::Auxiliary {
+        let dash = Some((PDF_AUX_DASH_MM.0 * MM_TO_PT, PDF_AUX_DASH_MM.1 * MM_TO_PT));
+        return (st.rgb, base * st.width_factor.min(PDF_AUX_MAX_FACTOR), dash);
+    }
+    let dash = st.dash.map(|(on, off)| (on * dash_scale, off * dash_scale));
+    (st.rgb, base * st.width_factor, dash)
+}
+
 /// Alto reservado al pie, en milímetros. Cero si no hay leyenda.
 const LEGEND_MM: f64 = 18.0;
+
+/// Etiqueta del contenido marcado (`BMC` … `EMC`) que envuelve la leyenda del pie. Es PROPIA de
+/// este proyecto: [`crate::pdf_import`] descarta lo que va dentro, y ningun PDF ajeno la lleva.
+pub(crate) const LEGEND_TAG: &str = "OrigamiPatternsLegend";
 
 /// Formatea un número para el content stream: tres decimales, sin notación
 /// exponencial (que el PDF no admite) y sin `-0`.
@@ -110,7 +145,8 @@ fn text_literal(s: &str) -> Vec<u8> {
 
 /// Acumula los operadores de dibujo de una página.
 struct Content {
-    buf: String,
+    /// Bytes del content stream: el texto va en WinAnsi (Latin-1), NO en UTF-8.
+    buf: Vec<u8>,
     /// Último estilo aplicado, para no repetir operadores de estado.
     last: Option<(u32, u32, u32, String, String)>,
 }
@@ -119,7 +155,12 @@ impl Content {
     fn new() -> Content {
         // `1 J` = extremos redondeados, el mismo remate que usa el lienzo del
         // editor y el export SVG.
-        Content { buf: String::from("1 J\n"), last: None }
+        Content { buf: b"1 J\n".to_vec(), last: None }
+    }
+
+    /// Añade texto ASCII al flujo.
+    fn put(&mut self, s: &str) {
+        self.buf.extend_from_slice(s.as_bytes());
     }
 
     /// Fija color, grosor y guiones si cambiaron respecto al trazo anterior.
@@ -138,12 +179,12 @@ impl Content {
         if self.last.as_ref() == Some(&key) {
             return;
         }
-        self.buf.push_str(&format!("{color}\n{} w\n{dash_op}\n", n(width)));
+        self.put(&format!("{color}\n{} w\n{dash_op}\n", n(width)));
         self.last = Some(key);
     }
 
     fn line(&mut self, x1: f64, y1: f64, x2: f64, y2: f64) {
-        self.buf.push_str(&format!("{} {} m {} {} l S\n", n(x1), n(y1), n(x2), n(y2)));
+        self.put(&format!("{} {} m {} {} l S\n", n(x1), n(y1), n(x2), n(y2)));
     }
 
     /// Polígono cerrado (el contorno del papel).
@@ -151,23 +192,26 @@ impl Content {
         if pts.len() < 2 {
             return;
         }
-        self.buf.push_str(&format!("{} {} m\n", n(pts[0].0), n(pts[0].1)));
+        self.put(&format!("{} {} m\n", n(pts[0].0), n(pts[0].1)));
         for p in &pts[1..] {
-            self.buf.push_str(&format!("{} {} l\n", n(p.0), n(p.1)));
+            self.put(&format!("{} {} l\n", n(p.0), n(p.1)));
         }
         // `h` cierra el contorno, `S` lo traza.
-        self.buf.push_str("h S\n");
+        self.put("h S\n");
     }
 
     fn text(&mut self, x: f64, y: f64, size: f64, gray: f64, s: &str) {
-        let lit = String::from_utf8_lossy(&text_literal(s)).into_owned();
-        self.buf.push_str(&format!(
-            "BT {g} {g} {g} rg /F1 {sz} Tf {x} {y} Td {lit} Tj ET\n",
+        // El literal se copia como BYTES: pasarlo por `String` lo rompería (un 0xB7 suelto no
+        // es UTF-8 y salía como U+FFFD).
+        self.put(&format!(
+            "BT {g} {g} {g} rg /F1 {sz} Tf {x} {y} Td ",
             g = n(gray),
             sz = n(size),
             x = n(x),
             y = n(y)
         ));
+        self.buf.extend_from_slice(&text_literal(s));
+        self.put(" Tj ET\n");
         // El estado de trazo no cambia con el texto, pero el de relleno sí;
         // no se cachea porque solo el pie usa relleno.
     }
@@ -208,8 +252,8 @@ pub fn to_pdf(document: &EditorDocument, options: &PdfOptions) -> Vec<u8> {
 
     // ---- Contorno del papel ----
     let outline: Vec<(f64, f64)> = document.paper_outline().iter().map(|p| map(*p)).collect();
-    let border = options.profile.style(Stroke::Border);
-    c.set_style(border.rgb, base_w * border.width_factor, None);
+    let (rgb, w, _) = pdf_stroke(options.profile, Stroke::Border, base_w, paper * s);
+    c.set_style(rgb, w, None);
     c.polygon(&outline);
 
     // ---- Elementos visibles ----
@@ -221,22 +265,18 @@ pub fn to_pdf(document: &EditorDocument, options: &PdfOptions) -> Vec<u8> {
     let order = [Stroke::Auxiliary, Stroke::Border, Stroke::Valley, Stroke::Mountain];
     let mut counts = (0usize, 0usize);
     for target in order {
-        let st = options.profile.style(target);
         let mut started = false;
         for e in document.elements() {
             if !document.element_visible(e) {
                 continue;
             }
-            let stroke = match e.kind {
-                ElementKind::Crease { assignment, .. } => stroke_for(assignment),
-                ElementKind::Reference { .. } => Stroke::Auxiliary,
-            };
+            let stroke = stroke_for_element(e);
             if stroke != target {
                 continue;
             }
             if !started {
-                let dash = st.dash.map(|(on, off)| (on * paper * s, off * paper * s));
-                c.set_style(st.rgb, base_w * st.width_factor, dash);
+                let (rgb, w, dash) = pdf_stroke(options.profile, target, base_w, paper * s);
+                c.set_style(rgb, w, dash);
                 started = true;
             }
             match target {
@@ -251,8 +291,15 @@ pub fn to_pdf(document: &EditorDocument, options: &PdfOptions) -> Vec<u8> {
     }
 
     // ---- Pie: leyenda y escala ----
+    //
+    // Va dentro de una secuencia de CONTENIDO MARCADO con una etiqueta propia: no se ve (un
+    // visor la ignora) y le dice al import que sus muestras de trazo NO son pliegues. Sin ella,
+    // el PDF propio reimportado leia las muestras como pliegues y, al quedar fuera del papel,
+    // hacian descartar el contorno —y con el, la montana negra del perfil de Impresion—.
     if options.legend {
+        c.put(&format!("/{LEGEND_TAG} BMC\n"));
         draw_legend(&mut c, options, margin, page_w, draw_w, draw_h, s, counts);
+        c.put("EMC\n");
     }
 
     assemble(page_w, page_h, &c.buf)
@@ -275,10 +322,9 @@ fn draw_legend(
     let sample = 9.0 * MM_TO_PT;
     let gap = 34.0 * MM_TO_PT;
     let font = 7.5;
-    let w = 0.9;
 
     let entries: [(Stroke, &str); 4] = [
-        (Stroke::Mountain, "montana"),
+        (Stroke::Mountain, "montaña"),
         (Stroke::Valley, "valle"),
         (Stroke::Border, "borde / corte"),
         (Stroke::Auxiliary, "referencia"),
@@ -287,11 +333,11 @@ fn draw_legend(
     let total = gap * entries.len() as f64;
     let mut x = ((page_w - total) / 2.0).max(margin);
     for (stroke, label) in entries {
-        let st = options.profile.style(stroke);
-        // El guion se dibuja a una escala legible en la muestra, no a la del
-        // papel: en un tramo de 9 mm el patrón real sería un punto.
-        let dash = st.dash.map(|(on, off)| (on * 90.0, off * 90.0));
-        c.set_style(st.rgb, w * st.width_factor, dash);
+        // Mismos grosores finos que el dibujo (tope absoluto). El guion relativo se dibuja a una
+        // escala legible, no a la del papel: en un tramo de 9 mm el patrón real sería un punto;
+        // el punteado de la auxiliar es absoluto y sale idéntico.
+        let (rgb, w, dash) = pdf_stroke(options.profile, stroke, f64::MAX, 90.0);
+        c.set_style(rgb, w, dash);
         c.line(x, base_y, x + sample, base_y);
         c.text(x + sample + 3.0, base_y - 2.2, font, 0.2, label);
         x += gap;
@@ -302,7 +348,7 @@ fn draw_legend(
     let mm_h = draw_h / MM_TO_PT;
     let _ = scale;
     let caption = format!(
-        "Papel impreso: {:.1} x {:.1} mm  ·  {} montana / {} valle  ·  perfil {}  ·  imprimir al 100 % (sin ajuste de pagina)",
+        "Papel impreso: {:.1} x {:.1} mm  ·  {} montaña / {} valle  ·  perfil {}  ·  imprimir al 100 % (sin ajuste de página)",
         mm_w,
         mm_h,
         counts.0,
@@ -313,8 +359,7 @@ fn draw_legend(
 }
 
 /// Ensambla los objetos, la tabla xref y el tráiler.
-fn assemble(page_w: f64, page_h: f64, content: &str) -> Vec<u8> {
-    let content = content.as_bytes();
+fn assemble(page_w: f64, page_h: f64, content: &[u8]) -> Vec<u8> {
     let objects: [Vec<u8>; 5] = [
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
@@ -443,15 +488,15 @@ mod tests {
     #[test]
     fn content_stream_length_is_exact() {
         let bytes = to_pdf(&doc(), &PdfOptions::default());
-        let s = String::from_utf8_lossy(&bytes);
-        let decl: usize = s
-            .split("<< /Length ")
-            .nth(1)
-            .and_then(|t| t.split(' ').next())
-            .and_then(|t| t.parse().ok())
-            .expect("/Length");
-        let start = s.find("stream\n").expect("stream") + "stream\n".len();
-        let end = s.find("\nendstream").expect("endstream");
+        // Sobre BYTES: el stream lleva Latin-1 y `from_utf8_lossy` lo ensancharía.
+        let find = |needle: &[u8]| {
+            bytes.windows(needle.len()).position(|w| w == needle).expect("marcador")
+        };
+        let at = find(b"<< /Length ") + "<< /Length ".len();
+        let digits: Vec<u8> = bytes[at..].iter().copied().take_while(u8::is_ascii_digit).collect();
+        let decl: usize = std::str::from_utf8(&digits).expect("ascii").parse().expect("/Length");
+        let start = find(b"stream\n") + "stream\n".len();
+        let end = find(b"\nendstream");
         assert_eq!(end - start, decl, "/Length no coincide con el stream real");
     }
 
@@ -506,13 +551,12 @@ mod tests {
     #[test]
     fn the_legend_declares_the_printed_size_and_the_fold_counts() {
         let bytes = to_pdf(&doc(), &PdfOptions::default());
-        let s = String::from_utf8_lossy(&bytes);
-        assert!(s.contains("Papel impreso:"), "falta el tamano impreso");
-        assert!(s.contains("mm"), "el tamano va en milimetros");
-        assert!(s.contains("1 montana / 1 valle"), "recuento de pliegues");
-        assert!(s.contains("100 %"), "aviso de imprimir sin ajuste de pagina");
-        for etiqueta in ["montana", "valle", "borde / corte", "referencia"] {
-            assert!(s.contains(etiqueta), "falta la etiqueta {etiqueta} en la leyenda");
+        assert!(has_bytes(&bytes, b"Papel impreso:"), "falta el tamano impreso");
+        assert!(has_bytes(&bytes, b"mm"), "el tamano va en milimetros");
+        assert!(has_bytes(&bytes, b"1 monta\xF1a / 1 valle"), "recuento de pliegues");
+        assert!(has_bytes(&bytes, b"100 %"), "aviso de imprimir sin ajuste de pagina");
+        for etiqueta in [&b"monta\xF1a"[..], b"valle", b"borde / corte", b"referencia"] {
+            assert!(has_bytes(&bytes, etiqueta), "falta la etiqueta {etiqueta:?} en la leyenda");
         }
     }
 
@@ -557,8 +601,11 @@ mod tests {
         d.add_crease((0.0, 2.0), (2.0, 0.0), SegmentAssignment::Valley).unwrap().unwrap();
         d.set_layer_visible(hidden, false).unwrap();
 
-        let s = String::from_utf8_lossy(&to_pdf(&d, &PdfOptions::default())).into_owned();
-        assert!(s.contains("1 montana / 0 valle"), "la capa oculta no se cuenta ni se dibuja");
+        let bytes = to_pdf(&d, &PdfOptions::default());
+        assert!(
+            has_bytes(&bytes, b"1 monta\xF1a / 0 valle"),
+            "la capa oculta no se cuenta ni se dibuja"
+        );
     }
 
     /// GARANTIZA que el texto del pie no rompe el PDF cuando lleva parentesis o
@@ -583,5 +630,145 @@ mod tests {
         .into_owned();
         assert!(a4.contains("/MediaBox [0 0 595.276 841.890]"), "A4 en puntos");
         assert!(letter.contains("/MediaBox [0 0 612.000 792.000]"), "Letter en puntos");
+    }
+
+    /// ¿Aparece `needle` en los BYTES del archivo? (nunca por `from_utf8_lossy`.)
+    fn has_bytes(hay: &[u8], needle: &[u8]) -> bool {
+        hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// GARANTIZA que el pie sale en WinAnsi: el punto medio es el byte 0xB7 y NO la
+    /// sustitucion U+FFFD (`EF BF BD`) que dejaba el paso por `from_utf8_lossy`.
+    #[test]
+    fn legend_middle_dot_is_the_latin1_byte() {
+        let bytes = to_pdf(&doc(), &PdfOptions::default());
+        assert!(has_bytes(&bytes, &[0xB7]), "falta el byte 0xB7 del punto medio");
+        assert!(!has_bytes(&bytes, &[0xEF, 0xBF, 0xBD]), "quedo un U+FFFD en el PDF");
+    }
+
+    /// GARANTIZA que las letras acentuadas del pie salen como su byte Latin-1.
+    #[test]
+    fn legend_accents_are_latin1_bytes() {
+        let bytes = to_pdf(&doc(), &PdfOptions::default());
+        assert!(has_bytes(&bytes, b"monta\xF1a"), "montana con enie 0xF1");
+        assert!(has_bytes(&bytes, b"p\xE1gina"), "pagina con a acentuada 0xE1");
+    }
+
+    /// GARANTIZA que lo que ya era ASCII sale igual que antes.
+    #[test]
+    fn ascii_legend_text_is_unchanged() {
+        let bytes = to_pdf(&doc(), &PdfOptions::default());
+        assert!(has_bytes(&bytes, b"Papel impreso: "), "el tamano impreso sigue en ASCII");
+        assert!(has_bytes(&bytes, b"(valle) Tj"), "la etiqueta ASCII no cambia");
+    }
+    /// Bloques `(color, grosor_pt, guion)` que el content stream fija, en orden.
+    fn estilos(bytes: &[u8]) -> Vec<(String, f64, String)> {
+        let s = String::from_utf8_lossy(bytes).into_owned();
+        let l: Vec<&str> = s.lines().collect();
+        let mut out = Vec::new();
+        for i in 0..l.len().saturating_sub(2) {
+            if l[i].ends_with(" RG") && l[i + 1].ends_with(" w") && l[i + 2].ends_with(" d") {
+                let w = l[i + 1].trim_end_matches(" w").parse().unwrap();
+                out.push((l[i].to_string(), w, l[i + 2].to_string()));
+            }
+        }
+        out
+    }
+
+    /// Guion `[on off] 0 d` en milimetros; `None` si es continuo.
+    fn guion_mm(d: &str) -> Option<(f64, f64)> {
+        let inner = d.trim().strip_prefix('[')?.split(']').next()?;
+        let v: Vec<f64> = inner.split_whitespace().filter_map(|t| t.parse().ok()).collect();
+        (v.len() == 2).then(|| (v[0] / MM_TO_PT, v[1] / MM_TO_PT))
+    }
+
+    /// GARANTIZA trazos FINOS en el PDF (QA manual: «lineas muy gruesas»): en una hoja de
+    /// 180 mm ningun pliegue pasa de 0.4 mm, ni el borde de 0.5 mm, en los dos perfiles.
+    #[test]
+    fn pdf_strokes_are_thin_on_a_180mm_sheet() {
+        for profile in [ExportProfile::Color, ExportProfile::Print] {
+            let opts = PdfOptions { profile, ..PdfOptions::default() };
+            let bloques = estilos(&to_pdf(&doc(), &opts));
+            assert!(bloques.len() >= 4, "{profile:?}: faltan bloques de estilo");
+            for (rgb, w, _) in &bloques {
+                let mm = w / MM_TO_PT;
+                assert!(mm <= 0.5 + 1e-3, "{profile:?} {rgb}: {mm:.3} mm es demasiado grueso");
+            }
+            // El primer bloque es el contorno; todos los demas son pliegues/auxiliares.
+            for (rgb, w, _) in bloques.iter().skip(1).filter(|b| b.1 > 0.0) {
+                let mm = w / MM_TO_PT;
+                let es_borde = rgb.starts_with("0.000 0.000 0.000")
+                    && profile == ExportProfile::Print
+                    && mm > 0.4;
+                if !es_borde {
+                    assert!(mm <= 0.4 + 1e-3, "{profile:?} {rgb}: pliegue de {mm:.3} mm > 0.4");
+                }
+            }
+        }
+    }
+
+    /// GARANTIZA que la auxiliar (gris) es GRANULAR en los dos perfiles: puntos de <= 0.6 mm
+    /// con huecos de <= 0.8 mm, y mas fina que un pliegue real.
+    #[test]
+    fn auxiliary_is_a_fine_granular_dotted_line_in_both_profiles() {
+        for (profile, gris) in [
+            (ExportProfile::Color, "0.451 0.549 0.620 RG"),
+            (ExportProfile::Print, "0.690 0.690 0.690 RG"),
+        ] {
+            let opts = PdfOptions { profile, ..PdfOptions::default() };
+            let bloques = estilos(&to_pdf(&doc(), &opts));
+            let aux: Vec<_> = bloques.iter().filter(|b| b.0 == gris).collect();
+            assert!(!aux.is_empty(), "{profile:?}: no hay trazo auxiliar");
+            for (_, w, d) in aux {
+                let (on, off) = guion_mm(d).expect("la auxiliar es discontinua");
+                assert!(on <= 0.6 + 1e-3 && on > 0.0, "{profile:?}: trazo {on:.3} mm");
+                assert!(off <= 0.8 + 1e-3 && off > 0.0, "{profile:?}: hueco {off:.3} mm");
+                assert!(
+                    w / MM_TO_PT <= 0.2 + 1e-3,
+                    "{profile:?}: auxiliar de {:.3} mm",
+                    w / MM_TO_PT
+                );
+            }
+        }
+    }
+
+    /// GARANTIZA que en Impresion el valle sigue distinguiendose de la auxiliar a simple vista.
+    #[test]
+    fn print_valley_dash_stays_distinguishable_from_the_dotted_auxiliary() {
+        let bloques = estilos(&to_pdf(&doc(), &PdfOptions::default()));
+        let valle = bloques
+            .iter()
+            .filter(|b| b.0.starts_with("0.000 0.000 0.000"))
+            .filter_map(|b| guion_mm(&b.2))
+            .next()
+            .expect("valle discontinuo");
+        let aux = bloques
+            .iter()
+            .find(|b| b.0 == "0.690 0.690 0.690 RG")
+            .and_then(|b| guion_mm(&b.2))
+            .expect("auxiliar");
+        assert!(valle.0 >= aux.0 * 5.0, "valle {valle:?} vs auxiliar {aux:?}");
+    }
+
+    /// GARANTIZA que la leyenda usa los MISMOS trazos finos que el dibujo: su muestra de
+    /// referencia es un punteado granular, no el guion grueso de antes.
+    #[test]
+    fn legend_samples_use_the_same_fine_styles() {
+        let opts = PdfOptions { profile: ExportProfile::Color, ..PdfOptions::default() };
+        let con = estilos(&to_pdf(&doc(), &opts));
+        let sin = estilos(&to_pdf(&doc(), &PdfOptions { legend: false, ..opts }));
+        let leyenda = &con[sin.len()..];
+        // La primera muestra (montana) repite el estilo del ultimo trazo y no se re-emite.
+        assert!(leyenda.len() >= 3, "muestras de valle, borde y referencia");
+        let mut vio_aux = false;
+        for (rgb, w, d) in leyenda {
+            assert!(w / MM_TO_PT <= 0.4 + 1e-3, "muestra {rgb} gruesa");
+            if rgb == "0.451 0.549 0.620 RG" {
+                let (on, off) = guion_mm(d).expect("punteado");
+                assert!(on <= 0.6 + 1e-3 && off <= 0.8 + 1e-3, "muestra auxiliar {on} {off}");
+                vio_aux = true;
+            }
+        }
+        assert!(vio_aux, "la leyenda muestra la referencia punteada");
     }
 }

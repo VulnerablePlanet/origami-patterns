@@ -22,6 +22,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::time::Instant;
 
+#[path = "../../editor-core/tests/support/miura_mal_asignado.rs"]
+mod miura_support;
+use miura_support::miura_mal_asignado;
+
 fn cp_of(
     doc: Result<editor_core::document::EditorDocument, generators::GeneratorError>,
     what: &str,
@@ -237,7 +241,8 @@ fn la_deformacion_de_barra_de_la_figura_es_la_del_modelo_de_la_fisica() {
 #[test]
 fn el_miura_mal_asignado_no_da_figura() {
     // beta = 1.2 es Unsatisfiable en F1: nunca se inventa una figura.
-    let cp = cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2");
+    let cp =
+        miura_mal_asignado(cp_of(generators::miura(4, 4, 1.2, 0.8, 1.0), "miura beta 1.2"), 1.0);
     assert!(figure_of(&cp).is_err());
 }
 

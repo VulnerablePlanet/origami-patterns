@@ -230,10 +230,12 @@ fn un_arrastre_junto_al_arranque_no_deja_colgada_la_apertura_del_siguiente() {
 
     let state = app.world().resource::<ProjectsScreenRes>();
     assert!(state.open_after_import.is_some(), "el lote de ARRANQUE de un archivo se abre");
+    // El aviso de a.fold ya lo retiro la importacion siguiente (E.1: solo vive el ultimo
+    // lote); el resumen que viaja con la apertura dice a CUAL de los dos se abre.
     assert!(
-        state.notices().iter().any(|n| n.text.contains("copia de «a.fold»")),
+        state.report_after_open.as_ref().is_some_and(|(_, t)| t.contains("copia de «a.fold»")),
         "se abre el de arranque (a.fold), no el arrastre: {:?}",
-        state.notices()
+        state.report_after_open
     );
     assert!(
         !state.notices().iter().any(|n| n.text.contains("copia de «b.fold»")),

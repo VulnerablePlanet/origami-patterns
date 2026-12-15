@@ -13,8 +13,8 @@
 //! y las diagonales, que es casi todo el patrón. `tiny-skia` es Rust puro (no
 //! enlaza C), condición innegociable porque el cliente compila a WASM.
 
-use crate::style::{stroke_for, ExportProfile, Stroke, BASE_WIDTH};
-use editor_core::document::{EditorDocument, ElementKind};
+use crate::style::{stroke_for_element, ExportProfile, Stroke, BASE_WIDTH};
+use editor_core::document::EditorDocument;
 use tiny_skia::{
     Color, LineCap, Paint, PathBuilder, Pixmap, Stroke as SkStroke, StrokeDash, Transform,
 };
@@ -188,10 +188,7 @@ pub fn to_png(document: &EditorDocument, options: &RasterOptions) -> Result<Vec<
             if !document.element_visible(e) {
                 continue;
             }
-            let stroke = match e.kind {
-                ElementKind::Crease { assignment, .. } => stroke_for(assignment),
-                ElementKind::Reference { .. } => Stroke::Auxiliary,
-            };
+            let stroke = stroke_for_element(e);
             if stroke != target {
                 continue;
             }

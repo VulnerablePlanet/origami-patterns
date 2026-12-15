@@ -100,8 +100,10 @@ pub fn durability_footer(
                 ui.separator();
             }
             ui.horizontal_wrapped(|ui| {
-                let text = egui::RichText::new(footer.text).small();
-                ui.label(if footer.warning { text.color(WARNING_FILL) } else { text.weak() });
+                if let Some(text) = footer.text {
+                    let text = egui::RichText::new(text).small();
+                    ui.label(if footer.warning { text.color(WARNING_FILL) } else { text.weak() });
+                }
                 let running = projects.export_all_running();
                 let button = egui::Button::new("Exportar todo");
                 if ui.add_enabled(footer.can_export_all && !running, button).clicked() {

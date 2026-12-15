@@ -26,3 +26,7 @@ serde = { version = "1", features = ["derive"] }
 # documento, NO física del plegado — el principio del repo se respeta: el
 # editor no reimplementa el plegado, solo resuelve su propio boceto).
 nalgebra = "0.33"
+
+[dev-dependencies]
+# Tests de persistencia del documento (6.1): JSON antiguo abre igual, el valor por defecto no se escribe.
+serde_json = "1"
