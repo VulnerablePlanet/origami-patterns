@@ -107,3 +107,39 @@ fn el_readme_abre_con_el_logo() {
     let primeras: String = readme.lines().take(8).collect::<Vec<_>>().join("\n");
     assert!(primeras.contains("packaging/icons/logo.png"), "README sin logo arriba: {primeras}");
 }
+
+/// Alfa de un pixel (x, y) del PNG RGBA de 8 bits `rel`.
+fn alfa(rel: &str, x: usize, y: usize) -> u8 {
+    let px = crate::window_icon::decode_icon(&bytes(rel)).expect("PNG RGBA de 8 bits");
+    px.rgba[(y * px.width as usize + x) * 4 + 3]
+}
+
+#[test]
+fn el_maestro_es_una_baldosa_de_esquinas_redondeadas_y_centro_opaco() {
+    // La grulla es marfil: sin la baldosa de color desapareceria sobre fondos claros.
+    for (x, y) in [(0, 0), (1023, 0), (0, 1023), (1023, 1023)] {
+        assert_eq!(alfa("packaging/icons/logo.png", x, y), 0, "esquina ({x},{y}) transparente");
+    }
+    for (x, y) in [(512, 512), (512, 2), (2, 512), (512, 1021), (1021, 512)] {
+        assert_eq!(alfa("packaging/icons/logo.png", x, y), 255, "({x},{y}) opaco");
+    }
+}
+
+#[test]
+fn el_icono_del_appimage_conserva_la_baldosa() {
+    assert_eq!(alfa("packaging/icons/icon.png", 0, 0), 0);
+    assert_eq!(alfa("packaging/icons/icon.png", 128, 128), 255);
+}
+
+#[test]
+fn el_repositorio_no_nombra_la_ruta_personal_del_original() {
+    for rel in
+        ["packaging/icons/make-icons.py", "README.md", "client/build.rs", "client/Cargo.toml"]
+    {
+        let t = read(rel);
+        assert!(
+            !t.contains("OneDrive") && !t.contains("Users\\sergi"),
+            "`{rel}` nombra una ruta personal"
+        );
+    }
+}
