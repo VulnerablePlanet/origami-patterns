@@ -502,3 +502,129 @@ pub(super) fn contact_stacked() -> bool {
     static V: OnceLock<bool> = OnceLock::new();
     *V.get_or_init(|| std::env::var("SPIKE_CONTACTO_MODO").is_ok_and(|v| v == "apilados"))
 }
+
+// ---------------------------------------------------------------- prueba: rescate ORDENADO
+
+/// `SPIKE_ORDEN`: clave del orden del muelle del RESCATE (`prof`, `profinv`, `prec`). Sin ella, el
+/// rescate es M tal cual (todos los pliegues a su hito a la vez).
+pub(super) fn order_key() -> Option<&'static str> {
+    static V: OnceLock<Option<String>> = OnceLock::new();
+    V.get_or_init(|| std::env::var("SPIKE_ORDEN").ok().filter(|v| !v.is_empty())).as_deref()
+}
+
+/// `SPIKE_ORDEN_PASOS`: subobjetivos del rescate ordenado antes del muelle (4 por defecto).
+pub(super) fn order_steps() -> usize {
+    static V: OnceLock<Option<f64>> = OnceLock::new();
+    V.get_or_init(|| opt_num("SPIKE_ORDEN_PASOS")).map_or(4, |v| (v as usize).max(1))
+}
+
+/// `SPIKE_ORDEN_ANCHO`: ancho de la ventana de cada pliegue (fracción de `t`). Estrecho (0,02) =
+/// grupos que se abren uno tras otro; ancho (0,5) = rampa que se solapa.
+pub(super) fn order_width() -> f64 {
+    static V: OnceLock<Option<f64>> = OnceLock::new();
+    V.get_or_init(|| opt_num("SPIKE_ORDEN_ANCHO")).unwrap_or(0.02).clamp(1e-3, 1.0)
+}
+
+/// `SPIKE_ORDEN_ITERS`: iteraciones de cada subobjetivo (las del escalón del muelle por defecto).
+pub(super) fn order_iters() -> Option<usize> {
+    static V: OnceLock<Option<f64>> = OnceLock::new();
+    V.get_or_init(|| opt_num("SPIKE_ORDEN_ITERS")).map(|v| v as usize)
+}
+
+/// Ventanas `(t0, t1)` del rescate ordenado. Solo se ordenan los pliegues que SE MUEVEN en la
+/// etapa (su bisagra cambia más de 0,1 rad entre los dos hitos); los demás llevan `[0, 1]` (su
+/// objetivo no cambia). Rango por valor de la clave (empates juntos), 1 = se abre el PRIMERO en la
+/// marcha (de la figura al hito de partida), es decir, se cierra el ÚLTIMO al reproducir.
+/// * `prof`: la capa exterior (profundidad menor en la figura) se abre la primera, como el
+///   calendario (b) que plegó GM16.
+/// * `profinv`: al revés (control).
+/// * `prec`: niveles de precedencia de los vértices de grado 4 con los ciclos rotos (`precedence`):
+///   el nivel 0 se dobla antes al reproducir, así que se abre el último.
+pub(super) fn order_windows(
+    m: &Model,
+    cp: &CreasePattern,
+    asg: &[CreaseAssignment],
+    key: &str,
+    width: f64,
+) -> Option<Vec<[f64; 2]>> {
+    let nc = cp.creases.len();
+    let mut moving = vec![false; nc];
+    for h in &m.mesh.hinges {
+        if let HKind::Crease(c) = h.kind {
+            if c < nc && (h.theta_fig - h.theta_lo).abs() > 0.1 {
+                moving[c] = true;
+            }
+        }
+    }
+    let raw: Vec<Option<f64>> = match key {
+        "prof" | "profinv" => depths(m, nc),
+        "prec" => precedence(cp, asg).level.into_iter().map(|l| l.map(|l| l as f64)).collect(),
+        _ => return None,
+    };
+    // `prof`: profundidad MENOR = se abre antes (rango alto)
+    let flip = key == "prof";
+    let val: Vec<Option<f64>> =
+        (0..nc).map(|c| if moving[c] { raw.get(c).copied().flatten() } else { None }).collect();
+    let mut vals: Vec<f64> = val.iter().flatten().copied().collect();
+    if vals.is_empty() {
+        return None;
+    }
+    vals.sort_by(f64::total_cmp);
+    let n = vals.len().max(2) as f64;
+    let rank = |v: f64| vals.partition_point(|&x| x < v) as f64 / (n - 1.0);
+    Some(
+        (0..nc)
+            .map(|c| match val[c] {
+                None => [0.0, 1.0],
+                Some(v) => {
+                    let r = rank(v).clamp(0.0, 1.0);
+                    let r = if flip { 1.0 - r } else { r };
+                    let a = r * (1.0 - width);
+                    [a, a + width]
+                }
+            })
+            .collect(),
+    )
+}
+
+/// `SPIKE_ORDEN_MODO`: `sub` (subobjetivos de ángulo sin muelle, por defecto) o `ancla` (el muelle
+/// hacia el hito con la rigidez de cada nodo RETRASADA según el orden de sus pliegues).
+pub(super) fn order_mode() -> &'static str {
+    static V: OnceLock<String> = OnceLock::new();
+    V.get_or_init(|| std::env::var("SPIKE_ORDEN_MODO").unwrap_or_else(|_| "sub".into()))
+}
+
+/// `SPIKE_ORDEN_RETRASO`: escalones del muelle (×√10 cada uno) que espera el nodo que se abre el
+/// ÚLTIMO respecto del que se abre el primero (6 por defecto = un factor 1 000 de rigidez).
+pub(super) fn order_lag() -> f64 {
+    static V: OnceLock<Option<f64>> = OnceLock::new();
+    V.get_or_init(|| opt_num("SPIKE_ORDEN_RETRASO")).unwrap_or(6.0).max(0.0)
+}
+
+/// Retraso (en escalones del muelle) de cada nodo: `lag·(1 − r)`, con `r` el mayor rango de los
+/// pliegues que se mueven en las bisagras que lo tocan (1 = se abre el primero). Un nodo que no
+/// toca ningún pliegue que se mueva lleva el retraso medio.
+pub(super) fn node_lags(m: &Model, w: &[[f64; 2]], lag: f64) -> Vec<f64> {
+    let mut r = vec![f64::NAN; m.mesh.paper.len()];
+    for h in &m.mesh.hinges {
+        let HKind::Crease(c) = h.kind else { continue };
+        let Some(win) = w.get(c) else { continue };
+        let width = win[1] - win[0];
+        if width >= 1.0 || (h.theta_fig - h.theta_lo).abs() <= 0.1 {
+            continue;
+        }
+        let rc = (win[0] / (1.0 - width)).clamp(0.0, 1.0);
+        for v in [h.a, h.b, h.c, h.d] {
+            if r[v].is_nan() || rc > r[v] {
+                r[v] = rc;
+            }
+        }
+    }
+    r.into_iter().map(|r| lag * (1.0 - if r.is_nan() { 0.5 } else { r })).collect()
+}
+
+/// Rigidez del muelle de un nodo con retraso `lag` en el escalón `level` (la de `approach_k`
+/// llevada a escalones reales y con el mismo techo, 1e2).
+pub(super) fn lagged_k(level: f64, lag: f64) -> f64 {
+    1e-8 * 10f64.powf((level - lag).min(20.0) / 2.0)
+}

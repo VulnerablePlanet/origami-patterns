@@ -283,6 +283,12 @@ struct StageJob {
     approx: Option<FailInfo>,
     /// SPIKE: la etapa ya se intenta con el muelle desde el principio (rescate).
     sprung: bool,
+    /// SPIKE `rescate-ordenado`: ventanas por pliegue del rescate y subobjetivo en curso `(j, n)`.
+    order_sched: Option<Vec<[f64; 2]>>,
+    order: Option<(usize, usize)>,
+    /// SPIKE `rescate-ordenado`, modo `ancla`: retraso de cada nodo y escalones extra del muelle.
+    order_lag: Option<Vec<f64>>,
+    extra_levels: usize,
     /// SPIKE: los fotogramas medidos son los de la interpolación geométrica.
     geo: bool,
     /// El tramo aproximado salió por la variante de caras rígidas.
@@ -320,6 +326,10 @@ impl StageJob {
             forced: false,
             approx: None,
             sprung: false,
+            order_sched: None,
+            order: None,
+            order_lag: None,
+            extra_levels: 0,
             geo: false,
             by_face: false,
             guided: false,
@@ -580,6 +590,11 @@ impl StageJob {
                 model.p.dtmin *= w;
             }
         }
+        if self.sprung {
+            self.order_sched = spike::order_key().and_then(|k| {
+                spike::order_windows(&model, &env.ctx.cp, &hi.assignment, k, spike::order_width())
+            });
+        }
         let sky = Skyline::new(mesh.paper.len(), &model.adjacency());
         let step_cost = 1 + sky.flops() / UNIT_FLOPS;
         let cur: Vec<f64> = mesh
@@ -680,7 +695,7 @@ impl StageJob {
 
     /// Un paso de la marcha de `s = 1` a `s = 0`.
     /// SPIKE: deja la marcha y lleva el papel al hito con el muelle del acercamiento.
-    fn spring(&self, u: &mut Unfold, off: f64, tau: f64) {
+    fn spring(&mut self, u: &mut Unfold, off: f64, tau: f64) {
         let lo = u.mesh.lo.as_ref().expect("malla de etapa");
         let Some((rot, tr)) = measure::kabsch(lo, &u.x) else { return };
         let anchor: Vec<V3> = lo.iter().map(|p| rot * p + tr).collect();
@@ -704,6 +719,36 @@ impl StageJob {
         }
         u.relax = None;
         u.t = 0.0;
+        if self.sprung && spike::order_mode() == "ancla" {
+            if let Some(w) = self.order_sched.as_ref() {
+                // MUELLE GRADUADO: los nodos de los pliegues que se abren antes reciben el muelle
+                // antes; el último, `lag` escalones más tarde (y se añaden esos escalones)
+                let lag = spike::node_lags(&u.model, w, spike::order_lag());
+                let max = lag.iter().copied().fold(0.0, f64::max);
+                self.extra_levels = max.ceil() as usize;
+                u.model.anchor_w =
+                    Some(lag.iter().map(|&l| spike::lagged_k(from as f64, l)).collect());
+                self.event("orden", &format!(r#","modo":"ancla","retraso_max":{max:.2}"#));
+                self.order_lag = Some(lag);
+            }
+        }
+        if self.sprung && spike::order_mode() == "sub" {
+            if let Some(w) = self.order_sched.clone() {
+                // RESCATE ORDENADO: primero `n` subobjetivos SIN muelle (los pliegues se abren
+                // por grupos, en el orden de sus ventanas); después, el muelle de M desde `from`
+                let n = spike::order_steps();
+                u.model.sched = Some(w);
+                u.model.anchor = None;
+                if let Some(it) = spike::order_iters() {
+                    u.model.p.iters = it;
+                }
+                self.order = Some((0, n));
+                let t = 1.0 - 1.0 / n as f64;
+                self.event("orden", &format!(r#","paso":0,"n":{n},"t":{t:.4}"#));
+                u.polish = Some((Relax::start(&u.model, u.x.clone(), u.cur.clone(), t), 0));
+                return;
+            }
+        }
         u.polish = Some((Relax::start(&u.model, u.x.clone(), u.cur.clone(), 0.0), 0));
     }
 
@@ -851,6 +896,37 @@ impl StageJob {
                 return cost;
             }
             u.ending_path.append(&mut r.path);
+            if let Some((j, n)) = self.order {
+                let lo = u.mesh.lo.as_ref().expect("malla de etapa");
+                self.event(
+                    "orden_fin",
+                    &format!(
+                        r#","paso":{j},"lm":{},"off":{:.5},"strain":{:.5},"camino":{}"#,
+                        u.stats.lm_steps,
+                        measure::rms_aligned(&r.x, lo),
+                        strain_motion_p99(&u.mesh, &r.x, 0.0, u.model.p.power, 1e-3),
+                        u.ending_path.len()
+                    ),
+                );
+                if j + 1 < n {
+                    let t = (1.0 - (j + 2) as f64 / n as f64).max(0.0);
+                    self.order = Some((j + 1, n));
+                    u.polish = Some((Relax::start(&u.model, r.x.clone(), r.cur.clone(), t), extra));
+                } else {
+                    // los subobjetivos acabaron: el muelle de M hacia el hito, desde `level`
+                    self.order = None;
+                    let anchor: Vec<V3> = match measure::kabsch(lo, &r.x) {
+                        Some((rot, tr)) => lo.iter().map(|p| rot * p + tr).collect(),
+                        None => lo.clone(),
+                    };
+                    u.model.anchor = Some((anchor, approach_k(level)));
+                    u.model.p.iters = spike::spring_iters().unwrap_or(APPROACH_ITERS);
+                    u.polish =
+                        Some((Relax::start(&u.model, r.x.clone(), r.cur.clone(), 0.0), extra));
+                }
+                self.state = JobState::Unfold(u);
+                return cost;
+            }
             if spike::logging() {
                 let lo = u.mesh.lo.as_ref().expect("malla de etapa");
                 self.event(
@@ -865,9 +941,13 @@ impl StageJob {
                 );
             }
             let next = level + if self.sprung { spike::spring_step() } else { 1 };
-            if next < APPROACH_LEVELS {
+            if next < APPROACH_LEVELS + self.extra_levels {
                 if let Some((_, k)) = u.model.anchor.as_mut() {
-                    *k = approach_k(next);
+                    *k = approach_k(next.min(APPROACH_LEVELS - 1));
+                }
+                if let Some(lag) = &self.order_lag {
+                    u.model.anchor_w =
+                        Some(lag.iter().map(|&l| spike::lagged_k(next as f64, l)).collect());
                 }
                 u.approach = Some(next);
                 let r2 = Relax::start(&u.model, r.x.clone(), r.cur.clone(), 0.0);
@@ -876,6 +956,7 @@ impl StageJob {
                 // se suelta el muelle: los ángulos se leen en la rama del hito (un pliegue
                 // plano a ±π no tiene vuelta definida) y se afina sin muelle
                 u.model.anchor = None;
+                u.model.anchor_w = None;
                 u.approach = None;
                 if let Some(c) = u.model.contact.take() {
                     self.event(

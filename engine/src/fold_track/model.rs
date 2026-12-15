@@ -102,6 +102,8 @@ pub(crate) struct Model {
     pub sched: Option<Vec<[f64; 2]>>,
     /// SPIKE `prueba-m-contacto`: resistencia ligera entre capas (solo en el muelle del rescate).
     pub contact: Option<Contact>,
+    /// SPIKE `rescate-ordenado`: rigidez del muelle POR NODO (sustituye a la de `anchor`).
+    pub anchor_w: Option<Vec<f64>>,
 }
 
 pub(crate) struct Eval {
@@ -129,7 +131,17 @@ impl Model {
                 (ap, af, al)
             })
             .collect();
-        Model { mesh, p, area, anchor: None, pin: None, plane: None, sched: None, contact: None }
+        Model {
+            mesh,
+            p,
+            area,
+            anchor: None,
+            pin: None,
+            plane: None,
+            sched: None,
+            contact: None,
+            anchor_w: None,
+        }
     }
 
     /// Peso `s⁴` del calendario de los largos de reposo (y de la trayectoria de lo atado).
@@ -282,6 +294,7 @@ impl Model {
         }
         if let Some((a, k)) = &self.anchor {
             for (i, (xi, ai)) in x.iter().zip(a).enumerate() {
+                let k = self.anchor_w.as_ref().map_or(k, |w| &w[i]);
                 let d = xi - ai;
                 e += 0.5 * k * d.norm_squared();
                 g[i] += d * *k;
