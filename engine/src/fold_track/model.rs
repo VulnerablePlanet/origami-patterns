@@ -433,7 +433,7 @@ pub(crate) struct Contact {
     pub d0: f64,
     /// Pares de caras vecinas de bisagra (excluidos).
     pub hinge_nb: std::collections::HashSet<(usize, usize)>,
-    /// Modo `apilados`: solo pares que se solapan en planta en el hito de llegada (`lo`).
+    /// Modo `apilados`: solo pares que se solapan en planta en el hito de llegada (`fig`).
     pub stacked: Option<Vec<V3>>,
     /// Restricciones del paso: `(nodo, n, p0)`; hundimiento = `−n·(x − p0)`.
     pub act: Vec<(usize, V3, V3)>,
@@ -464,7 +464,9 @@ impl Contact {
             k,
             d0,
             hinge_nb,
-            stacked: if stacked { mesh.lo.clone() } else { None },
+            // el hito de LLEGADA del plegado es la figura de la etapa (`fig`): la marcha va de
+            // ella hacia `lo`, y `lo` (en un colapso, el papel plano) no apila nada
+            stacked: if stacked { Some(mesh.fig.clone()) } else { None },
             act: Vec::new(),
             refreshes: 0,
             pairs_seen: 0,
