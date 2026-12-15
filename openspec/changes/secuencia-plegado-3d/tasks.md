@@ -68,7 +68,7 @@ Cierre de cada lote: `cargo fmt --all -- --check`; `cargo clippy -p <crates toca
 - [x] 5.4 `figure-protocol/tests/sequence_bench_test.rs` (`#[ignore]`): corpus desde `ORIGAMI_FOLD_DIR` (sin variable: «OMITIDO»); hash por archivo; nunca commitear patrones.
 - [x] 5.5 Métricas: % aproximado, estirado p99, traspaso, tiempos/`work_units`, barra y veto rígido, operaciones por tramo; tabla Markdown y JSONL (`SECUENCIA_OUT`, `SECUENCIA_SOLO`).
 - [x] 5.6 Informe de línea base y repetición dentro del 5 %.
-- [ ] 5.7 Cierre y PR 2.
+- [x] 5.7 Cierre y PR 2: PR #19.
 
 # PR 3 (Fase 3)
 
