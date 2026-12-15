@@ -157,3 +157,7 @@ Escritorio (UI viva y Cancelar en vivo); el afinado arrancando de verdad en un p
 ## Actualizacion tras el Lote 5
 
 W1: F5 sobre la vista rigida del Miura 16x16 ya no produce ninguna tarea larga (antes 95,7 s). S1, S2 y S3 resueltos (S3 afectaba tambien al archivo guardado por el autoguardado). W3: causa medida (enlace de shaders WebGL en 2 fotogramas, no codigo propio), pendiente de medir en GPU real; sin arreglo. Detalle y cifras en `apply-progress.md`, Lote 5.
+
+## Nota sobre el escritorio (Lote 6)
+
+Prueba del usuario en el `.exe` de escritorio: la ventana responde y se orbita mientras calcula (sin bloqueo; medido sin ventana, peor fotograma < 100 ms). Esc «no hacía nada» porque Esc y «Cancelar» solo cancelaban la construcción, y en escritorio la de Hu Tao dura 0,66 s: lo largo (recorrido de la física, plegado completo, afinado) llega después, en 3D, y ahí no había cancelación por Esc ni botón en la barra. La prueba web que pasó usaba Miura 16×16 (construcción larga): mismo hueco en las dos plataformas. Arreglado en el Lote 6 (Esc y la barra cancelan lo que el 3D calcula; cifras en `apply-progress.md`). Sigue PARTIAL «cancelar en escritorio» en cuanto a la CPU: la interfaz se libera al instante, pero el hilo de cálculo puede seguir hasta 4,4 s (construcción de Miura 16×16, una SVD densa) o 7,3 s (plegado completo de GenericMan16, una malla de etapa) tras cancelar.

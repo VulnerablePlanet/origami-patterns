@@ -449,3 +449,66 @@ Arreglo: `shows_the_documents_own_pattern(document, cp)` (el CP del documento pl
 ### Cierre
 
 fmt limpio; clippy `-D warnings --all-targets` limpio (engine, client, editor-core, figure-protocol, figure-worker); `cargo check` wasm32 limpio (client, figure-worker). Pruebas `--profile ci`: engine + editor-core + figure-protocol + figure-worker 1 031 pasan, 0 fallan, 55 ignoradas; client `--lib` 1 847 pasan, 11 ignoradas; `--test schedules --test panic_log` 9 pasan. `trunk build --release --locked`: OK (7 min 25 s, con CPU compartida); `client/dist` reconstruido y servido en 8081 (PID 23108, sin tocar).
+
+## Lote 6 (L6): Esc no cancelaba en escritorio (MERGE: lo anterior no se toca)
+
+Commits: `bd59bc8` (Esc y «Cancelar» detienen lo que el 3D calcula), `db65ed4` (cancelar no relanza el plegado completo), el del banco/arnés y este informe.
+
+### Qué se midió (escritorio, `ci`, sin ventana)
+
+Arnés nuevo `client/src/native_responsiveness.rs` (`#[ignore]`): la `App` real (`ClientPlugin`) con `MinimalPlugins` y el `TaskPoolPlugin` de verdad, el patrón importado por el mismo canal que el selector, «Simular en 3D» por mensaje, Esc por `KeyboardInput` (pasa por la puerta de egui) y arrastre de órbita por `MouseButtonInput`/`MouseMotion`. Un `app.update()` = un fotograma.
+
+| patrón | construcción (2D) | después, en 3D | peor fotograma |
+|---|---|---|---|
+| Hu Tao | 0,66 s | figura falla en 0,1 s; «Plegando por fisica…» hasta ~17-25 s | 98 ms |
+| GenericMan16 | 2,3 s | pista «etapa k de N» hasta 33,8 s; recorrido hasta ~25 s | 90 ms |
+| Miura 16×16 (fixture) | > 150 s (508 s sin cancelar, banco) | — | 72 ms |
+
+- El hilo principal NO se bloquea (peor fotograma < 100 ms sin pintar). Coincide con lo que el usuario vio: la ventana responde y se orbita.
+- **Causa del síntoma 2 (medida):** Esc y «Cancelar» solo cancelaban la CONSTRUCCIÓN. En escritorio la construcción de Hu Tao dura 0,66 s y todo lo largo llega DESPUÉS, ya en 3D. Esc a los 5 s con Hu Tao (recorrido de física) y a los 8 s con GM16 (pista): el estado no cambió y el cálculo siguió hasta el final (25 s y 33,8 s). La prueba web que «pasó» usó Miura 16×16, cuya construcción SÍ es larga: no era una diferencia de plataforma sino de escenario (la web tiene el mismo hueco).
+- Esc sí llega al camino de cancelar en escritorio (sin foco de egui; Miura 16×16 con Esc a los 2 s: «Calculando» → reposo en 3 ms). Los botones de barra y de estado escriben la misma `UiAction::CancelBuild` (probado en egui sin ventana en el Lote 5).
+- Registro de escritorio: el `.exe` de `ci` lleva `debug-assertions = true` y `main.rs` solo abre el archivo de registro con `not(debug_assertions)`: por eso la ejecución de hoy no dejó archivo (los de 11-dic son de un build `release`). El registro del `ci` sale por la consola.
+
+### Arreglo
+
+- `build_task::CancelTarget` + `cancel_target(WorkInFlight)` (pura): construcción > (en 3D) recorrido a medias > afinado > plegado completo; en el 2D lo del 3D está en pausa y Esc es de las herramientas.
+- `editor_cancel_build`: recorrido a medias = deshacer el «Simular en 3D» (sin sesión, figura cancelada, `Built3dRes` invalidado, aviso en reposo, de vuelta al editor por el camino de la tecla E; documento y modelo rígido intactos); afinado = `stop_refinement` (se queda lo afinado); plegado completo = `cancel_by_user` (lo mismo que el «Cancelar» del panel).
+- Barra de herramientas: «Cancelar calculo (Esc)» se ofrece mientras haya algo que cancelar (misma regla).
+- `drive_final_figure`: si la fase YA es de edición no empieza cálculos (en el fotograma de la cancelación el modo derivado aún decía 3D y relanzaba la figura de GM16, que seguía en el 2D).
+
+### Antes / después (arnés, app completa)
+
+| caso | antes | después |
+|---|---|---|
+| Hu Tao, Esc a los 5 s (recorrido) | nada; sigue calculando | reposo y editor 2D en 16 ms (2 fotogramas) |
+| GM16, Esc a los 8 s (recorrido + pista) | nada; pista hasta 33,8 s | reposo y 2D en 37 ms; sin relanzar la figura |
+
+### Retraso de la CPU tras cancelar (la interfaz se libera al instante; el hilo de cálculo, en la siguiente consulta)
+
+| cálculo | mayor intervalo entre consultas | dónde |
+|---|---|---|
+| construcción Hu Tao | 15 ms (Lote 2) | — |
+| construcción Miura 16×16 (fixture) | 4,4 s sin carga, 9,5 s con la máquina cargada; cancelando: 2,8 / 341 / 778 / 737 ms | 202 huecos en el Newton de la continuación hacia delante (`bar_hinge.rs`, bucle `for k in 1..=n`): cada iteración es UN `least_squares_step` denso (QR que falla + SVD de nalgebra) sobre ~800 pliegues; y 734 ms en el Newton de `project_seed_and_rank` (misma llamada) |
+| plegado completo GM16 | 7,3 s (una vez), el resto 0,2-0,35 s | UN paso atómico `begin` de la etapa 0: `build_stage_mesh` de un hito de ~1,5 M triángulos (coste 7 547 unidades) |
+| plegado completo Bookman | 1,0 s | rondas de etapas (5 pasos `march` de ~0,2 s) |
+| recorrido y afinado (hilo principal) | un paso (≤ 20 ms) | — |
+
+No se añadieron consultas al motor: los dos huecos largos son UNA llamada indivisible (una SVD densa de nalgebra; la construcción de una malla de etapa). Una consulta más no los parte. Partirlos exige (a) la continuación por la ruta dispersa (como la 2.0b hizo con la semilla), (b) trocear `build_stage_mesh`, o (c) en escritorio, el build en un PROCESO hijo que se mata al cancelar (lo que hace `terminate()` en la web). Queda propuesto, no hecho.
+
+### Evidencia TDD
+
+| Tarea | ROJO observado | VERDE |
+|---|---|---|
+| L6.A Esc/Cancelar en 3D | 4 de 6 pruebas nuevas FALLAN por aserción con el sistema viejo (`escape_while_the_physics_folds…`, `the_cancel_button_while…`, `escape_while_refining…`, `escape_while_the_full_fold…`); las 2 de «no hace nada» pasan (red de seguridad); `what_cancel_stops` no compilaba | 347/347 en `editor_ui`, `ui`, `build_task` |
+| L6.B no relanzar la figura | `cancelling_the_simulation_does_not_restart_the_full_fold` FALLA (el cálculo se relanza) | verde; `final_figure` + `editor_ui` 108/108 |
+
+### Desviaciones y riesgos (Lote 6)
+
+1. Decisión de producto tomada sin el usuario: Esc durante el RECORRIDO a medias deshace el «Simular en 3D» y vuelve al editor (sin recorrido no hay 3D que recorrer). Alternativa descartada: quedarse con un recorrido parcial (la barra no llegaría al plegado). Con GM16 eso también corta la pista. Confirmar con el usuario.
+2. Test existente sin cambios; `editor_cancel_build` gana parámetros opcionales (`CancelViewParams`) para que los tests del editor solo-2D sigan valiendo.
+3. El arnés no pinta: el coste de render (GPU) no está en las cifras de fotograma.
+4. `FilePickRes::deliver_for_tests` (solo `cfg(test)`).
+
+### Comprobaciones finales (Lote 6)
+
+fmt limpio; clippy `-D warnings --all-targets` limpio (engine, client, editor-core, figure-protocol, figure-worker); `cargo check` wasm32 limpio (client, figure-worker). Pruebas `--profile ci`: 2 885 pasan, 1 falla. La que falla es `update_check::instances::…el_adaptador_real_no_ve_otras_instancias_desde_el_ejecutable_de_prueba`, y falla por el ENTORNO: comprueba que no haya ningún `origami-patterns.exe` abierto, y había uno abierto (el `.exe` de las 16:17, de antes de este lote, abierto a las 19:17; no lo lanzó este agente y no se tocó). Por esa misma razón `cargo build --profile ci -p client` no pudo reemplazar `ci/origami-patterns.exe` («Access is denied»): el ejecutable nuevo está en `ci/deps/origami_patterns.exe` y copiado como `ci/origami-patterns-lote6.exe`. `trunk build --release --locked`: ver abajo.
