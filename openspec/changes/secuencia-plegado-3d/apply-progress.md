@@ -504,7 +504,7 @@ No se añadieron consultas al motor: los dos huecos largos son UNA llamada indiv
 
 ### Desviaciones y riesgos (Lote 6)
 
-1. Decisión de producto tomada sin el usuario: Esc durante el RECORRIDO a medias deshace el «Simular en 3D» y vuelve al editor (sin recorrido no hay 3D que recorrer). Alternativa descartada: quedarse con un recorrido parcial (la barra no llegaría al plegado). Con GM16 eso también corta la pista. Confirmar con el usuario.
+1. Decisión de producto tomada sin el usuario: Esc durante el RECORRIDO a medias deshace el «Simular en 3D» y vuelve al editor (sin recorrido no hay 3D que recorrer). Alternativa descartada: quedarse con un recorrido parcial (la barra no llegaría al plegado). Con GM16 eso también corta la pista. **Confirmado por el usuario el 2026-12-15**: «si, que vuelva al editor 2D».
 2. Test existente sin cambios; `editor_cancel_build` gana parámetros opcionales (`CancelViewParams`) para que los tests del editor solo-2D sigan valiendo.
 3. El arnés no pinta: el coste de render (GPU) no está en las cifras de fotograma.
 4. `FilePickRes::deliver_for_tests` (solo `cfg(test)`).
