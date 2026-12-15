@@ -11,11 +11,16 @@ description = "Motor de geometría y validación física para crease patterns r�
 [dependencies]
 # Álgebra lineal; sin dependencias de física externas (la validación es código propio).
 nalgebra = { version = "0.33", features = ["serde-serialize"] }
-# SOLO para el paso de Newton de `bar_hinge` (QR con pivoteo de columnas): la
-# SVD densa de nalgebra tardaba 1,6 s por paso con un patrón de 886 creases, y
-# la QR de faer 88 ms. `default-features = false` a propósito: la de serie trae
-# `rayon`, que en wasm32 no puede lanzar hilos. Ver `qr_step_if_full_rank`.
-faer = { version = "0.24", default-features = false, features = ["std"] }
+# Dos usos, ambos en `bar_hinge`: (1) el paso de Newton por QR densa con pivoteo de
+# columnas (la SVD densa de nalgebra tardaba 1,6 s por paso con 886 creases y la QR de
+# faer 88 ms); (2) con 300 pliegues o más, la Cholesky DISPERSA de `JᵀJ` (feature
+# `sparse-linalg`), que baja Hu Tao de 271 s a 0,4 s. NO se usa la QR dispersa de faer:
+# hace PANIC en 0.24.4 con bloques de valores singulares exactamente nulos
+# (`sparse/linalg/qr.rs:789`, medido), y en wasm un panic mata la app. Ver
+# `bar_hinge/sparse_route.rs`.
+# `default-features = false` a propósito: la de serie trae `rayon`, que en wasm32 no puede
+# lanzar hilos; con `sparse-linalg` no entra `rayon` (comprobado con `cargo check` en wasm32).
+faer = { version = "0.24", default-features = false, features = ["std", "sparse-linalg"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

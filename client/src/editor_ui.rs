@@ -1111,6 +1111,15 @@ pub fn edit_current_pattern(
         Some(view) => &view.cp,
         None => &model.0.cp,
     };
+    // Si lo que se ve ES el patron del propio documento (el 3D salio de el), no hay nada que
+    // traer: reimportarlo lo reemplazaba por una copia con la rejilla renombrada, los elementos
+    // renumerados y los vertices con ruido de 1e-13, y lo dejaba «Sin guardar» (y el autoguardado
+    // escribia esa copia) sin que nadie hubiera tocado nada. Se vuelve al editor con el documento
+    // tal cual.
+    if shows_the_documents_own_pattern(&document.0, cp) {
+        enter_pattern_editor(&mut stage, &mut transition);
+        return;
+    }
     let divisions = document.0.grid_divisions();
     match editor_core::import::document_from_crease_pattern(cp, divisions) {
         Ok(imported) => {
@@ -1133,6 +1142,19 @@ pub fn edit_current_pattern(
             feedback.0 = BuildFeedback::Rejected(format!("No se pudo editar: {err:?}"));
         }
     }
+}
+
+/// ¿Es `cp` exactamente el patrón que sale de planarizar `document`? Entonces el 3D que se ve
+/// es el del propio documento (la planarización es determinista). Compara por su forma
+/// serializada: `CreasePattern` no es `PartialEq`.
+fn shows_the_documents_own_pattern(
+    document: &EditorDocument,
+    cp: &engine::cp::CreasePattern,
+) -> bool {
+    let Ok(own) = document.to_crease_pattern() else {
+        return false;
+    };
+    matches!((serde_json::to_string(&own), serde_json::to_string(cp)), (Ok(a), Ok(b)) if a == b)
 }
 
 /// Pliega el documento por FÍSICA (tecla `F6` o botón «Plegar fisica»).
@@ -1261,6 +1283,15 @@ fn physics_warning(report: &ValidationReport, reason: PhysicsReason) -> Option<S
         // Se pidió el camino rígido: lo que el usuario necesita saber es POR QUÉ
         // no lo hubo. El aviso NOMBRA el motivo, que no es el mismo en los dos
         // extremos del conteo de GDL; ver `ValidationReport::rigid_dof`.
+        // Demasiado grande para el solver rígido: no se midió NADA, así que no se dice «rígido»
+        // ni «no se pliega»; se dice lo que pasó. Sigue abriendo por física.
+        if report.rigid_too_large {
+            return Some(
+                "El patrón es demasiado grande para comprobar si pliega sin deformarse. Se \
+                 simula con física, de forma aproximada."
+                    .to_string(),
+            );
+        }
         return Some(match report.rigid_dof {
             // Mensaje CORTO: este texto va en la barra de estado, y uno largo se
             // salia de la ventana. La explicacion entera (que hacer) va en el
@@ -1436,6 +1467,18 @@ fn vertex_marker_style(
             .then_some((MARKER_VIOLATION_RADIUS, VERTEX_NOT_FLAT_COLOR));
     }
     Some((MARKER_OK_RADIUS, VERTEX_LOCAL_OK_COLOR))
+}
+
+/// Los marcadores del BORDE (franjas y abanicos que no pliegan, ver `editor_validation`): solo
+/// existen si fallan, así que con «Ver marcas» apagado no se pinta ninguno. El color es el de
+/// «no pliega plano» (el borde no tiene Kawasaki propio que lo distinga).
+fn border_marker_style(
+    marker: &editor_validation::BorderMarker,
+    marks_visible: bool,
+) -> Option<(f32, Color)> {
+    let radius =
+        if marker.is_fan() { MARKER_VIOLATION_RADIUS } else { MARKER_VIOLATION_RADIUS * 0.6 };
+    marks_visible.then_some((radius, VERTEX_NOT_FLAT_COLOR))
 }
 
 /// Atenúa un color mezclándolo hacia el PAPEL en vez de bajarle el alfa.
@@ -2224,6 +2267,103 @@ pub fn editor_build(
     out.feedback.0 = BuildFeedback::Computing;
 }
 
+/// «Cancelar» lo que se está calculando (botón, o `Escape` mientras calcula): ver
+/// [`crate::build_task::CancelTarget`].
+///
+/// * La construcción: avisa al cálculo, libera el hueco y deja el aviso en reposo. El resultado
+///   que llegue tarde se descarta en `poll`.
+/// * En 3D, el recorrido de la física a medias: deshace el «Simular en 3D» (sin sesión, sin
+///   trabajo, de vuelta al editor). El modelo rígido anterior y el documento no se tocan.
+/// * En 3D, el afinado: se para con lo ya afinado.
+/// * En 3D, el plegado completo: como el «Cancelar» del panel (no se relanza solo).
+///
+/// `Escape` solo cuenta mientras hay algo que cancelar (fuera de eso es de las herramientas, que
+/// lo usan para deshacer un punto o quitar la selección: pueden actuar a la vez, es inocuo).
+#[allow(clippy::too_many_arguments)]
+pub fn editor_cancel_build(
+    mut actions: MessageReader<UiActionMsg>,
+    keys: Res<ButtonInput<KeyCode>>,
+    mode: Res<EditorModeRes>,
+    mut build_task: ResMut<EditorBuildTaskRes>,
+    mut feedback: ResMut<EditorFeedbackRes>,
+    mut view: CancelViewParams,
+) {
+    use crate::build_task::{cancel_target, work_in_flight, CancelTarget};
+    // Drenado incondicional del reader, mismo criterio que el resto.
+    let button = actions.read().any(|m| m.0 == UiAction::CancelBuild);
+    if !(button || keys.just_pressed(KeyCode::Escape)) {
+        return;
+    }
+    let work = match (view.physics.as_deref(), view.figure.as_deref()) {
+        (Some(physics), Some(figure)) => {
+            work_in_flight(build_task.is_computing(), mode.0, physics, figure)
+        }
+        // Sin los recursos del 3D (tests del editor solo): solo puede haber construcción.
+        _ => crate::build_task::WorkInFlight {
+            build: build_task.is_computing(),
+            in_3d: false,
+            folding: false,
+            refining: false,
+            full_fold: false,
+        },
+    };
+    match cancel_target(work) {
+        None => {}
+        Some(CancelTarget::Build) => {
+            build_task.cancel();
+            // «Calculando» ya no describe nada: el intento se abandonó.
+            if feedback.0 == BuildFeedback::Computing {
+                feedback.0 = BuildFeedback::Idle;
+            }
+        }
+        Some(CancelTarget::Simulation) => {
+            if let Some(mut physics) = view.physics {
+                physics.0 = None;
+            }
+            if let Some(mut figure) = view.figure {
+                figure.cancel();
+            }
+            // Lo anotado describía el 3D que se acaba de tirar: reutilizarlo sería entrar a nada.
+            if let Some(mut built) = view.built {
+                built.invalidate();
+            }
+            feedback.0 = BuildFeedback::Idle;
+            // De vuelta al editor por el MISMO camino que la tecla E.
+            view.stage.0.back_to_editor();
+            if let (Some(mut saved), Some(orbit)) = (view.saved, view.orbit) {
+                if saved.0.is_none() {
+                    saved.0 = Some(orbit.0);
+                }
+            }
+            if view.transition.0.target() == ViewMode::ThreeD {
+                view.transition.0.toggle();
+            }
+        }
+        Some(CancelTarget::Refinement) => {
+            if let Some(physics) = view.physics.as_deref_mut().and_then(|p| p.0.as_mut()) {
+                physics.session.stop_refinement();
+            }
+        }
+        Some(CancelTarget::FullFold) => {
+            if let Some(mut figure) = view.figure {
+                figure.cancel_by_user();
+            }
+        }
+    }
+}
+
+/// Lo del 3D que «Cancelar» puede tocar. Opcional: los tests del editor montan solo el 2D.
+#[derive(bevy::ecs::system::SystemParam)]
+pub struct CancelViewParams<'w> {
+    physics: Option<ResMut<'w, crate::app::PhysicsSessionRes>>,
+    figure: Option<ResMut<'w, crate::final_figure::FinalFigureRes>>,
+    built: Option<ResMut<'w, crate::build_task::Built3dRes>>,
+    saved: Option<ResMut<'w, SavedOrbitRes>>,
+    orbit: Option<Res<'w, OrbitRes>>,
+    stage: ResMut<'w, EditorStageRes>,
+    transition: ResMut<'w, ViewTransitionRes>,
+}
+
 /// Recoge la construcción que lanzó [`editor_build`] cuando termina, y aplica
 /// su veredicto por el MISMO camino de documento-nuevo que candidatos (2.8) y
 /// presets (3.3): selección, feedback, resaltado, historial 3D y animación
@@ -2282,7 +2422,7 @@ pub fn editor_build_finish(
         //
         // Las colisiones SÍ siguen siendo veto: eso es papel atravesando papel,
         // y no hay forma honesta de enseñarlo.
-        BuildComputation::Physics { session: sesion, cp, report, reason } => {
+        BuildComputation::Physics { session: sesion, cp, report, reason, rigid_hint } => {
             // Reencuadre diferido, igual que el camino rígido: `view_toggle`
             // restaura `saved` al asentarse en 3D. SIN esto la cámara se quedaba
             // con la órbita CENITAL del editor, mirando el papel a plomo: se
@@ -2298,7 +2438,7 @@ pub fn editor_build_finish(
                 Some(t) => BuildFeedback::Warning(t),
                 None => BuildFeedback::Idle,
             };
-            physics.0 = Some(crate::app::PhysicsView::new(*sesion, cp));
+            physics.0 = Some(crate::app::PhysicsView::new(*sesion, cp).with_rigid_hint(rigid_hint));
             // Los vertices que bloquean (0 GDL) quedan como aviso localizable.
             out.rejection.0 = physics_rejection(&report, reason);
             // Un 3D nuevo: lo anotado antes ya no lo describe, lo de ahora sí.
@@ -2459,6 +2599,10 @@ fn rejection_from_report(
         // contrario de tener demasiados.
         items.push((
             match report.rigid_dof {
+                _ if report.rigid_too_large => "El patron es demasiado grande para comprobar si \
+                            pliega sin deformarse: no se ha podido medir. Se plegara con \
+                            fisica, de forma aproximada."
+                    .to_string(),
                 Some(0) => "El papel no se DOBLA por aqui: hay un vertice interior donde los \
                             pliegues concurren sin dejar giro posible. Pasa con DOS pliegues \
                             en angulo (una V) y con TRES que salen en direcciones distintas. \
@@ -2698,6 +2842,18 @@ pub fn draw_editor(
             continue;
         };
         gizmos.sphere(editor::paper_point_to_render(marker.position), radius, color);
+    }
+    // El borde (franjas y abanicos rotos): una franja es un segmento con un punto en cada
+    // extremo; un abanico, un punto. Los pinta el mismo overlay, bajo el mismo interruptor.
+    for border in live.state.border_markers() {
+        let Some((radius, color)) = border_marker_style(border, marks.0) else { continue };
+        let (a, b) =
+            (editor::paper_point_to_render(border.from), editor::paper_point_to_render(border.to));
+        gizmos.sphere(a, radius, color);
+        if !border.is_fan() {
+            gizmos.sphere(b, radius, color);
+            gizmos.line(a, b, color);
+        }
     }
     // Elementos guardados, respetando la VISIBILIDAD de capa (la visibilidad
     // es de la vista; el build usa todo — decisión nº2 de editor_core). Las
@@ -2939,6 +3095,57 @@ mod reuse_tests {
         world
     }
 
+    /// El editor en 3D con `document` Y su propio plegado a la vista (como tras «Simular en 3D»),
+    /// listo para pulsar «Editar patron».
+    fn viewer_of_own_document(document: EditorDocument) -> World {
+        let mut world = world(document.clone(), document.clone(), BuildRequest::Rigid);
+        let cp = document.to_crease_pattern().unwrap();
+        world.insert_resource(crate::app::FoldModelRes(
+            crate::fold_model::FoldModel::from_cp(cp).unwrap(),
+        ));
+        world.init_resource::<crate::app::PhysicsSessionRes>();
+        world.insert_resource(EditorHistoryRes(History::new(document, DEFAULT_CAPACITY)));
+        world.init_resource::<EditorSelectionRes>();
+        world.init_resource::<EditorViewRes>();
+        world.insert_resource(EditorModeRes(false));
+        world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::ControlLeft);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyE);
+        world
+    }
+
+    /// GARANTIZA (S3): «Editar patron» sobre el 3D que sale del PROPIO documento no lo reemplaza
+    /// por una reimportacion (que renombraba la rejilla y lo dejaba «Sin guardar» sin que nadie
+    /// lo tocara): vuelve al editor con el documento tal cual, rejilla incluida.
+    #[test]
+    fn edit_pattern_on_the_documents_own_3d_leaves_the_document_untouched() {
+        use editor_core::document::GridFamilies;
+        let mut document = editor_core::generators::miura(4, 4, 0.9, 0.6, 0.5).unwrap();
+        document.set_grid_families(GridFamilies { vertical: 12, horizontal: 3, diag45: 2 });
+        let before = document.clone();
+        let mut world = viewer_of_own_document(document);
+        world.run_system_once(edit_current_pattern).unwrap();
+        assert_eq!(world.resource::<EditorDocumentRes>().0, before, "el documento no cambia");
+        assert_eq!(world.resource::<EditorHistoryRes>().0.current(), &before);
+        assert!(!world.resource::<EditorHistoryRes>().0.can_undo(), "ni se anota como edicion");
+        assert_eq!(world.resource::<EditorStageRes>().0.current(), DesignStage::Pattern);
+        assert!(!in_viewer(&world), "vuelve al editor");
+    }
+
+    /// GARANTIZA: si el 3D que se ve NO es el del documento (un preset, un candidato…), «Editar
+    /// patron» sigue trayendolo al editor: ese es su cometido.
+    #[test]
+    fn edit_pattern_on_a_foreign_3d_still_adopts_it() {
+        let mut world = viewer_of_own_document(doc());
+        let other = editor_core::generators::miura(4, 4, 0.9, 0.6, 0.5).unwrap();
+        let cp = other.to_crease_pattern().unwrap();
+        world.insert_resource(crate::app::FoldModelRes(
+            crate::fold_model::FoldModel::from_cp(cp).unwrap(),
+        ));
+        world.run_system_once(edit_current_pattern).unwrap();
+        assert_ne!(world.resource::<EditorDocumentRes>().0, doc(), "se adopto el otro patron");
+    }
+
     fn in_viewer(world: &World) -> bool {
         world.resource::<EditorStageRes>().0.current() == DesignStage::Viewer
             && world.resource::<ViewTransitionRes>().0.target() == ViewMode::ThreeD
@@ -3135,6 +3342,91 @@ mod reuse_tests {
         assert!(in_viewer(&world));
     }
 
+    /// Lanza una construcción que NO acaba hasta que se la cancele (su `keep_going` es el de
+    /// «Cancelar»), para probar el botón sin carreras.
+    fn start_a_build_that_waits(world: &mut World) {
+        world.resource_mut::<EditorBuildTaskRes>().start_work(
+            doc(),
+            BuildRequest::Rigid,
+            |keep_going| {
+                while keep_going() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                None
+            },
+        );
+        world.resource_mut::<EditorFeedbackRes>().0 = BuildFeedback::Computing;
+    }
+
+    fn press_cancel(world: &mut World) {
+        world.resource_mut::<Messages<UiActionMsg>>().write(UiActionMsg(UiAction::CancelBuild));
+    }
+
+    /// GARANTIZA: «Cancelar» detiene la construcción en vuelo, deja el aviso en reposo y NO toca
+    /// el documento ni lo construido antes.
+    #[test]
+    fn cancel_button_stops_the_build_and_touches_nothing_else() {
+        let mut world = world(doc(), doc(), BuildRequest::Rigid);
+        start_a_build_that_waits(&mut world);
+        assert!(computing(&world));
+        press_cancel(&mut world);
+        world.run_system_once(editor_cancel_build).unwrap();
+        assert!(!computing(&world), "no queda tarea viva");
+        assert_eq!(world.resource::<EditorFeedbackRes>().0, BuildFeedback::Idle);
+        assert_eq!(world.resource::<EditorDocumentRes>().0, doc(), "el documento no cambia");
+        assert!(
+            world.resource::<Built3dRes>().reusable(&doc(), BuildRequest::Rigid).is_some(),
+            "lo construido antes sigue siendo reutilizable"
+        );
+    }
+
+    /// GARANTIZA: sin cálculo en vuelo «Cancelar» no hace nada (ni cambia un aviso que no es suyo).
+    #[test]
+    fn cancel_without_a_build_does_nothing() {
+        let mut world = world(doc(), doc(), BuildRequest::Rigid);
+        world.resource_mut::<EditorFeedbackRes>().0 = BuildFeedback::Warning("aviso".into());
+        press_cancel(&mut world);
+        world.run_system_once(editor_cancel_build).unwrap();
+        assert_eq!(world.resource::<EditorFeedbackRes>().0, BuildFeedback::Warning("aviso".into()));
+    }
+
+    /// GARANTIZA: Escape también cancela, pero SOLO mientras calcula (sin cálculo es de otros).
+    #[test]
+    fn escape_cancels_only_while_computing() {
+        let mut world = world(doc(), doc(), BuildRequest::Rigid);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
+        world.run_system_once(editor_cancel_build).unwrap();
+        assert_eq!(world.resource::<EditorFeedbackRes>().0, BuildFeedback::Idle);
+        world.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::Escape);
+        world.resource_mut::<ButtonInput<KeyCode>>().clear();
+        start_a_build_that_waits(&mut world);
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
+        world.run_system_once(editor_cancel_build).unwrap();
+        assert!(!computing(&world));
+        assert_eq!(world.resource::<EditorFeedbackRes>().0, BuildFeedback::Idle);
+    }
+
+    /// GARANTIZA: un resultado que llega DESPUÉS de cancelar no cambia el modelo ni el panel.
+    #[test]
+    fn a_result_after_cancelling_changes_nothing() {
+        let mut world = world(doc(), doc(), BuildRequest::Rigid);
+        with_3d_resources(&mut world);
+        let before = world.resource::<FoldModelRes>().0.cp.vertices.len();
+        world.resource_mut::<EditorBuildTaskRes>().start_work(doc(), BuildRequest::Rigid, |_| {
+            // Tarda lo bastante como para que la cancelación llegue primero.
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            Some(figure_protocol::BuildOutcome::Failed("tarde".to_string()))
+        });
+        world.resource_mut::<EditorFeedbackRes>().0 = BuildFeedback::Computing;
+        press_cancel(&mut world);
+        world.run_system_once(editor_cancel_build).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        world.run_system_once(editor_build_finish).unwrap();
+        assert_eq!(world.resource::<EditorFeedbackRes>().0, BuildFeedback::Idle);
+        assert_eq!(world.resource::<FoldModelRes>().0.cp.vertices.len(), before);
+        assert!(!computing(&world));
+    }
+
     /// Pone en vuelo un veredicto ya decidido, sobre un documento con copia
     /// anotada, y deja que `editor_build_finish` lo recoja.
     fn finish_with_verdict(verdict: BuildComputation) -> World {
@@ -3218,6 +3510,170 @@ mod reuse_tests {
         assert!(in_viewer(&world) && !computing(&world), "reutiliza el rígido");
         assert!(world.resource::<PhysicsSessionRes>().0.is_none());
     }
+
+    // ----- «Cancelar» / Esc en la vista 3D -----
+    //
+    // El escritorio lo destapó: con Hu Tao la construcción dura 0,7 s y lo largo llega DESPUÉS, ya
+    // en 3D («Plegando por fisica… N%», 17 s medidos; con GenericMan16 además «Calculando el
+    // plegado: etapa k de N», 31 s). Esc solo cancelaba la construcción, así que ahí no hacía nada.
+
+    /// El editor en 3D tras «Simular en 3D» por física: sesión de `cp` a la vista, documento
+    /// intacto y lo construido anotado (como deja `editor_build_finish`).
+    fn viewer_with_physics(
+        (session, cp): (engine::physics::PhysicsSession, engine::cp::CreasePattern),
+    ) -> World {
+        use crate::app::{PhysicsSessionRes, PhysicsView};
+        let mut world = world(doc(), doc(), BuildRequest::Rigid);
+        with_3d_resources(&mut world);
+        world.init_resource::<crate::final_figure::FinalFigureRes>();
+        world.resource_mut::<PhysicsSessionRes>().0 = Some(PhysicsView::new(session, cp));
+        world.insert_resource(EditorModeRes(false));
+        world.resource_mut::<EditorStageRes>().0.to_viewer();
+        world.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
+        world.resource_mut::<EditorFeedbackRes>().0 = BuildFeedback::Warning("elástico".into());
+        world
+    }
+
+    /// Sesión de física de un waterbomb 2×2 (pliega por física y se puede afinar) y su patrón.
+    fn waterbomb_session() -> (engine::physics::PhysicsSession, engine::cp::CreasePattern) {
+        let cp = editor_core::generators::waterbomb(2, 0.5).unwrap().to_crease_pattern().unwrap();
+        let session = engine::physics::PhysicsSession::folded_from_pattern(
+            &cp,
+            &engine::physics::PhysicsParams::default(),
+            engine::physics::Material::default(),
+        )
+        .unwrap();
+        (session, cp)
+    }
+
+    /// La misma sesión con el recorrido COMPLETO.
+    fn waterbomb_folded() -> (engine::physics::PhysicsSession, engine::cp::CreasePattern) {
+        let (mut session, cp) = waterbomb_session();
+        session.precompute_trajectory(6);
+        (session, cp)
+    }
+
+    /// En 3D con el recorrido de la física A MEDIAS.
+    fn viewer_folding() -> World {
+        let (mut session, cp) = waterbomb_session();
+        session.begin_trajectory(6);
+        assert!(session.is_building_trajectory());
+        viewer_with_physics((session, cp))
+    }
+
+    fn press_escape(world: &mut World) {
+        world.resource_mut::<ButtonInput<KeyCode>>().release(KeyCode::Escape);
+        world.resource_mut::<ButtonInput<KeyCode>>().clear();
+        world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
+    }
+
+    fn physics_view(world: &World) -> Option<&crate::app::PhysicsView> {
+        world.resource::<crate::app::PhysicsSessionRes>().0.as_ref()
+    }
+
+    /// GARANTIZA (el caso de Hu Tao): Esc mientras la física calcula el recorrido de un 3D recién
+    /// construido CANCELA ese «Simular en 3D»: no queda sesión ni trabajo, se vuelve al editor, el
+    /// aviso queda en reposo y el documento no cambia. Y lo anotado se olvida: volver a pulsar
+    /// «Simular en 3D» calcula de nuevo (no «reutiliza» un 3D que ya no existe).
+    #[test]
+    fn escape_while_the_physics_folds_cancels_the_simulation() {
+        let mut world = viewer_folding();
+        press_escape(&mut world);
+        world.run_system_once(editor_cancel_build).unwrap();
+        assert!(physics_view(&world).is_none(), "no queda sesión de física");
+        assert!(!in_viewer(&world), "vuelve al editor");
+        assert_eq!(world.resource::<EditorFeedbackRes>().0, BuildFeedback::Idle);
+        assert_eq!(world.resource::<EditorDocumentRes>().0, doc(), "el documento no cambia");
+        assert!(
+            world.resource::<Built3dRes>().reusable(&doc(), BuildRequest::Rigid).is_none(),
+            "lo cancelado no se reutiliza"
+        );
+    }
+
+    /// GARANTIZA: cancelar el «Simular en 3D» mientras también se calcula el plegado completo lo
+    /// corta y NO lo relanza en el mismo fotograma (medido con GenericMan16: el fotograma de la
+    /// cancelación aún es 3D para `drive_final_figure`, que lanzaba otro cálculo que seguía en el
+    /// 2D).
+    #[test]
+    fn cancelling_the_simulation_does_not_restart_the_full_fold() {
+        let mut world = viewer_folding();
+        world.init_resource::<crate::final_figure::TrackDiskRes>();
+        let cp = doc().to_crease_pattern().unwrap();
+        world.resource_mut::<crate::final_figure::FinalFigureRes>().request(7, cp);
+        press_escape(&mut world);
+        world.run_system_once(editor_cancel_build).unwrap();
+        world.run_system_once(crate::final_figure::drive_final_figure).unwrap();
+        assert!(
+            !world.resource::<crate::final_figure::FinalFigureRes>().is_busy(),
+            "no queda ni se relanza el cálculo del plegado completo"
+        );
+    }
+
+    /// GARANTIZA: el botón «Cancelar calculo (Esc)» hace lo mismo que Esc.
+    #[test]
+    fn the_cancel_button_while_the_physics_folds_cancels_the_simulation() {
+        let mut world = viewer_folding();
+        press_cancel(&mut world);
+        world.run_system_once(editor_cancel_build).unwrap();
+        assert!(physics_view(&world).is_none());
+        assert!(!in_viewer(&world));
+    }
+
+    /// GARANTIZA: Esc mientras se AFINA para el afinado y se queda con lo calculado: el 3D sigue a
+    /// la vista y se puede recorrer.
+    #[test]
+    fn escape_while_refining_stops_it_and_keeps_the_fold() {
+        let (mut session, cp) = waterbomb_folded();
+        // Lo que `sync_physics_mesh` hace al decidir afinar (aquí sin la puerta de coste).
+        assert!(session.begin_refinement(&cp), "el waterbomb se puede afinar");
+        let mut world = viewer_with_physics((session, cp));
+        press_escape(&mut world);
+        world.run_system_once(editor_cancel_build).unwrap();
+        let view = physics_view(&world).expect("la sesión sigue");
+        assert!(!view.session.is_refining(), "el afinado se paró");
+        assert!(view.session.trajectory_is_ready(), "el recorrido sigue completo");
+        assert!(in_viewer(&world), "se queda en 3D");
+    }
+
+    /// GARANTIZA: Esc mientras se calcula el PLEGADO COMPLETO (figura y pista) hace lo que el
+    /// «Cancelar» del panel: corta el cálculo y no lo relanza solo; el 3D sigue a la vista.
+    #[test]
+    fn escape_while_the_full_fold_computes_cancels_it_like_the_panel() {
+        let (session, cp) = waterbomb_folded();
+        let mut world = viewer_with_physics((session, cp.clone()));
+        world.resource_mut::<crate::final_figure::FinalFigureRes>().request(7, cp);
+        assert!(world.resource::<crate::final_figure::FinalFigureRes>().is_busy());
+        press_escape(&mut world);
+        world.run_system_once(editor_cancel_build).unwrap();
+        let figure = world.resource::<crate::final_figure::FinalFigureRes>();
+        assert!(!figure.is_busy(), "el cálculo se cortó");
+        assert_eq!(figure.cancelled_hash, Some(7), "como el «Cancelar» del panel");
+        assert!(physics_view(&world).is_some() && in_viewer(&world), "el 3D sigue");
+    }
+
+    /// GARANTIZA: en 3D sin nada que calcular, Esc no toca nada.
+    #[test]
+    fn escape_in_3d_with_nothing_running_does_nothing() {
+        let mut world = viewer_with_physics(waterbomb_folded());
+        press_escape(&mut world);
+        world.run_system_once(editor_cancel_build).unwrap();
+        assert!(physics_view(&world).is_some() && in_viewer(&world));
+        assert_eq!(
+            world.resource::<EditorFeedbackRes>().0,
+            BuildFeedback::Warning("elástico".into())
+        );
+    }
+
+    /// GARANTIZA: en el 2D el recorrido está en PAUSA y Esc es de las herramientas: no cancela nada.
+    #[test]
+    fn escape_in_2d_does_not_cancel_the_paused_simulation() {
+        let mut world = viewer_folding();
+        world.insert_resource(EditorModeRes(true));
+        world.resource_mut::<EditorStageRes>().0.back_to_editor();
+        press_escape(&mut world);
+        world.run_system_once(editor_cancel_build).unwrap();
+        assert!(physics_view(&world).is_some(), "la sesión pausada sigue");
+    }
 }
 
 /// El aviso de 0 GDL: CORTO en la barra y con el detalle localizable en el
@@ -3238,6 +3694,7 @@ mod warning_tests {
             rigid_foldability: StageStatus::Failed,
             rigid_dof: Some(0),
             rigid_blockers: blockers,
+            rigid_too_large: false,
             collision_free: StageStatus::Skipped,
             is_valid: false,
         }
@@ -3309,6 +3766,30 @@ mod warning_tests {
                 assert!(!t.contains(bad), "{bad:?} en {t:?}");
             }
         }
+    }
+
+    /// Un patrón DEMASIADO GRANDE para el solver rígido no se presenta como rígido ni como
+    /// «no pliega»: el aviso dice que no se pudo comprobar, y el diálogo no señala ningún vértice.
+    #[test]
+    fn a_pattern_too_large_to_check_says_so_and_never_claims_rigid() {
+        let mut r = report(Vec::new());
+        r.rigid_dof = None;
+        r.rigid_too_large = true;
+        let aviso = physics_warning(&r, PhysicsReason::NotRigid).unwrap();
+        assert!(aviso.contains("demasiado grande para comprobar"), "{aviso}");
+        assert!(aviso.contains("física"), "sigue abriendo por física: {aviso}");
+        for no in ["rígido", "grados de libertad", "no se pliega"] {
+            assert!(!aviso.contains(no), "{no:?} en {aviso:?}");
+        }
+        assert!(physics_rejection(&r, PhysicsReason::NotRigid).is_none());
+        // Y el diálogo de rechazo (cuando se pide el camino rígido y se rechaza) dice lo mismo.
+        let cp = engine::cp::CreasePattern { vertices: vec![], creases: vec![], faces: vec![] };
+        let info = rejection_from_report(&cp, &r);
+        assert!(info.items.iter().any(|(t, _)| t.contains("demasiado grande para comprobar")));
+        assert!(info
+            .items
+            .iter()
+            .all(|(t, _)| !t.contains("no se DOBLA") && !t.contains("rígido")));
     }
 
     /// Solo el camino NotRigid con 0 GDL abre este detalle.
@@ -3514,6 +3995,22 @@ mod marker_style_tests {
         assert!(vertex_marker_style(&ambar, true, true).is_none(), "sin asignar: oculto");
         assert!(vertex_marker_style(&rojo, true, true).is_some(), "Kawasaki es geometría");
         assert!(vertex_marker_style(&verde, true, true).is_some());
+    }
+
+    /// GARANTIZA (3.8): el borde se pinta como «no pliega» y «Ver marcas» apagado lo oculta; una
+    /// franja es más fina que un abanico (lleva además su línea).
+    #[test]
+    fn border_markers_follow_the_marks_switch() {
+        use crate::editor_validation::BorderMarker;
+        let fan = BorderMarker { from: (1.0, 0.0), to: (1.0, 0.0) };
+        let strip = BorderMarker { from: (1.0, 0.0), to: (2.0, 0.0) };
+        assert!(border_marker_style(&fan, false).is_none());
+        assert!(border_marker_style(&strip, false).is_none());
+        let (fan_r, fan_c) = border_marker_style(&fan, true).unwrap();
+        let (strip_r, strip_c) = border_marker_style(&strip, true).unwrap();
+        assert_eq!(fan_c, VERTEX_NOT_FLAT_COLOR);
+        assert_eq!(strip_c, VERTEX_NOT_FLAT_COLOR);
+        assert!(strip_r < fan_r);
     }
 
     /// GARANTIZA (#20): «Ver marcas» apagado oculta los vértices que fallan; el verde discreto

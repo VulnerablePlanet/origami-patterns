@@ -6,8 +6,9 @@
 //! que `ValidationConfig.strict_flat_foldability` sea true.
 
 use crate::cp::{CreaseAssignment, CreasePattern, VertexId};
+use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaekawaViolation {
     pub vertex: VertexId,
     pub mountains: usize,

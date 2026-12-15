@@ -319,6 +319,39 @@ mod tests {
         assert!(c.path_of(7).to_string_lossy().contains(&format!("g{GENERATOR_VERSION}")));
     }
 
+    /// GARANTIZA: una pista guardada con el protocolo ANTERIOR (nombre y cabecera de entonces) no se
+    /// lee ni da error: se recalcula, se guarda con el nombre nuevo y lo viejo se expulsa solo
+    /// cuando falta sitio.
+    #[test]
+    fn a_track_stored_by_the_previous_protocol_is_recalculated_not_misread() {
+        let t = tempfile::tempdir().unwrap();
+        let c = cache(t.path(), DEFAULT_LIMIT_BYTES);
+        c.store(7, real_track()).unwrap();
+        let mut old = fs::read(c.path_of(7)).unwrap();
+        old[8..12].copy_from_slice(&(PROTOCOL - 1).to_le_bytes());
+        let old_path = c.path_of(7).with_file_name(format!(
+            "g{GENERATOR_VERSION}-p{}-{:016x}.{EXTENSION}",
+            PROTOCOL - 1,
+            7u64
+        ));
+        fs::remove_file(c.path_of(7)).unwrap();
+        fs::write(&old_path, &old).unwrap();
+        // Con el nombre de ahora no hay nada que leer...
+        assert!(c.load(7).is_none(), "una pista del protocolo anterior no se lee");
+        // ...y aunque alguien la copie al nombre de ahora, la cabecera la delata.
+        fs::copy(&old_path, c.path_of(7)).unwrap();
+        assert!(c.load(7).is_none(), "la cabecera lleva el protocolo anterior");
+        // Recalcular y guardar funciona y no toca lo viejo.
+        c.store(7, real_track()).unwrap();
+        assert!(c.load(7).is_some());
+        assert!(old_path.exists());
+        // Lo viejo cuenta para el limite: es lo mas antiguo y es lo primero que se expulsa.
+        let size = fs::metadata(c.path_of(7)).unwrap().len();
+        let small = cache(t.path(), size + 10);
+        small.store(9, real_track()).unwrap();
+        assert!(!old_path.exists(), "la pista del protocolo anterior se expulsa");
+    }
+
     /// GARANTIZA: un archivo copiado con el nombre de otra huella no se acepta.
     #[test]
     fn a_file_renamed_to_another_pattern_is_ignored() {

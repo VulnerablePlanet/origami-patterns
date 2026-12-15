@@ -55,6 +55,7 @@
 //! estrictos y el BLB generalizado se trata explícitamente.
 
 use crate::cp::{CreaseAssignment, CreaseId, CreasePattern, VertexId};
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// Grado máximo admitido por [`count_flat_foldable_assignments`].
@@ -78,7 +79,7 @@ pub struct DegreeTooLarge {
 /// Imita la forma de `KawasakiViolation`/`MaekawaViolation`: lleva datos para
 /// EXPLICAR, no un booleano. Es lo que hace posible el feedback por vértice del
 /// editor 2D (Fase 4.2).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FlatFoldViolation {
     pub vertex: VertexId,
     pub kind: FlatFoldViolationKind,
@@ -91,7 +92,7 @@ pub struct FlatFoldViolation {
 /// [`FlatFoldViolationKind::CrimpStuck`], que es el residuo honesto: "la
 /// recursión completa se atascó aquí" cuando ninguna condición local con nombre
 /// lo explica.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FlatFoldViolationKind {
     /// El índice de vértice no existe en el CP.
     VertexOutOfRange,

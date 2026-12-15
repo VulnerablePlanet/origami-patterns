@@ -1371,6 +1371,14 @@ pub struct FilePickRes {
     kind: IncomingKind,
 }
 
+impl FilePickRes {
+    /// Solo para tests: entrega un archivo como si el usuario lo hubiera elegido.
+    #[cfg(test)]
+    pub(crate) fn deliver_for_tests(&self, file: OpenedFile) {
+        let _ = self.sender.send(Ok(file));
+    }
+}
+
 impl Default for FilePickRes {
     fn default() -> Self {
         let (sender, receiver) = std::sync::mpsc::channel();
