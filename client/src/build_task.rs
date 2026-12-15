@@ -143,6 +143,80 @@ impl From<BuildReason> for PhysicsReason {
     }
 }
 
+/// Lo que «Cancelar» (el botón de la barra, el de la barra de estado o `Escape`) detiene ahora.
+///
+/// # Por qué no es solo la construcción
+///
+/// En el escritorio la construcción de un patrón grande dura poco (Hu Tao: 0,7 s medidos) y lo
+/// LARGO llega después, ya en 3D: el recorrido de la física («Plegando por fisica… N%», 17 s con
+/// Hu Tao), el plegado completo («Calculando el plegado: etapa k de N», 31 s con GenericMan16) y
+/// el afinado. Con «Cancelar» atado solo a la construcción, Esc no hacía nada justo mientras el
+/// usuario veía calcular.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CancelTarget {
+    /// La construcción en vuelo («Calculando el plegado…»).
+    Build,
+    /// El recorrido de la física de un 3D recién construido. Sin él no hay 3D que recorrer, así
+    /// que cancelar es deshacer el «Simular en 3D»: se vuelve al editor sin sesión ni trabajo.
+    Simulation,
+    /// El afinado: se para y se queda lo ya afinado (como la red de seguridad del coste).
+    Refinement,
+    /// El plegado completo (figura y pista): como el «Cancelar» del panel «Plegado».
+    FullFold,
+}
+
+/// Qué está calculando la aplicación, visto por «Cancelar».
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkInFlight {
+    /// Hay una construcción en vuelo.
+    pub build: bool,
+    /// Se está en la vista 3D (en el 2D el trabajo del 3D está en PAUSA).
+    pub in_3d: bool,
+    /// La física calcula el recorrido (y no lo tapa la pista).
+    pub folding: bool,
+    /// La física afina el recorrido.
+    pub refining: bool,
+    /// Se calcula el plegado completo (figura o pista).
+    pub full_fold: bool,
+}
+
+/// Lo que «Cancelar» detiene, si hay algo (ver [`CancelTarget`]). Pura.
+pub fn cancel_target(w: WorkInFlight) -> Option<CancelTarget> {
+    if w.build {
+        return Some(CancelTarget::Build);
+    }
+    if !w.in_3d {
+        return None;
+    }
+    if w.folding {
+        Some(CancelTarget::Simulation)
+    } else if w.refining {
+        Some(CancelTarget::Refinement)
+    } else if w.full_fold {
+        Some(CancelTarget::FullFold)
+    } else {
+        None
+    }
+}
+
+/// Lee [`WorkInFlight`] de los recursos. `build`: si hay construcción en vuelo.
+pub fn work_in_flight(
+    build: bool,
+    in_editor_2d: bool,
+    physics: &crate::app::PhysicsSessionRes,
+    figure: &crate::final_figure::FinalFigureRes,
+) -> WorkInFlight {
+    // Con la pista al mando la física calla (`sync_physics_mesh`): no calcula nada que cancelar.
+    let session = physics.0.as_ref().filter(|_| !figure.drives).map(|v| &v.session);
+    WorkInFlight {
+        build,
+        in_3d: !in_editor_2d,
+        folding: session.is_some_and(|s| s.is_building_trajectory()),
+        refining: session.is_some_and(|s| s.is_refining()),
+        full_fold: figure.is_busy(),
+    }
+}
+
 /// Lo que devuelve el cálculo (en el hilo de fondo o en el worker) convertido al veredicto de
 /// siempre. Lo único que se hace aquí, en el hilo principal, es `FoldModel::from_trajectory`
 /// (hojas y grosor del modelo rígido): barato frente al solver.
@@ -625,6 +699,23 @@ mod tests {
                 other => return other,
             }
         }
+    }
+
+    /// GARANTIZA: lo que «Cancelar» / Esc detiene. La construcción manda en las dos vistas; en 3D,
+    /// el recorrido a medias (sin él no hay 3D que recorrer) antes que el plegado completo; el
+    /// afinado y el plegado completo, cada uno solo. En el 2D lo del 3D está en pausa: nada.
+    #[test]
+    fn what_cancel_stops() {
+        let w = |build, in_3d, folding, refining, full_fold| {
+            cancel_target(WorkInFlight { build, in_3d, folding, refining, full_fold })
+        };
+        assert_eq!(w(false, true, false, false, false), None, "en reposo no hay nada");
+        assert_eq!(w(true, false, false, false, false), Some(CancelTarget::Build));
+        assert_eq!(w(true, true, true, true, true), Some(CancelTarget::Build));
+        assert_eq!(w(false, true, true, false, true), Some(CancelTarget::Simulation));
+        assert_eq!(w(false, true, false, true, false), Some(CancelTarget::Refinement));
+        assert_eq!(w(false, true, false, false, true), Some(CancelTarget::FullFold));
+        assert_eq!(w(false, false, true, true, true), None, "en el 2D está en pausa");
     }
 
     /// GARANTIZA: un patrón que valida y pliega rígido sale listo para 3D, con

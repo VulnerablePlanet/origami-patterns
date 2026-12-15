@@ -289,3 +289,169 @@ fn miura_de_libro(cols: usize, rows: usize) -> engine::cp::CreasePattern {
         .collect();
     CreasePattern { vertices, creases, faces }
 }
+
+/// Retraso REAL de «Cancelar» en el escritorio: `run_build` entero (validación, solver,
+/// continuación, sesión) en un hilo, con la bandera que pone `BuildTask::cancel` levantada desde
+/// OTRO hilo a los `ORIGAMI_BENCH_CANCEL_MS` (lista separada por comas). Mide desde que se levanta
+/// la bandera hasta que `run_build` devuelve, y el mayor intervalo entre dos consultas de
+/// `keep_going` en una pasada sin cancelar (incluidos el arranque y la cola).
+///
+/// `ORIGAMI_BENCH_FILE=<ruta.fold>` o `ORIGAMI_BENCH_MIURA=16` (Miura de libro 16×16).
+#[test]
+#[ignore = "medición: lee ORIGAMI_BENCH_FILE u ORIGAMI_BENCH_MIURA"]
+fn retraso_de_cancelar_run_build() {
+    use figure_protocol::{run_build, BuildKind};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    let cp = if let Some(n) = std::env::var("ORIGAMI_BENCH_MIURA").ok().and_then(|s| s.parse().ok())
+    {
+        miura_de_libro(n, n)
+    } else if let Some(path) = std::env::var_os("ORIGAMI_BENCH_FILE") {
+        let text = std::fs::read_to_string(&path).expect("FOLD legible");
+        let mut cp = formats::fold::from_fold(&text).expect("FOLD válido").cp;
+        for c in cp.creases.iter_mut() {
+            match c.assignment {
+                engine::cp::CreaseAssignment::Mountain => {
+                    c.target_fold_angle = -0.99 * std::f64::consts::PI
+                }
+                engine::cp::CreaseAssignment::Valley => {
+                    c.target_fold_angle = 0.99 * std::f64::consts::PI
+                }
+                _ => {}
+            }
+        }
+        cp
+    } else {
+        eprintln!("OMITIDO: falta ORIGAMI_BENCH_FILE u ORIGAMI_BENCH_MIURA");
+        return;
+    };
+    // 1. Sin cancelar: mayor intervalo entre consultas (el primero cuenta desde el arranque).
+    let last = Mutex::new(Instant::now());
+    let worst = Mutex::new((0.0_f64, 0usize));
+    let polls = Mutex::new(0usize);
+    let t = Instant::now();
+    let out = run_build(cp.clone(), BuildKind::Rigid, &|| {
+        let now = Instant::now();
+        let mut l = last.lock().unwrap();
+        let gap = (now - *l).as_secs_f64() * 1e3;
+        let mut n = polls.lock().unwrap();
+        let mut w = worst.lock().unwrap();
+        if gap > w.0 {
+            *w = (gap, *n);
+        }
+        if gap > 200.0 {
+            eprintln!("HUECO {gap:.0} ms antes de la consulta {n}");
+        }
+        *n += 1;
+        *l = now;
+        true
+    });
+    let tail = last.lock().unwrap().elapsed().as_secs_f64() * 1e3;
+    let (gap, at) = *worst.lock().unwrap();
+    eprintln!(
+        "CANCEL sin cancelar: total {:.0} ms, {} consultas, mayor intervalo {gap:.1} ms (consulta {at}), cola {tail:.1} ms, {}",
+        ms(t),
+        polls.lock().unwrap(),
+        match &out {
+            Some(figure_protocol::BuildOutcome::Ready { .. }) => "Ready",
+            Some(figure_protocol::BuildOutcome::Physics { .. }) => "Physics",
+            Some(figure_protocol::BuildOutcome::Invalid { .. }) => "Invalid",
+            Some(figure_protocol::BuildOutcome::Failed(_)) => "Failed",
+            None => "None",
+        }
+    );
+    // 2. Cancelando a los N ms desde otro hilo.
+    let total = t.elapsed();
+    let at_list = std::env::var("ORIGAMI_BENCH_CANCEL_MS").unwrap_or_else(|_| {
+        let f = total.as_millis() as u64;
+        format!("{},{},{},{}", f / 10, f / 3, f / 2, f * 9 / 10)
+    });
+    for at in at_list.split(',').filter_map(|s| s.trim().parse::<u64>().ok()) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let raised = Arc::new(Mutex::new(None::<Instant>));
+        let (f2, r2) = (Arc::clone(&flag), Arc::clone(&raised));
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(at));
+            *r2.lock().unwrap() = Some(Instant::now());
+            f2.store(true, Ordering::Relaxed);
+        });
+        let cp = cp.clone();
+        let t = Instant::now();
+        let out = run_build(cp, BuildKind::Rigid, &|| !flag.load(Ordering::Relaxed));
+        let end = Instant::now();
+        canceller.join().unwrap();
+        let lag =
+            raised.lock().unwrap().map(|r| (end.saturating_duration_since(r)).as_secs_f64() * 1e3);
+        eprintln!(
+            "CANCEL a los {at} ms: devuelve a los {:.0} ms, retraso {}, resultado {}",
+            (end - t).as_secs_f64() * 1e3,
+            lag.map_or("(acabó antes)".to_string(), |l| format!("{l:.1} ms")),
+            if out.is_some() { "Some" } else { "None" }
+        );
+    }
+}
+
+/// Retraso de «Cancelar» del PLEGADO COMPLETO en el escritorio (figura y pista, el bucle que corre
+/// `final_figure::backend` en el pool): el mayor intervalo entre dos consultas de `keep_going`, con
+/// la fase en curso, sobre el FOLD de `ORIGAMI_BENCH_FILE`.
+#[test]
+#[ignore = "medición: lee ORIGAMI_BENCH_FILE"]
+fn intervalo_de_cancelar_el_plegado_completo() {
+    use figure_protocol::{run_job_and_track_staged, FigureRequest, RunProgress, TrackRequest};
+    use std::cell::{Cell, RefCell};
+    let Some(path) = std::env::var_os("ORIGAMI_BENCH_FILE") else {
+        eprintln!("OMITIDO: falta ORIGAMI_BENCH_FILE");
+        return;
+    };
+    let text = std::fs::read_to_string(&path).expect("FOLD legible");
+    let cp = formats::fold::from_fold(&text).expect("FOLD válido").cp;
+    let req = TrackRequest {
+        figure: FigureRequest {
+            protocol: figure_protocol::PROTOCOL,
+            job: 1,
+            cp,
+            work_cap: None,
+            thickness: None,
+        },
+        track: engine::fold_track::FoldTrackParams::default(),
+    };
+    let last = Cell::new(Instant::now());
+    let phase = RefCell::new(String::from("arranque"));
+    let worst = RefCell::new((0.0_f64, String::new()));
+    let polls = Cell::new(0usize);
+    let t = Instant::now();
+    let out = run_job_and_track_staged(
+        &req,
+        |_| {},
+        |p| {
+            *phase.borrow_mut() = match p {
+                RunProgress::Figure { phase, .. } => format!("figura {phase:?}"),
+                RunProgress::Track { phase, .. } => format!("pista {phase:?}"),
+            }
+        },
+        |_, _| {},
+        || {
+            let now = Instant::now();
+            let gap = (now - last.get()).as_secs_f64() * 1e3;
+            if gap > worst.borrow().0 {
+                *worst.borrow_mut() = (gap, phase.borrow().clone());
+            }
+            if gap > 200.0 {
+                eprintln!("HUECO {gap:.0} ms tras «{}»", phase.borrow());
+            }
+            polls.set(polls.get() + 1);
+            last.set(now);
+            true
+        },
+    );
+    let (gap, at) = worst.borrow().clone();
+    eprintln!(
+        "PLEGADO {:?}: total {:.0} ms, {} consultas, mayor intervalo {gap:.1} ms (tras «{at}»), cola {:.1} ms, pista {}",
+        std::path::Path::new(&path).file_name().unwrap(),
+        ms(t),
+        polls.get(),
+        last.get().elapsed().as_secs_f64() * 1e3,
+        out.as_ref().is_some_and(|o| o.track.is_some())
+    );
+}

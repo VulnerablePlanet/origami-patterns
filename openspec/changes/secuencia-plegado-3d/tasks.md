@@ -48,8 +48,8 @@ Cierre de cada lote: `cargo fmt --all -- --check`; `cargo clippy -p <crates toca
 
 - [x] 4.1 `trunk build --release --locked` en `client/`.
 - [x] 4.2 Prueba headless con agent-browser y Hu Tao: la UI responde y «Cancelar» funciona; anotar `longtask`.
-- [ ] 4.3 Prueba manual del usuario (Hu Tao web, ver mover, cancelar, repetir).
-- [ ] 4.4 `sdd-verify`, notas de versión (pistas recalculadas una vez) y PR a staging.
+- [x] 4.3 Prueba manual del usuario (Hu Tao web, ver mover, cancelar, repetir). Web: navegador automatizado; escritorio: el usuario, 2026-12-15 (cámara mientras calcula y Esc en recorrido, plegado completo y construcción).
+- [x] 4.4 `sdd-verify`, notas de versión (pistas recalculadas una vez) y PR a staging: PR #18 (notas en su descripción).
 
 ## Lote 5: arreglos de la verificacion del PR 1 (W1, S1, S2, S3, W3)
 

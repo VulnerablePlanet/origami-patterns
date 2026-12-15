@@ -120,6 +120,15 @@ pub fn workspace_ui(
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
 
+    // «Cancelar» se ofrece mientras haya ALGO que cancelar: la construcción o, en 3D, lo que el 3D
+    // calcula (ver `build_task::CancelTarget`), con la misma regla que `editor_cancel_build`.
+    let cancellable = crate::build_task::cancel_target(crate::build_task::work_in_flight(
+        editor_feedback.0 == BuildFeedback::Computing,
+        editor_mode.0,
+        &bar.physics,
+        &bar.figure,
+    ))
+    .is_some();
     // Barra compacta superior (7.3): menús (Archivo/Insertar/IA/Ayuda) + los
     // controles esenciales del flujo. El panel derecho de acciones se retiró
     // para maximizar el papel; su contenido vive ahora en la barra y los menús.
@@ -128,6 +137,7 @@ pub fn workspace_ui(
         &inference,
         &editor_mode,
         &editor_feedback,
+        cancellable,
         &mut file_action,
         &mut generator,
         &mut project,
@@ -568,6 +578,7 @@ fn top_bar(
     inference: &InferenceStateRes,
     editor_mode: &EditorModeRes,
     editor_feedback: &EditorFeedbackRes,
+    cancellable: bool,
     file_action: &mut crate::file_io::FileActionRes,
     generator: &mut crate::generators_ui::EditorGeneratorRes,
     project: &mut crate::project_session::ProjectHeaderParams,
@@ -623,7 +634,7 @@ fn top_bar(
             // En solo lectura el menú Insertar se ve apagado (T17.1).
             ui.add_enabled_ui(writable, |ui| crate::generators_ui::insert_menu(ui, generator));
             ui.separator();
-            toolbar(ui, editor_mode, editor_feedback, writer);
+            toolbar(ui, editor_mode, editor_feedback, cancellable, writer);
             // IA (7.3) al FINAL de la barra: es asistencia opcional, no el flujo
             // principal — el orden del header refleja la prioridad de uso.
             ui.separator();
@@ -646,14 +657,17 @@ fn top_bar(
 /// `Toolbar`, pintado con contexto — resalta la herramienta/modo activo,
 /// muestra las herramientas y "Simular en 3D" solo en modo editor, y el
 /// plegado solo en 3D. "Simular en 3D" en rojo si el último intento falló.
+///
+/// `cancellable`: hay algo que «Cancelar» detendría (ver `build_task::cancel_target`).
 fn toolbar(
     ui: &mut egui::Ui,
     editor_mode: &EditorModeRes,
     editor_feedback: &EditorFeedbackRes,
+    cancellable: bool,
     writer: &mut MessageWriter<UiActionMsg>,
 ) {
     let editing = editor_mode.0;
-    let computing = editor_feedback.0 == BuildFeedback::Computing;
+    let computing = cancellable;
     for spec in ui_panel::actions_in(Surface::Toolbar) {
         let (visible, active) = toolbar_entry(spec.action, editing, computing);
         if !visible {
@@ -675,7 +689,8 @@ fn toolbar(
 }
 
 /// Si una acción de la barra se pinta y si está activa, según la vista (`editing`) y si hay un
-/// cálculo del plegado en curso (`computing`). Pura, para poder probarla sin egui.
+/// cálculo que «Cancelar» detendría (`computing`: la construcción o, en 3D, lo que el 3D calcula).
+/// Pura, para poder probarla sin egui.
 fn toolbar_entry(action: UiAction, editing: bool, computing: bool) -> (bool, bool) {
     match action {
         UiAction::ToggleEditor => (true, editing),

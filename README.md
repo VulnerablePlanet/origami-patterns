@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="packaging/icons/logo.png" alt="Origami Patterns" width="160" />
+</p>
+
 # origami-patterns
 
 Plataforma de generación de **crease patterns rígidamente plegables** asistida
