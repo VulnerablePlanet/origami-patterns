@@ -52,6 +52,9 @@ file-associations = [
 
 [package.metadata.packager.nsis]
 installer-mode = "currentUser"
+# El instalador NSIS NO toma el icono de `icons` (eso es solo para WiX): sin esta linea sale el
+# generico de NSIS. La plantilla lo usa tambien para el desinstalador (`MUI_UNICON`).
+installer-icon = "../packaging/icons/icon.ico"
 template = "../packaging/nsis/installer.nsi"
 
 [package.metadata.packager.deb]

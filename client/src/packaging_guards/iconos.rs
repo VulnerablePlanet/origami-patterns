@@ -77,6 +77,41 @@ fn la_metadata_del_packager_usa_el_png_y_el_ico_definitivos() {
     assert!(!manifest.contains("PROVISIONAL"), "el icono ya no es provisional");
 }
 
+/// El texto de la seccion `[package.metadata.packager.nsis]` de `client/Cargo.toml`.
+fn seccion_nsis() -> String {
+    let manifest = read("client/Cargo.toml");
+    let inicio = manifest
+        .find("[package.metadata.packager.nsis]")
+        .expect("client/Cargo.toml tiene la seccion del packager para NSIS");
+    let resto = &manifest[inicio + 1..];
+    let fin = resto.find("\n[").map(|i| i + 1).unwrap_or(resto.len());
+    manifest[inicio..inicio + fin].to_string()
+}
+
+/// MEDIDO en el ensayo de la v0.2.0: con el `.ico` solo en `icons`, el instalador y el desinstalador
+/// salian con el icono generico de NSIS. cargo-packager 0.11.8 usa `icons` (`find_ico`) solo para
+/// WiX; el instalador NSIS lo toma de `nsis.installer-icon` (`package/nsis/mod.rs`), que rellena
+/// `{{installer_icon}}` en la plantilla.
+#[test]
+fn el_instalador_nsis_usa_el_ico_definitivo() {
+    let nsis = seccion_nsis();
+    assert!(
+        nsis.contains("installer-icon = \"../packaging/icons/icon.ico\""),
+        "sin `installer-icon` el instalador NSIS sale con el icono generico:\n{nsis}"
+    );
+}
+
+/// El desinstalador tiene su propio icono en NSIS (`MUI_UNICON`): sin definirlo sale el generico
+/// aunque el instalador lleve el logo.
+#[test]
+fn el_desinstalador_usa_el_mismo_icono_que_el_instalador() {
+    let plantilla = read("packaging/nsis/installer.nsi");
+    assert!(
+        plantilla.contains("!define MUI_UNICON \"${INSTALLERICON}\""),
+        "la plantilla NSIS no da icono al desinstalador"
+    );
+}
+
 #[test]
 fn el_ejecutable_de_windows_incrusta_el_ico() {
     let rc = read("client/icon.rc");
