@@ -512,3 +512,96 @@ No se añadieron consultas al motor: los dos huecos largos son UNA llamada indiv
 ### Comprobaciones finales (Lote 6)
 
 fmt limpio; clippy `-D warnings --all-targets` limpio (engine, client, editor-core, figure-protocol, figure-worker); `cargo check` wasm32 limpio (client, figure-worker). Pruebas `--profile ci`: 2 885 pasan, 1 falla. La que falla es `update_check::instances::…el_adaptador_real_no_ve_otras_instancias_desde_el_ejecutable_de_prueba`, y falla por el ENTORNO: comprueba que no haya ningún `origami-patterns.exe` abierto, y había uno abierto (el `.exe` de las 16:17, de antes de este lote, abierto a las 19:17; no lo lanzó este agente y no se tocó). Por esa misma razón `cargo build --profile ci -p client` no pudo reemplazar `ci/origami-patterns.exe` («Access is denied»): el ejecutable nuevo está en `ci/deps/origami_patterns.exe` y copiado como `ci/origami-patterns-lote6.exe`. `trunk build --release --locked`: OK (4 min 45 s); `client/dist` reconstruido y servido en 8081 (PID 23108, sin tocar).
+
+## PR 2, lote 6: tareas 5.1 a 5.5 (criterios, evaluate, dragon asignado, banco)
+
+Estado: 5.1-5.5 HECHAS; la linea base (5.6) NO se ha corrido. Rama `feat/banco-plegado-3d` (sobre `feat/secuencia-plegado-3d`, 26f5fd7). Strict TDD.
+
+### Commits
+
+| # | Commit | Tarea |
+|---|---|---|
+| 1 | `466e4dd` test(protocol): criterios de aceptacion ... fijados antes de medir | 5.1 (SOLO el JSON, antes de cualquier codigo de medida) |
+| 2 | test(protocol): evaluate(fila, criterios) puro y test del JSON | 5.2 |
+| 3 | test(protocol): exporta el dragon asignado y los checkerboards | 5.3 |
+| 4 | test(protocol): banco de la secuencia de plegado | 5.4, 5.5 |
+
+### Evidencia TDD
+
+| Tarea | ROJO observado | VERDE | REFACTOR |
+|---|---|---|---|
+| 5.1 | n/a (datos, sin comportamiento) | el JSON parsea (test de 5.2) | n/a |
+| 5.2 | no compilaba: `Row`, `evaluate`, `time_goal_s`, `Finding`, `Goal`, `CAUSA_SIN_IDENTIFICAR` inexistentes (44 errores) | 6/6 | `Finding::judge` unico constructor |
+| 5.3 | n/a (exportadores `#[ignore]`; sin comportamiento de produccion) | dragon asignado y 11 ida y vuelta al bit | n/a |
+| 5.4/5.5 | no compilaba: `fnv1a_hex`, `approx_share_pct`, `select_fold_files`, `worst_edges`, `limit_reason` inexistentes (15 errores) | 11/11 no ignorados | un `-0.0` en la tabla (suma vacia) se vio en el smoke y se corrigio con `fold`; el test ya aceptaba 0.0 == -0.0, asi que no lo cazaba |
+
+Triangulacion omitida en `time_goal_s`: es una constante (la regla es que NO escala), probada en 4 tamanos.
+
+### Decisiones
+
+1. **Objetivo de tiempo PLANO**: 120 s para cualquier tamano. Un patron grande no recibe mas segundos (aflojaria el objetivo y premiaria el coste super-lineal del rigido, justo lo que se investiga) y uno pequeno no recibe menos (seria inventar un objetivo no aprobado). Se informa, sin juzgar, el total y por fase.
+2. Un objetivo incumplido genera un `Finding` con causa `causa sin identificar` y soluciones vacias («sin evaluar»); nunca una causa supuesta. El traspaso sin linea base queda `Pending`, no incumplido (la linea base sale de `SECUENCIA_BASE`, un JSONL anterior).
+3. Sin pista, solo se juzga la barra (fallo). El tope de tiempo es POR FASE (`SECUENCIA_LIMITE_S`, 900 por defecto): build superado = nota con motivo y la fila sigue midiendo la pista; figura+pista superada = fila `OMITIDO: limite ...`.
+4. Veto rigido = `run_build(.., BuildKind::Rigid)` devuelve `Invalid` (como la app). `SECUENCIA_SIN_BUILD=1` lo omite y lo dice.
+5. Donde se concentra el estirado (por tramo aproximado): en el fotograma interior (muestra de 48) con la arista mas alargada, las 3 peores aristas (nodos y cara), cuantas aristas pasan de 0,10 y cuantas caras distintas. El alargamiento es respecto del PAPEL, no el «estirado propio» del motor (que descuenta el escalon de grosor): sirve para localizar, no para comparar con `strain_p99`.
+6. `serde_json` entra solo como dev-dependency.
+
+### Corpus (fuera del repo, `...\scratchpad\corpus-3d`)
+
+16 `.fold`: 11 checkerboards (ida y vuelta COMPROBADA al bit: mismas coordenadas, extremos y asignacion), hutao, genericman16, bookman, crane y `dragon_asignado.fold`. Dragon: snap (421 vertices movidos) + 2 grises promovidos + calcular M/V (128 M, 137 V, 148 F, 717 pliegues; sin tramos de completar: `Completion` no se propone tras el ajuste).
+
+### Humo
+
+Grulla (114 pliegues): completa, barra 100 %, 0 etapas aproximadas de 9, traspaso 55,3 % fuera de aproximado, build 1,1 s (no rigido: fisica), total 19,9 s, 267 058 unidades; 0 objetivos incumplidos (traspaso pendiente de base). Dragon asignado (sin build): 3/3 etapas aproximadas (82,1 / 8,8 / 9,1 % de la barra), estirado p99 0,40, 23,5 s; el estirado del colapso se reparte en 1 195 aristas / 256 caras de 8 241.
+
+## PR 2, lote 7: tarea 5.6 y causa de las etapas aproximadas (material para la 6.1)
+
+Estado: 5.6 HECHA. 5.7 y 6.1 pendientes (la 6.1 la decide el usuario). Informe completo: `linea-base.md`.
+
+- Solo documentos en `feat/banco-plegado-3d`: no cambia ningun comportamiento, asi que no hay ciclo ROJO/VERDE que anotar.
+- Experimentos en `spike/tope-por-etapa` (subida, NO se fusiona). Sin variables de entorno reproduce la linea base en todas las metricas que no son tiempo.
+- Repeticion: metricas identicas en las dos pasadas; el tiempo varia hasta un 6,3 % en los patrones de mas de 5 s (informativo).
+- Causas medidas: corte temprano equivocado (3x3_FC, 4x4), falta de trabajo (invertidas 5x5/6x6, dragon), la marcha acaba en otro equilibrio (5x5, GM16, Bookman); el colapso del 6x6 queda sin identificar.
+- Candidata propuesta: el muelle del acercamiento como rescate de la etapa que no llega, en vez de la interpolacion. Estirado < 0,10 en 7 de 7; a cambio sube el traspaso en 5 de 7 y el dragon tarda 189 s.
+- Calendario por profundidad de capa: pliega GM16 sin aproximar nada; falla en 4x4, 5x5, 6x6 y Bookman.
+- Omitidos por tiempo: 12x12_C, 12x12_PC y 15x15_C. En el 12x12_C lo que no acaba es la busqueda de hitos.
+
+## PR 2, lote 8: traspaso por barra y prueba de M con resistencia entre capas (MERGE: lo anterior no se toca)
+
+Estado: 5.6 rehecha con la medida por barra (parte A de `linea-base.md`). 5.7 y 6.1 pendientes (la 6.1 la decide el usuario). Cambio de criterio aprobado por el usuario el 2026-12-14.
+
+### Commits (`feat/banco-plegado-3d`)
+
+- `6210a24` test(protocol): el traspaso de los criterios se mide por barra, no por fotogramas (solo `sequence_criteria.json`, version 2, `traspaso_unidad: pct_barra`; ningun umbral cambia).
+- `f3b489a` test(protocol): el banco mide el traspaso por barra y el hundimiento de los cruces.
+- Documento: linea base por barra, correcciones de B a E y parte F.
+
+### Evidencia TDD
+
+| Tarea | ROJO observado | VERDE | REFACTOR |
+|---|---|---|---|
+| traspaso por barra | no compilaba: `pen_bar`, `baseline_from_text`, `traspaso_unidad` inexistentes | mismo movimiento con distinto numero de fotogramas = misma cuota; tramos conocidos; la base vieja (`pen_pct`) no se lee | tolerancia `F32_TOL = 1e-4` (el arco viene en f32: 44,9999988 frente a 45) |
+| hundimiento | no compilaba: `cross_depth`, `crossing_pairs` inexistentes (13 errores en total) | 16/16 no ignorados | `sort_by_key` (clippy) |
+
+### Datos
+
+- Linea base por barra (13 patrones, una pasada): metricas no temporales identicas a las anteriores salvo el traspaso; la maquina iba cargada (tiempos unas 2 veces mas largos con las mismas unidades).
+- Con la medida por barra M sube el traspaso en 6 de 7 (no 5 de 7 como decia la medida por fotogramas).
+
+### Spike (`spike/tope-por-etapa`, NO se fusiona)
+
+- `62f8bc4` merge de `feat/banco-plegado-3d` (el banco del spike mide por barra y conserva el volcado).
+- `1c1dfef` resistencia ligera entre capas en el muelle del rescate (`SPIKE_CONTACTO_K`, `SPIKE_CONTACTO_D0`) y salto entre fotogramas en el banco.
+- `2a8f999` el modo `apilados` mira el hito de llegada (la primera version miraba el de partida y daba lo mismo que M; datos tirados).
+- Resultado (parte F): baja el hundimiento (p90 a la mitad o menos con k 0,1), no quita la arruga, sube el traspaso por barra respecto a M en 6 de 7 y las etapas que llegan cambian sin patron (lotería). k >= 1 vuelve a estirar. Recomendacion: no añadirla a M.
+
+## PR 2, lote 9: prueba corta de dar orden al rescate (MERGE: lo anterior no se toca)
+
+Estado: prueba hecha y documentada (parte G de `linea-base.md`). 5.7 y 6.1 pendientes (la 6.1 la decide el usuario). Pedido del usuario: «si, haz la prueba corta de dar orden al rescate».
+
+- Solo documentos en `feat/banco-plegado-3d`: no cambia ningun comportamiento, asi que no hay ciclo ROJO/VERDE que anotar.
+- Spike (`spike/tope-por-etapa`, `9811218`, NO se fusiona): `SPIKE_ORDEN`, `SPIKE_ORDEN_MODO=sub|ancla`, `SPIKE_ORDEN_PASOS`, `SPIKE_ORDEN_ANCHO`, `SPIKE_ORDEN_ITERS`, `SPIKE_ORDEN_RETRASO`. Sin `SPIKE_ORDEN` reproduce M con las mismas unidades (4x4: 84 229).
+- Variantes: s4 (4 subobjetivos de angulo por profundidad), g10 (rampa de 10 con ventanas solapadas), a6 (muelle de posicion retrasado por nodo segun el orden).
+- Resultado: el curvado de las caras (p90 intra-cara) no baja de forma clara (4x4 11,3-13,5 frente a M 11,8 y base 1,9; Bookman 20,0-25,9 frente a 26,8 y 4,6; GM16 10,0-11,1 frente a 10,2 y 4,1); el traspaso sube respecto a M en 4x4 y Bookman con s4 y g10. Lo que mueve el papel en M es el muelle de posicion (Bookman: escalones 6-11), no los objetivos de angulo (los subobjetivos dejan el papel a 0,264-0,279·D). g10 certifica GM16 entero (como b, con menos unidades y mas traspaso).
+- Parada temprana: s4 y g10 fallan en 4x4 y Bookman; no se corrieron 5x5, 6x6, dragon ni 3x3_FC. Controles identicos.
+- Recomendacion: no construir el rescate ordenado; la eleccion M / interpolacion sigue siendo del usuario.
