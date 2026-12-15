@@ -101,6 +101,7 @@ VIAddVersionKey "ProductVersion" "${VERSION}"
 ; installer icon
 !if "${INSTALLERICON}" != ""
   !define MUI_ICON "${INSTALLERICON}"
+  !define MUI_UNICON "${INSTALLERICON}"
 !endif
 
 ; installer sidebar image
