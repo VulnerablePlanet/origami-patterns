@@ -184,6 +184,121 @@ Antes de construir hay una decisión del usuario: **M mejora mucho el estirado a
 - Los tiempos de la parte B posteriores a x10 se midieron con otros procesos a la vez.
 - Todo se ha medido en una sola máquina Windows; la física no es idéntica entre plataformas.
 
+## E. Prueba corta de M: de dónde sale el traspaso, cómo se mueve y qué cuesta
+
+Medido el 2026-12-14 en `spike/tope-por-etapa` (`54bf712`, no se fusiona). M es el de la parte D: muelle desde el principio solo si la etapa no llega, `SPIKE_MUELLE=0.1` y tope total x3. Base y M reproducen la parte D con las mismas unidades. Durante parte de las medidas la máquina tenía otra carga, así que los segundos de esta sección no se comparan entre sí; se comparan las **unidades**.
+
+### E1. El traspaso del banco cuenta fotogramas, y M cambia cuántos hay
+
+El banco mide el traspaso como % de **fotogramas** marcados. La interpolación de un colapso tiene muchos fotogramas (2 165 en el 3x3_FC y 2 788 en el 4x4) y el muelle unos 240. Al cambiar el reparto de fotogramas, el % se mueve aunque el papel no cambie. Medido también como % de la **barra** (arco) con traspaso:
+
+| Patrón | % fotogramas, base → M | % barra, base → M |
+|---|---|---|
+| 4x4 | 71,3 → 95,4 | 83,5 → 93,5 |
+| Bookman | 79,8 → 90,3 | 79,5 → 90,4 |
+| Dragón | 90,1 → 96,9 | 95,6 → 98,0 |
+| 5x5 | 52,2 → 52,9 | 56,4 → **79,4** |
+| 6x6 | 49,2 → 49,7 | 69,6 → **83,7** |
+| GM16 | 46,7 → **27,8** | 25,0 → 28,1 |
+| 3x3_FC | 45,2 → **9,5** | 18,2 → 18,5 |
+
+**Corrección de la parte D:** el traspaso no baja en el 3x3_FC ni en GM16, ni sube menos de 1 punto en el 5x5 y el 6x6. Por barra, M lo sube en 6 de 7 y deja igual el 3x3_FC. Con el objetivo escrito en % de fotogramas, un tramo con menos fotogramas «mejora» sin que cambie nada en pantalla. Cambiar la métrica es decisión del usuario; los umbrales no se han tocado.
+
+### E2. Dónde está el traspaso de más
+
+**Solo en las etapas que rehace el muelle.** Las etapas que M no toca conservan los mismos pares y los mismos fotogramas (4x4 e2–e5, 5x5 e4–e9, las invertidas de Bookman, que se quedan con la interpolación porque estira menos); solo cambia cuánta barra ocupan.
+
+| Etapa rehecha | Parte de la etapa con traspaso, base → M | Barra que ocupa, base → M | Primer quinto con traspaso, base → M |
+|---|---|---|---|
+| 4x4 colapso | 67 → 88 % | 50 → 53 % | 0 → 38 % |
+| Bookman colapso | 65 → 88 % | 57 → 78 % | 0 → 36 % |
+| 5x5 colapso | 75 → 95 % | 51 → 49 % | 0 → 71 % |
+| 6x6 colapso | 74 → 90 % | 60 → 71 % | 0 → 46 % |
+| Dragón colapso | 95 → 98 % | 82 → 74 % | 61 → 88 % |
+| GM16 colapso | 81 → 79 % | 31 → 35 % | 2 → 0 % |
+| 3x3_FC colapso (certificado con M) | 42 → 38 % | 43 → 49 % | 0 → 0 % |
+| Invertidas 5x5, 6x6 y dragón | 92–98 → 95–99 % | 5,8 → 16,3 y 13,9 % en el 5x5 | 80–88 → 88–95 % |
+
+Las invertidas ya se atraviesan en la base, también las que llegan por física (4x4 e2–e5: 98 % de la etapa). Con M pesan más porque su movimiento es más largo. En los colapsos, la interpolación deja limpio el primer 20–40 % de la etapa; el muelle cruza capas desde el principio, en el frente que se pliega.
+
+**Qué pares.** Cada par marcado se clasifica por la distancia entre sus caras en el grafo del patrón y por la separación de capas en los dos hitos de su tramo (grosor τ = 4,7·10⁻⁵ D). Clases: vecinas de bisagra (caras adyacentes), capa contigua (≤ 2,5 τ en un hito), capas lejanas, y sin solape (no apiladas en ninguno de los dos hitos: una parte que barre otra zona del papel).
+
+| Colapso | Pares por fotograma con traspaso, base → M | Vecinas de bisagra, base → M | Sin solape, base → M | Hundimiento mediano / p90 (τ), base → M | Hundimiento mediano / tamaño de cara, base → M |
+|---|---|---|---|---|---|
+| 4x4 | 306 → 58 | 1 → 13 % | 0 → 38 % | 13 / 85 → 34 / 104 | 0,021 → 0,051 |
+| Bookman | 912 → 728 | 3 → 5 % | 14 → 13 % | 8 / 84 → 45 / 129 | 0,008 → 0,036 |
+| 5x5 | 846 → 187 | 2 → 10 % | 16 → 16 % | 18 / 97 → 35 / 106 | 0,027 → 0,046 |
+| 6x6 | 1 129 → 278 | 1 → 10 % | 3 → 34 % | 18 / 91 → 54 / 130 | 0,026 → 0,080 |
+| Dragón | 2 218 → 2 488 | 2 → 7 % | 29 → 19 % | 9 / 48 → 29 / 84 | 0,013 → 0,044 |
+| GM16 | 2 206 → 317 | 3 → 3 % | 6 → 31 % | 26 / 113 → 41 / 125 | 0,017 → 0,027 |
+
+El hundimiento es lo que asoma, por el lado menor, cada triángulo del plano del otro (la menor de las dos medidas). El muelle da **menos cruces y más hondos**: una cara entra en otra entre un 3 y un 8 % de su tamaño (mediana) y hasta un 22 % (p90). Los pares de más de 50 τ pasan del 9–27 % al 28–53 %. Además los cruces entre vecinas de bisagra pasan del 1–3 % al 5–13 % en 5 de 6 patrones y, en 4x4, 6x6 y GM16, aparecen muchos cruces de partes que no están apiladas en ningún hito. La interpolación, en cambio, cruza sobre todo capas que ya están apiladas, a poca profundidad.
+
+### E3. Cómo se mueve
+
+Imágenes sin ventana (`spike_m_render_test`). Cada imagen tiene dos filas: arriba la base y abajo M. Las columnas son posiciones dentro de la etapa (10, 25, 40, 55, 70 y 85 % de su barra). El papel es crema por delante y azul por detrás, los triángulos con traspaso van en rojo, y la barra roja bajo cada celda mide la fracción de triángulos marcados (llena = 10 %). Las imágenes no entran en el repo.
+
+- **Colapso con la base:** todos los pliegues se cierran a la vez, con las caras casi rígidas, y el papel se encoge por igual. El rojo aparece en la segunda mitad, cuando las capas se juntan.
+- **Colapso con el muelle:** se pliega como una ola que empieza en un borde o una esquina mientras el resto sigue plano (4x4, 6x6), o se arruga como una tela (Bookman, dragón). Las caras se curvan y los pliegues se desdibujan. El rojo va en el frente de la ola desde el principio. El curvado de las caras (p90 del ángulo entre triángulos de una misma cara, mediana de la etapa) pasa de 1,8–4,7° a 10–31°, de 3 a 8 veces más.
+- **Invertidas con el muelle:** la solapa gira con un arco más amplio y, a media etapa, la capa de arriba del montón cambia de color. Las capas se cambian de orden **atravesándose** (5x5). En el dragón, que es una tira apilada, el cruce recorre la tira entera.
+- **Sin saltos:** en todos los movimientos del muelle el mayor paso entre fotogramas es como mucho 2 veces la mediana (unos 0,0065·D por fotograma). La interpolación de la base sí salta: el paso mayor llega a 28 veces la mediana en el 4x4 y a 51 en el 3x3_FC.
+
+### E4. El dragón y el tiempo
+
+**Dónde van las unidades.** El tope por etapa con 2 757 nodos deja a la marcha normal unas 4 700 unidades, así que las **tres** etapas pasan al rescate casi enseguida. Cada rescate cuesta entre 748 000 y 792 000 unidades: 21 escalones de rigidez con 40 iteraciones cada uno. Las etapas corren en paralelo, de modo que el reloj lo marca la más lenta: 152 s en esta pasada y 189 s en la de la parte D. En las dos invertidas, los escalones 0 a 8 (rigidez ≤ 10⁻⁴) no acercan nada (la distancia al hito sigue en ~0,004·D) y se llevan el 43 % de las unidades.
+
+| Variante del rescate (dragón) | Unidades | Etapa mayor | Aprox. % | Estirado p99 | % barra con traspaso |
+|---|---:|---:|---:|---:|---:|
+| M, como en la parte D | 2 350 051 | 792 482 | 73,5 | 0,095 | 98,0 |
+| Desde el escalón 6 (`DESDE=6`) | 1 515 992 | 528 991 | 73,9 | 0,095 | 98,2 |
+| Escalones de 2 en 2 (`SALTO=2`) | 1 283 809 | 415 168 | 73,3 | 0,095 | 97,9 |
+| 20 iteraciones por escalón | 1 338 017 | 440 831 | **88,9** (una invertida estira 0,0050 y deja de certificarse) | 0,095 | 96,9 |
+| Desde el 6 y de 2 en 2 (`d6s2`) | 871 347 | 286 551 | 77,1 | 0,095 | 97,7 |
+| Tope del rescate, 300 000 u | 983 860 | 305 910 | 100 (las tres agotan el tope y vuelven a la interpolación) | 0,400 | 95,6 |
+
+Un tope de unidades sin abaratar el muelle tira la ganancia: las unidades se gastan y el resultado es el de la base. Abaratar el muelle sí funciona en el dragón: `d6s2` deja su etapa mayor en un 36 % y el mismo resultado. **Estimación** por unidades de la etapa mayor: unos 55 s más ~5 s de hitos, dentro de los 120 s. Medido con la máquina cargada: 127 s. No se ha medido con la máquina libre.
+
+**Pero esa cota estropea los colapsos de los demás:**
+
+| Patrón | Estirado p99: M / `SALTO=2` / `d6s2` | Aprox. %: M / `SALTO=2` / `d6s2` | % barra con traspaso: M / `SALTO=2` / `d6s2` |
+|---|---|---|---|
+| 3x3_FC | **0,000** / 0,009 / 0,018 (deja de certificarse) | 0 / 44,3 / 38,7 | 18,5 / 25,8 / 32,1 |
+| 4x4 | 0,010 / 0,029 / 0,031 | 52,8 / 50,9 / 44,7 | 93,5 / 95,9 / 95,5 |
+| 5x5 | 0,038 / 0,042 / 0,069 | 48,5 / 41,1 / 44,2 | 79,4 / 76,6 / 73,6 |
+| 6x6 | 0,022 / 0,037 / 0,056 | 70,8 / 68,4 / 67,5 | 83,7 / 85,7 / 81,0 |
+| Bookman | 0,026 / 0,046 / 0,038 | 100 / 100 / 100 | 90,4 / 97,2 / 90,1 |
+| GM16 | 0,009 / 0,010 / 0,019 | 35,4 / 32,3 / 29,9 | 28,1 / 27,5 / 28,3 |
+| Grulla, 3x3_SC | sin cambios (mismas unidades que la base) | | |
+
+Todos siguen por debajo de 0,10, pero los escalones blandos sí importan en los colapsos: sin ellos el muelle estira de 2 a 3 veces más y el 3x3_FC pierde la certificación. La cota solo es gratis en el dragón, que es además el único patrón de más de 2 000 nodos del corpus. Aplicarla solo a las mallas grandes conservaría M en los demás y el dragón con `d6s2`, pero ese umbral saldría de un solo patrón.
+
+### E5. M con el calendario por profundidad (b)
+
+Calendario por profundidad con w = 0,5 en GM16 y en el 4x4:
+
+| Variante | GM16 | 4x4 |
+|---|---|---|
+| b con el corte y los topes de hoy, más M | el corte para la marcha en t = 0,82 y el muelle la rescata: **lo mismo que M** (35,4 % aproximado, estirado 0,009) | corte en t = 0,75 y rescate: lo mismo que M (52,8 %, estirado 0,010) |
+| b sin corte y con tope x30, más M | **llega por b**: 0 % aproximado, estirado 0,0009, 22,1 % de barra con traspaso (base: 25,0 %), 512 000 u | b no llega (0,123·D) y el acercamiento final lo deja **peor que M**: 67,2 % aproximado, estirado 0,006, 95,6 % de barra con traspaso |
+
+Combinarlos solo ayuda si b va **sin** el corte de hoy, y entonces depende del patrón: arregla GM16 y empeora el 4x4. Sigue faltando un criterio para saber de antemano a qué colapso le sirve b.
+
+### E6. Recomendación
+
+1. **M sí, como rescate**, pero sabiendo lo que se cambia. M convierte el estirado (caras alargadas un 14–44 % en la interpolación) en arrugas y cruces más hondos, sobre todo entre vecinas de bisagra y entre partes que no están apiladas. Los dos movimientos son falsos. El de M llega al hito, no salta y no estira por encima del 0,10. La regla previa del usuario admite el traspaso en el movimiento de los patrones complejos si se avisa (2026-11-13), y el estirado tiene objetivo; eso apoya a M. Pero el objetivo escrito («traspaso ≤ línea base») lo incumple en 6 de 7 midiendo por barra. Decide el usuario.
+2. **Antes de construir: medir el traspaso por barra**, no por fotogramas. Con fotogramas, M parece arreglar el 3x3_FC y GM16 y parece no tocar el 5x5 ni el 6x6, y las cuatro cosas son falsas.
+3. **Cotas del rescate:** una por etapa, como ya está. **Nada de tope de unidades** (tira la ganancia). Para el tiempo del dragón, abaratar el muelle (`d6s2`) solo en mallas grandes; en el resto, el muelle completo. El umbral de tamaño necesita más patrones grandes para no salir de uno solo.
+4. **b**, todavía no junto con M: sin el corte de hoy y con un tope 30 veces mayor, sirve a GM16 y perjudica al 4x4.
+
+### Lo que sigue sin saberse (después de E)
+
+- El tiempo del dragón con `d6s2` con la máquina libre (la estimación es de ~60 s).
+- Si algún criterio barato (nodos, profundidad, ciclos de precedencia) separa los colapsos a los que sirve b.
+- Si una energía de contacto ligera en el muelle (que hoy no sabe de capas) bajaría los cruces hondos sin volver a estirar. No se ha probado.
+- La parte D usó el traspaso por fotogramas en su tabla de decisión; las conclusiones sobre traspaso de esa tabla deben leerse con E1.
+
 ## Reproducir
 
 Rama `spike/tope-por-etapa`, banco `sequence_bench_test` con `--profile ci`. Variables: `SPIKE_TOPE_X`, `SPIKE_TOTAL_X`, `SPIKE_SIN_CORTE=1`, `SPIKE_DIARIO=<archivo>`, `SPIKE_CAL=prof|profinv|prec|precinv|azar` con `SPIKE_ANCHO`, `SPIKE_MUELLE=<estirado máximo>` y `SPIKE_MUELLE_EN=fin|corte|inicio|rescate`. Sin variables, la rama da la línea base.
+
+Parte E: `SPIKE_PARES=<archivo>` (pares marcados por fotograma, con su corte, su hundimiento y la separación de capas en los dos hitos), `SPIKE_VOLCADO=<prefijo>` (la pista entera, `.json` y `.f32`), las cotas del rescate `SPIKE_MUELLE_DESDE`, `SPIKE_MUELLE_SALTO`, `SPIKE_MUELLE_ITERS` y `SPIKE_MUELLE_TOPE`, y el pintado `spike_m_render_test` (`SPIKE_R_DUMPS=base;m`, `SPIKE_R_STAGE`, `SPIKE_R_FRACS`, `SPIKE_R_OUT`).
