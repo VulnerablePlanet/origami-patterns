@@ -29,6 +29,9 @@ fn default_plugins() -> impl PluginGroup {
 fn main() {
     let mut app = App::new();
     app.add_plugins(default_plugins()).add_plugins(ClientPlugin);
+    // Icono de la ventana y de la barra de tareas (en la web es el favicon).
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_plugins(client::window_icon::WindowIconPlugin);
     // AppImage: registra `.desktop` y tipos MIME en `~/.local/share` (solo con `$APPIMAGE`).
     // Un fallo se avisa y se sigue: jamas impide arrancar.
     #[cfg(target_os = "linux")]

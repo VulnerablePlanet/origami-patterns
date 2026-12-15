@@ -16,6 +16,8 @@ mod appimage_tools;
 mod check_binary;
 /// `.github/dependabot.yml`: solo `github-actions`, mensual, contra `staging`.
 mod dependabot;
+/// El icono: maestro, derivados y cada destino que lo usa.
+mod iconos;
 /// El desinstalador de la plantilla NSIS: desasociar sin la macro y modo pasivo.
 mod nsis_desinstalador;
 /// Las herramientas con las que se crea el instalador NSIS, fijadas por suma.
@@ -513,14 +515,6 @@ fn las_rutas_de_la_metadata_apuntan_a_archivos_versionados() {
         meta.contains("../packaging/generated/THIRD_PARTY_LICENSES.html"),
         "el HTML de licencias de terceros va como recurso (lo genera el CI)"
     );
-}
-
-#[test]
-fn el_icono_provisional_es_un_png_de_256() {
-    let bytes = fs::read(repo_root().join("packaging/icons/icon.png")).expect("icon.png");
-    assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n", "no es un PNG");
-    let be = |i: usize| u32::from_be_bytes(bytes[i..i + 4].try_into().unwrap());
-    assert_eq!((be(16), be(20)), (256, 256), "el AppImage exige un icono cuadrado de 256 px");
 }
 
 #[test]
