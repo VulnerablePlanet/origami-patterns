@@ -490,3 +490,15 @@ Triangulacion omitida en `time_goal_s`: es una constante (la regla es que NO esc
 ### Humo
 
 Grulla (114 pliegues): completa, barra 100 %, 0 etapas aproximadas de 9, traspaso 55,3 % fuera de aproximado, build 1,1 s (no rigido: fisica), total 19,9 s, 267 058 unidades; 0 objetivos incumplidos (traspaso pendiente de base). Dragon asignado (sin build): 3/3 etapas aproximadas (82,1 / 8,8 / 9,1 % de la barra), estirado p99 0,40, 23,5 s; el estirado del colapso se reparte en 1 195 aristas / 256 caras de 8 241.
+
+## PR 2, lote 7: tarea 5.6 y causa de las etapas aproximadas (material para la 6.1)
+
+Estado: 5.6 HECHA. 5.7 y 6.1 pendientes (la 6.1 la decide el usuario). Informe completo: `linea-base.md`.
+
+- Solo documentos en `feat/banco-plegado-3d`: no cambia ningun comportamiento, asi que no hay ciclo ROJO/VERDE que anotar.
+- Experimentos en `spike/tope-por-etapa` (subida, NO se fusiona). Sin variables de entorno reproduce la linea base en todas las metricas que no son tiempo.
+- Repeticion: metricas identicas en las dos pasadas; el tiempo varia hasta un 6,3 % en los patrones de mas de 5 s (informativo).
+- Causas medidas: corte temprano equivocado (3x3_FC, 4x4), falta de trabajo (invertidas 5x5/6x6, dragon), la marcha acaba en otro equilibrio (5x5, GM16, Bookman); el colapso del 6x6 queda sin identificar.
+- Candidata propuesta: el muelle del acercamiento como rescate de la etapa que no llega, en vez de la interpolacion. Estirado < 0,10 en 7 de 7; a cambio sube el traspaso en 5 de 7 y el dragon tarda 189 s.
+- Calendario por profundidad de capa: pliega GM16 sin aproximar nada; falla en 4x4, 5x5, 6x6 y Bookman.
+- Omitidos por tiempo: 12x12_C, 12x12_PC y 15x15_C. En el 12x12_C lo que no acaba es la busqueda de hitos.
