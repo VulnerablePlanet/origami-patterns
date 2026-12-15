@@ -34,8 +34,10 @@ description = "Editor de patrones de origami"
 # Segunda linea de `Description:` del `.deb`; sin ella el packager escribe ` (none)`.
 long-description = "Editor de escritorio para disenar, importar y plegar patrones de origami (crease patterns): dibuja pliegues, comprueba que el patron pliega y lo simula en 3D."
 copyright = "Copyright 2026 Sergio Andres Botero Castro. Licencia Apache-2.0"
-# PROVISIONAL (256x256 generado por `packaging/icons/make-icon.ps1`): falta el icono definitivo.
-icons = ["../packaging/icons/icon.png"]
+# Generados desde el maestro `packaging/icons/logo.png` por `packaging/icons/make-icons.py`. El PNG (256x256)
+# es para Linux (AppImage, `.desktop`); el `.ico` (16-256) para el instalador NSIS. El icono del `.exe`
+# NO sale de aqui: lo incrusta `client/build.rs`.
+icons = ["../packaging/icons/icon.png", "../packaging/icons/icon.ico"]
 # THIRD_PARTY_LICENSES.html lo genera el CI (`cargo about`, `packaging/generated/` no se versiona).
 resources = [
   { src = "../LICENSE", target = "LICENSE" },
@@ -198,6 +200,10 @@ features = [
 # allí el export es descarga del navegador y el import es pegado.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rfd = "0.15"
+# Icono de la ventana (`window_icon.rs`): `winit` y `png` ya estan en el arbol (bevy_winit, formats); sin
+# features por defecto para no cambiar las de bevy_winit.
+winit = { version = "0.30", default-features = false }
+png = "0.18.1"
 # Carpetas del sistema (datos, configuración, documentos) para ubicar la carpeta
 # de proyectos. Solo escritorio: `project-store` no la pide, `PlatformDirs` la
 # rellena el cliente.
@@ -278,6 +284,10 @@ web-sys = { version = "0.3", features = [
     # Web Worker de la figura final (F3-C1): el cálculo corre fuera del hilo de la ventana.
     "Worker", "MessageEvent", "ErrorEvent", "Location",
 ] }
+
+# Incrusta el icono en el .exe de Windows (`build.rs`): MIT, y solo hace algo si el TARGET es windows.
+[build-dependencies]
+embed-resource = "3"
 
 [dev-dependencies]
 # Carpetas temporales para probar el hilo de disco y la resolución de la raíz.
