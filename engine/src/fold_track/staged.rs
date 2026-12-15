@@ -680,7 +680,7 @@ impl StageJob {
 
     /// Un paso de la marcha de `s = 1` a `s = 0`.
     /// SPIKE: deja la marcha y lleva el papel al hito con el muelle del acercamiento.
-    fn spring(&self, u: &mut Unfold, off: f64) {
+    fn spring(&self, u: &mut Unfold, off: f64, tau: f64) {
         let lo = u.mesh.lo.as_ref().expect("malla de etapa");
         let Some((rot, tr)) = measure::kabsch(lo, &u.x) else { return };
         let anchor: Vec<V3> = lo.iter().map(|p| rot * p + tr).collect();
@@ -694,6 +694,14 @@ impl StageJob {
         };
         u.approached = Some(off);
         u.approach = Some(from);
+        if self.sprung && spike::contact_k() > 0.0 {
+            u.model.contact = Some(super::model::Contact::new(
+                &u.mesh,
+                spike::contact_k(),
+                spike::contact_d0_tau() * tau,
+                spike::contact_stacked(),
+            ));
+        }
         u.relax = None;
         u.t = 0.0;
         u.polish = Some((Relax::start(&u.model, u.x.clone(), u.cur.clone(), 0.0), 0));
@@ -706,7 +714,7 @@ impl StageJob {
             && u.model.pin.is_none()
             && u.guide.is_none()
         {
-            self.spring(&mut u, 1.0);
+            self.spring(&mut u, 1.0, env.ctx.thickness / env.ctx.d);
             self.s = 0.0;
             self.state = JobState::Unfold(u);
             return 1;
@@ -798,7 +806,7 @@ impl StageJob {
                             self.event("corte", &format!(r#","why":"{d:?}","t":{:.5}"#, u.t));
                         }
                         if doom.is_some() && spike::spring_at() == "corte" {
-                            self.spring(&mut u, off);
+                            self.spring(&mut u, off, env.ctx.thickness / env.ctx.d);
                             self.s = 0.0;
                             self.state = JobState::Unfold(u);
                             return cost;
@@ -832,6 +840,10 @@ impl StageJob {
         // ACERCAMIENTO en curso: un muelle hacia el hito, cada vez más rígido
         if let Some(level) = u.approach {
             if !r.finished(&u.model) {
+                if let Some(c) = u.model.contact.as_mut() {
+                    c.refresh(&u.mesh, &r.x);
+                    r.refresh(&u.model);
+                }
                 r.step(&u.model, &mut u.sky);
                 u.stats.lm_steps += 1;
                 u.polish = Some((r, extra));
@@ -865,6 +877,15 @@ impl StageJob {
                 // plano a ±π no tiene vuelta definida) y se afina sin muelle
                 u.model.anchor = None;
                 u.approach = None;
+                if let Some(c) = u.model.contact.take() {
+                    self.event(
+                        "contacto",
+                        &format!(
+                            r#","refrescos":{},"pares":{},"activos":{}"#,
+                            c.refreshes, c.pairs_seen, c.active_seen
+                        ),
+                    );
+                }
                 let cur = hinge_branches(&u.model, &r.x);
                 u.polish = Some((Relax::start(&u.model, r.x.clone(), cur, 0.0), 0));
             }

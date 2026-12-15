@@ -481,3 +481,24 @@ pub(super) fn spring_cap() -> u64 {
     static V: OnceLock<Option<f64>> = OnceLock::new();
     V.get_or_init(|| opt_num("SPIKE_MUELLE_TOPE")).map_or(0, |v| v as u64)
 }
+
+// ---------------------------------------------------------------- prueba M con contacto ligero
+
+/// `SPIKE_CONTACTO_K`: rigidez de la resistencia entre capas en el muelle del RESCATE (0 = sin).
+pub(super) fn contact_k() -> f64 {
+    static V: OnceLock<f64> = OnceLock::new();
+    *V.get_or_init(|| opt_num("SPIKE_CONTACTO_K").unwrap_or(0.0))
+}
+
+/// `SPIKE_CONTACTO_D0`: hundimiento admitido antes de penalizar, en GROSORES (2 por defecto).
+pub(super) fn contact_d0_tau() -> f64 {
+    static V: OnceLock<f64> = OnceLock::new();
+    *V.get_or_init(|| opt_num("SPIKE_CONTACTO_D0").unwrap_or(2.0))
+}
+
+/// `SPIKE_CONTACTO_MODO`: `todos` (por defecto) o `apilados` (solo pares que se solapan en
+/// planta en el hito de llegada).
+pub(super) fn contact_stacked() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("SPIKE_CONTACTO_MODO").is_ok_and(|v| v == "apilados"))
+}

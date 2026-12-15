@@ -100,6 +100,8 @@ pub(crate) struct Model {
     pub plane: Option<(Vec<(V3, V3)>, f64)>,
     /// SPIKE: ventana `(t0, t1)` de cada pliegue (`None` = todos a la vez, como en la base).
     pub sched: Option<Vec<[f64; 2]>>,
+    /// SPIKE `prueba-m-contacto`: resistencia ligera entre capas (solo en el muelle del rescate).
+    pub contact: Option<Contact>,
 }
 
 pub(crate) struct Eval {
@@ -127,7 +129,7 @@ impl Model {
                 (ap, af, al)
             })
             .collect();
-        Model { mesh, p, area, anchor: None, pin: None, plane: None, sched: None }
+        Model { mesh, p, area, anchor: None, pin: None, plane: None, sched: None, contact: None }
     }
 
     /// Peso `s⁴` del calendario de los largos de reposo (y de la trayectoria de lo atado).
@@ -315,6 +317,19 @@ impl Model {
                 }
             }
         }
+        if let Some(c) = &self.contact {
+            for &(i, n, p0) in &c.act {
+                let h = -n.dot(&(x[i] - p0)) - c.d0;
+                if h <= 0.0 {
+                    continue;
+                }
+                e += 0.5 * c.k * h * h;
+                g[i] -= n * (c.k * h);
+                if let Some((s, _)) = sky.as_mut() {
+                    s.add(i, i, &(n * n.transpose() * c.k));
+                }
+            }
+        }
         if let Some((s, mu)) = sky {
             s.add_marquardt(mu, 1e-9);
         }
@@ -346,6 +361,12 @@ impl Relax {
         let ev = m.eval(&x, &cur, t, None);
         let gmax = gmax_of(&ev.g);
         Relax { x, cur, t, ev, gmax, it: 0, mu: m.p.mu, fails: 0, path: Vec::new() }
+    }
+
+    /// SPIKE: la energía cambió de definición (contacto refrescado): se vuelve a evaluar.
+    pub fn refresh(&mut self, m: &Model) {
+        self.ev = m.eval(&self.x, &self.cur, self.t, None);
+        self.gmax = gmax_of(&self.ev.g);
     }
 
     pub fn finished(&self, m: &Model) -> bool {
@@ -396,6 +417,110 @@ impl Relax {
             // ni con el factor fresco baja: más amortiguamiento
             self.mu *= 10.0;
             self.fails += 1;
+        }
+    }
+}
+
+/// SPIKE `prueba-m-contacto` (no se fusiona): resistencia LIGERA entre capas para el muelle del
+/// RESCATE. Un par de triángulos que se atraviesa (Möller, sin nodo común) y NO son vecinos de
+/// bisagra (sus caras no comparten arista) aporta, si se hunde más de `d0`, una penalización
+/// `k·(h − d0)²/2` sobre el nodo que más asoma por el lado MENOR del plano del otro (`h` = lo que
+/// asoma). El plano y el par se CONGELAN en cada paso de Newton ([`Contact::refresh`]): dentro del
+/// paso la energía es exacta y el Armijo vale; entre pasos se vuelve a mirar quién se cruza.
+pub(crate) struct Contact {
+    pub k: f64,
+    /// Hundimiento admitido (unidades de D) antes de penalizar.
+    pub d0: f64,
+    /// Pares de caras vecinas de bisagra (excluidos).
+    pub hinge_nb: std::collections::HashSet<(usize, usize)>,
+    /// Modo `apilados`: solo pares que se solapan en planta en el hito de llegada (`lo`).
+    pub stacked: Option<Vec<V3>>,
+    /// Restricciones del paso: `(nodo, n, p0)`; hundimiento = `−n·(x − p0)`.
+    pub act: Vec<(usize, V3, V3)>,
+    /// Contadores (diario).
+    pub refreshes: u64,
+    pub pairs_seen: u64,
+    pub active_seen: u64,
+}
+
+impl Contact {
+    pub fn new(mesh: &SimMesh, k: f64, d0: f64, stacked: bool) -> Contact {
+        let mut edge: std::collections::HashMap<(usize, usize), usize> = Default::default();
+        let mut hinge_nb = std::collections::HashSet::new();
+        for (ti, t) in mesh.tris.iter().enumerate() {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let key = (a.min(b), a.max(b));
+                if let Some(&o) = edge.get(&key) {
+                    let (fa, fb) = (mesh.tri_face[o], mesh.tri_face[ti]);
+                    if fa != fb {
+                        hinge_nb.insert((fa.min(fb), fa.max(fb)));
+                    }
+                } else {
+                    edge.insert(key, ti);
+                }
+            }
+        }
+        Contact {
+            k,
+            d0,
+            hinge_nb,
+            stacked: if stacked { mesh.lo.clone() } else { None },
+            act: Vec::new(),
+            refreshes: 0,
+            pairs_seen: 0,
+            active_seen: 0,
+        }
+    }
+
+    /// Mira quién se cruza en `x` y congela sus planos para el paso siguiente.
+    pub fn refresh(&mut self, mesh: &SimMesh, x: &[V3]) {
+        self.refreshes += 1;
+        self.act.clear();
+        let pairs = super::measure::penetrating_pairs(&mesh.tris, x);
+        for (a, b) in pairs {
+            let (fa, fb) = (mesh.tri_face[a], mesh.tri_face[b]);
+            if fa != fb && self.hinge_nb.contains(&(fa.min(fb), fa.max(fb))) {
+                continue;
+            }
+            let (ta, tb) = (mesh.tris[a], mesh.tris[b]);
+            if let Some(lo) = &self.stacked {
+                if super::measure::pair_gap(ta, tb, lo).is_none() {
+                    continue;
+                }
+            }
+            self.pairs_seen += 1;
+            // de las dos orientaciones, la que menos asoma
+            let mut best: Option<(f64, usize, V3, V3)> = None;
+            for (t, s) in [(ta, tb), (tb, ta)] {
+                let n = (x[s[1]] - x[s[0]]).cross(&(x[s[2]] - x[s[0]]));
+                let nn = n.norm();
+                if nn < 1e-300 {
+                    continue;
+                }
+                let mut n = n / nn;
+                let p0 = x[s[0]];
+                let d = t.map(|v| (x[v] - p0).dot(&n));
+                let pos = d.iter().copied().fold(0.0, f64::max);
+                let neg = d.iter().copied().fold(0.0, |m: f64, v| m.max(-v));
+                // el lado MENOR queda negativo: se empuja hacia +n
+                if pos < neg {
+                    n = -n;
+                }
+                let d = t.map(|v| (x[v] - p0).dot(&n));
+                let (vi, h) = (0..3)
+                    .map(|i| (t[i], -d[i]))
+                    .max_by(|p, q| p.1.total_cmp(&q.1))
+                    .expect("tres nodos");
+                if best.as_ref().is_none_or(|b| h < b.0) {
+                    best = Some((h, vi, n, p0));
+                }
+            }
+            if let Some((h, vi, n, p0)) = best {
+                if h > self.d0 {
+                    self.active_seen += 1;
+                    self.act.push((vi, n, p0));
+                }
+            }
         }
     }
 }
