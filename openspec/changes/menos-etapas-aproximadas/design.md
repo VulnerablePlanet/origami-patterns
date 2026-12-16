@@ -76,7 +76,7 @@ Un rescate cuesta entre 2 000 (3x3_FC) y 158 000 unidades (6x6, etapa 1), y hast
 - **El tope de toda la pista se respeta** (`DEFAULT_STAGED_CAP`, 1,5 M). El rescate gasta de ese mismo presupuesto. El de la prueba corta (`SPIKE_TOTAL_X=3`) NO se porta: era para M sin cotas en el dragón (2,35 M); Mf con `d6s2` cabe (860 000).
 - **Tope por etapa** (`stage_units_cap`): sigue siendo el de la marcha normal. Es el que dispara el rescate y no lo limita a él.
 - **Tope propio del rescate, nuevo**: `RESCUE_UNITS_CAP` = 400 000 unidades por rescate, contadas desde que empieza. Es un 30 % sobre el rescate más caro medido (303 000, dragón). Agotado, la etapa vuelve a la interpolación (`abandon` con la causa original). Sin él, un rescate patológico podría comerse todo el tope de la pista y dejar sin presupuesto a las demás etapas.
-- **Reloj**: los rescates corren en paralelo, uno por etapa, como las etapas. Medido en la prueba: Bookman ~60 s y dragón ~160 s de rescate, frente a ~15 s y ~35 s de la base. Es el coste aceptado del cambio; se informa, no se esconde.
+- **Reloj**: los rescates corren en paralelo, uno por etapa, como las etapas. Medido con la máquina libre (`verify-report.md`): Bookman 44 s y dragón 88 s de pista, frente a 20 s y 21 s de la base; todos los patrones quedan bajo 120 s. Es el coste aceptado del cambio; se informa, no se esconde.
 
 ## Cancelación
 
