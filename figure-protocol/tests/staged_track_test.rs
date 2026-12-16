@@ -741,6 +741,48 @@ fn una_etapa_que_el_resolvedor_no_consigue_sale_como_tramo_aproximado() {
     assert!(m.strain_motion_p99_max < 5e-3, "{:e}", m.strain_motion_p99_max);
 }
 
+/// GARANTIZA: una COSTURA entre etapas mayor que [`CONTINUITY_MAX`] ya no tumba la pista entera
+/// (antes: `Unavailable { Discontinuous }`). MEDIDO en un 5×5 de la comunidad: 8 costuras de
+/// 0,031·D. Aquí se provocan desplazando la etapa central de la Miura de 3 etapas 0,05·D: la
+/// pista sale COMPLETA hasta el 100 %, cada costura queda cubierta por un PUENTE aproximado
+/// marcado con su causa (el salto y su tamaño), ningún paso de la barra supera el umbral, y la
+/// figura final sigue siendo la certificada.
+#[test]
+fn una_costura_grande_no_tumba_la_pista_y_se_cubre_con_puentes_marcados() {
+    let (convex, fig) = miura_tres_etapas();
+    let (full, _) = run_with(&convex, &fig, always(), 64);
+    let offset = 0.05;
+    let mut job = FoldTrackJob::with_layers(&convex, &fig, always()).with_test_seam(1, offset);
+    while let TrackStep::Running { .. } = job.step(64) {}
+    let track = job.into_outcome().unwrap();
+    let m = &track.metrics;
+    assert_eq!(track.status, TrackStatus::Complete, "{:?} {m:?}", track.status);
+    assert!(m.failure.is_none());
+    assert!((m.seam_max - offset).abs() < 1e-3, "la costura se mide: {:e}", m.seam_max);
+    assert!(m.disp_max <= CONTINUITY_MAX, "salto {:e}", m.disp_max);
+    assert_eq!((track.arc[0], *track.arc.last().unwrap()), (0.0, 1.0));
+    assert_eq!(*track.fold_t.last().unwrap(), 1.0);
+    assert!(m.pen_measured && m.pen_end == 0);
+    assert_eq!(track.frame(track.frame_count() - 1), full.frame(full.frame_count() - 1));
+    // las dos costuras (entrada y salida de la etapa 2 de la barra), cada una con su puente
+    let stages: Vec<u32> = m.approximate.iter().map(|a| a.stage).collect();
+    assert_eq!(stages, vec![2, 3], "{:?}", m.approximate);
+    for a in &m.approximate {
+        assert!(a.is_seam_bridge(), "{a:?}");
+        assert_eq!(a.kind, StageFailKind::Discontinuous);
+        match a.limit {
+            TrackLimit::Discontinuous { disp_max } => {
+                assert!((disp_max - offset).abs() < 1e-3, "{a:?}")
+            }
+            ref other => panic!("{other:?}"),
+        }
+        assert!(a.frame_first < a.frame_last && a.disp_max <= CONTINUITY_MAX, "{a:?}");
+    }
+    // los puentes se suman a los fotogramas: los hitos se renumeran y siguen crecientes
+    assert!(track.frame_count() > full.frame_count());
+    assert!(m.milestones.windows(2).all(|w| w[0].frame < w[1].frame));
+}
+
 /// Umbral del estirado propio p99 de un tramo aproximado (ver el barrido de corpus).
 const APPROX_STRAIN_MAX: f64 = 0.25;
 

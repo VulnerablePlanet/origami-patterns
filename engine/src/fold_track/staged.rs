@@ -1175,6 +1175,8 @@ pub(super) struct Run {
     eff_stages: Option<u32>,
     /// Etapas cuyo resolvedor físico se anula (solo tests).
     force_fail: Vec<usize>,
+    /// Etapa cuyos fotogramas se desplazan al armar la pista, y cuánto (solo tests).
+    test_seam: Option<(usize, f64)>,
     /// Los tramos aproximados de la pista armada.
     approximate: Vec<super::ApproxSegment>,
     /// El tope de trabajo ya se pasó: lo que queda se resuelve como tramo aproximado.
@@ -1211,6 +1213,7 @@ impl Run {
     fn new(ctx: Ctx, threads: usize) -> Run {
         Run {
             force_fail: Vec::new(),
+            test_seam: None,
             approximate: Vec::new(),
             over_cap: false,
             variant: None,
@@ -1341,6 +1344,7 @@ impl FoldTrackJob {
         self.cap = cap;
         let mut run = Run::new(ctx, self.threads);
         run.force_fail.clone_from(&self.force_fail);
+        run.test_seam = self.test_seam;
         run.variant = self.test_variant;
         self.staged = Some(Box::new(run));
         self.stage = Stage::Milestones(Box::new(mj));
@@ -1367,6 +1371,18 @@ impl FoldTrackJob {
         self.force_fail.push(stage);
         if let Some(run) = self.staged.as_mut() {
             run.force_fail.push(stage);
+        }
+        self
+    }
+
+    /// Interruptor de TEST: al armar la pista, los fotogramas de la etapa `stage` (índice de la
+    /// cadena) se desplazan `offset` (fracción de D) en x, como si su pose no casara con la de sus
+    /// vecinas: dos COSTURAS de ese tamaño, a la entrada y a la salida de la etapa.
+    #[doc(hidden)]
+    pub fn with_test_seam(mut self, stage: usize, offset: f64) -> FoldTrackJob {
+        self.test_seam = Some((stage, offset));
+        if let Some(run) = self.staged.as_mut() {
+            run.test_seam = self.test_seam;
         }
         self
     }
@@ -1659,6 +1675,9 @@ impl FoldTrackJob {
             let n0 = frames.len();
             let approx = d.approx;
             let mut fs: Vec<Frame> = d.frames.into_iter().rev().collect();
+            if let Some((_, off)) = run.test_seam.filter(|&(s, _)| s == d.i) {
+                fs.iter_mut().flat_map(|f| f.x.iter_mut()).for_each(|p| p.x += off);
+            }
             if n0 > 0 {
                 seam_max = seam_max.max(measure::max_displacement(&fs[0].x, &frames[n0 - 1].x));
             }
@@ -1692,6 +1711,32 @@ impl FoldTrackJob {
             ms.push(hito);
             stage_units.push(d.units);
         }
+        // un salto (costura o dentro de una etapa) no tumba la pista: se cubre con un PUENTE
+        // aproximado cuyo traspaso se marca como el de cualquier tramo (ver [`super::bridge`])
+        let (tau, threads) = (run.ctx.thickness / run.ctx.d, run.threads);
+        let stages = chain.milestones.len().saturating_sub(1) as u32;
+        let measure_bridge = |a: &Frame, b: &Frame, made: &[Frame]| {
+            let mut marks = Marks {
+                tau,
+                stage_of: vec![0; made.len()],
+                ends: vec![Arc::new((a.x.clone(), b.x.clone()))],
+                touch: Default::default(),
+            };
+            let measured = super::measure_frames(&common, made, threads).into_iter();
+            measured
+                .enumerate()
+                .map(|(k, (pairs, s))| (marks.marked(k, &common.tris, &made[k].x, &pairs), s))
+                .collect()
+        };
+        super::bridge::bridge_jumps(
+            &mut frames,
+            &mut pen,
+            &mut strain_p99,
+            &mut ms,
+            &mut segments,
+            stages,
+            measure_bridge,
+        );
         run.approximate = segments;
         run.stage_units = stage_units;
         run.strain_motion = strain;
