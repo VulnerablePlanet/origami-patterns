@@ -54,6 +54,7 @@
 //! MONTAÑA uno positivo.
 
 mod approx;
+mod bridge;
 mod cut;
 #[doc(hidden)]
 pub mod facets;
@@ -293,6 +294,15 @@ pub struct ApproxSegment {
     pub by_face: bool,
     /// Unidades de trabajo que gastó el intento físico antes de rendirse.
     pub physical_units: u64,
+}
+
+impl ApproxSegment {
+    /// ¿Es el PUENTE de un salto entre etapas (ver `bridge`), y no una etapa que no se pudo
+    /// calcular? Un puente lleva la causa `Discontinuous` y ningún intento físico propio: la
+    /// etapa sí se calculó, lo aproximado es el empalme.
+    pub fn is_seam_bridge(&self) -> bool {
+        matches!(self.limit, TrackLimit::Discontinuous { .. }) && self.physical_units == 0
+    }
 }
 
 /// Un hito de la pista por etapas: un estado plano certificado por el que pasa la barra.
@@ -562,6 +572,8 @@ pub struct FoldTrackJob {
     /// Interruptor de TEST ([`FoldTrackJob::with_test_fail_stage`]): etapas cuyo resolvedor físico
     /// se anula (la etapa «no llega», sin fusiones).
     force_fail: Vec<usize>,
+    /// Interruptor de TEST ([`FoldTrackJob::with_test_seam`]): etapa desplazada y cuánto.
+    test_seam: Option<(usize, f64)>,
     /// SOLO medidas: variante única del tramo aproximado.
     test_variant: Option<approx::Variant>,
 }
@@ -602,6 +614,7 @@ impl FoldTrackJob {
             fallback: None,
             threads: staged::default_threads(),
             force_fail: Vec::new(),
+            test_seam: None,
             test_variant: None,
         }
     }
