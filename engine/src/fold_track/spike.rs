@@ -677,3 +677,10 @@ pub(super) fn spring_kf() -> f64 {
     static V: OnceLock<Option<f64>> = OnceLock::new();
     V.get_or_init(|| opt_num("SPIKE_MUELLE_KF")).unwrap_or(1.0)
 }
+
+/// `SPIKE_MARCHA_KF`: multiplica la rigidez de las bisagras de CARA en `Params::staged()` (la marcha
+/// normal, el afinado, el acercamiento y, encima de sus propios multiplicadores, P y M).
+pub(super) fn march_kf() -> f64 {
+    static V: OnceLock<Option<f64>> = OnceLock::new();
+    V.get_or_init(|| opt_num("SPIKE_MARCHA_KF")).unwrap_or(1.0)
+}

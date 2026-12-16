@@ -54,7 +54,11 @@ impl Params {
     /// admitido 1e-6 (da el mismo empalme que 1e-7, ≤ 0,008 %·D, con 2,5x menos pasos), barras
     /// con rigidez fijada a partir de 1e-3·D y sin membrana en las agujas de área < 1e-7.
     pub fn staged() -> Params {
-        Params { gtol: 1e-6, lfloor: 1e-3, area_floor: 1e-7, ..Params::default() }
+        let d = Params::default();
+        // SPIKE `posturas-intermedias`: `SPIKE_MARCHA_KF` multiplica la rigidez de las bisagras de
+        // CARA en todo tramo por etapas (1 = la base)
+        let kf = d.kf * super::spike::march_kf();
+        Params { gtol: 1e-6, lfloor: 1e-3, area_floor: 1e-7, kf, ..d }
     }
 }
 
