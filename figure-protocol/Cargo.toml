@@ -24,3 +24,5 @@ nalgebra = "0.33"
 # y escribe el JSONL del banco. NUNCA entra en el cable ni en `[dependencies]` (los f64 del cable
 # van como bits con postcard; serde_json no es exacto con floats).
 serde_json = "1"
+# SPIKE `tope-por-etapa` (no se fusiona): pinta fotogramas de la pista a PNG.
+tiny-skia = "0.12"

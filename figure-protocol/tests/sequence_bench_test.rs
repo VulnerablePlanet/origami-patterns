@@ -934,6 +934,9 @@ fn measure(
         m.pen_in_approx_pct = pb.in_approx_pct;
         m.pen_out_approx_pct = pb.out_approx_pct;
         m.depth = crossing_depth(t, thickness);
+        if let Some(prefix) = std::env::var_os("SPIKE_VOLCADO") {
+            spike_dump(t, &std::path::PathBuf::from(prefix));
+        }
         m.stages = met.stages;
         m.work_units = met.work_units;
         m.strain_motion_p99_max = met.strain_motion_p99_max;
@@ -951,11 +954,71 @@ fn measure(
                 "physical_units": a.physical_units,
                 "bar_pct": approx_share_pct(&t.arc, &[(a.frame_first, a.frame_last)]),
                 "where": concentration(t, a.frame_first, a.frame_last),
+                "jump": spike_jumps(t, a.frame_first, a.frame_last),
             }));
         }
     }
     m.row = row;
     Outcome::Measured(Box::new(m))
+}
+
+/// SPIKE (no se fusiona): salto entre fotogramas de un tramo (mayor desplazamiento de un nodo
+/// de un fotograma al siguiente, en fraccion de D): el mayor, la mediana y su cociente.
+fn spike_jumps(t: &FoldTrack, first: u32, last: u32) -> serde_json::Value {
+    let (first, last) = (first as usize, (last as usize).min(t.frame_count().saturating_sub(1)));
+    let mut steps: Vec<f64> = (first..last)
+        .map(|k| {
+            let (a, b) = (t.frame(k), t.frame(k + 1));
+            (0..t.node_count())
+                .map(|i| {
+                    (0..3).map(|c| f64::from(b[3 * i + c] - a[3 * i + c]).powi(2)).sum::<f64>()
+                })
+                .fold(0.0, f64::max)
+                .sqrt()
+                / t.diagonal
+        })
+        .filter(|&d| d > 0.0)
+        .collect();
+    if steps.is_empty() {
+        return serde_json::Value::Null;
+    }
+    steps.sort_by(f64::total_cmp);
+    let max = steps[steps.len() - 1];
+    let med = steps[steps.len() / 2];
+    serde_json::json!({ "max": max, "med": med, "ratio": max / med, "steps": steps.len() })
+}
+
+/// SPIKE (no se fusiona): vuelca la pista entera, `prefijo.json` (malla, hitos, tramos, barra,
+/// traspaso marcado) y `prefijo.f32` (los fotogramas, f32 little-endian), para mirarla fuera.
+fn spike_dump(t: &FoldTrack, prefix: &std::path::Path) {
+    let met = &t.metrics;
+    let meta = serde_json::json!({
+        "diagonal": t.diagonal,
+        "nodes": t.node_count(),
+        "frames": t.frame_count(),
+        "paper": t.paper,
+        "triangles": t.triangles,
+        "tri_face": t.tri_face,
+        "fold_t": t.fold_t,
+        "arc": t.arc,
+        "pen_offsets": t.pen_offsets,
+        "pen_tris": t.pen_tris,
+        "milestones": met.milestones.iter().map(|m| serde_json::json!({
+            "index": m.index, "frame": m.frame, "u": m.u, "t": m.t, "folded": m.folded,
+            "op": format!("{:?}", m.op), "creases": m.creases.len(),
+        })).collect::<Vec<_>>(),
+        "approximate": met.approximate.iter().map(|a| serde_json::json!({
+            "stage": a.stage, "frame_first": a.frame_first, "frame_last": a.frame_last,
+            "op": format!("{:?}", a.op), "strain_p99": a.strain_p99,
+        })).collect::<Vec<_>>(),
+    });
+    let mut p = prefix.as_os_str().to_owned();
+    p.push(".json");
+    std::fs::write(&p, meta.to_string()).expect("volcado json");
+    let mut p = prefix.as_os_str().to_owned();
+    p.push(".f32");
+    let bytes: Vec<u8> = t.frames.iter().flat_map(|v| v.to_le_bytes()).collect();
+    std::fs::write(&p, bytes).expect("volcado f32");
 }
 
 fn baseline_from(path: Option<std::ffi::OsString>) -> BTreeMap<String, f64> {

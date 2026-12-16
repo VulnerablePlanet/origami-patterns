@@ -69,9 +69,9 @@ impl Watch {
     /// rad; 0 si el tramo no lo mide, ver [`AngleScope`]). `Some` si el intento ya no llega.
     pub(super) fn observe(&mut self, off: f64, angle: f64) -> Option<Doom> {
         let off0 = *self.off0.get_or_insert(off);
-        self.angles = if angle >= DOOM_ANGLE_ERR { self.angles + 1 } else { 0 };
+        self.angles = if angle >= DOOM_ANGLE_ERR { self.angles.saturating_add(1) } else { 0 };
         let far = off >= DOOM_RISE_MIN_OFF && off >= DOOM_RISE * off0;
-        self.receding = if far { self.receding + 1 } else { 0 };
+        self.receding = if far { self.receding.saturating_add(1) } else { 0 };
         if self.angles >= DOOM_HITS {
             Some(Doom::Angles)
         } else if self.receding >= DOOM_HITS {

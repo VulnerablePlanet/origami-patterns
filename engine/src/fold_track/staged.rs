@@ -42,6 +42,7 @@ use super::cut::{hinge_angle_error, AngleScope, Watch};
 use super::math::{self, Skyline, V3};
 use super::mesh::SimMesh;
 use super::model::{Model, Params, Relax};
+use super::spike;
 use super::stage::{
     build_stage_mesh, kinematic_simple, make_guide, quiet_pin, strain_motion_p99, Band, Guide,
     Kinematic, Resampler, BAND_ITERS, GUIDE_ITERS,
@@ -280,6 +281,16 @@ struct StageJob {
     /// La etapa se resuelve como TRAMO APROXIMADO (ver [`super::approx`]) y la causa por la que
     /// el camino físico no llegó.
     approx: Option<FailInfo>,
+    /// SPIKE: la etapa ya se intenta con el muelle desde el principio (rescate).
+    sprung: bool,
+    /// SPIKE `rescate-ordenado`: ventanas por pliegue del rescate y subobjetivo en curso `(j, n)`.
+    order_sched: Option<Vec<[f64; 2]>>,
+    order: Option<(usize, usize)>,
+    /// SPIKE `rescate-ordenado`, modo `ancla`: retraso de cada nodo y escalones extra del muelle.
+    order_lag: Option<Vec<f64>>,
+    extra_levels: usize,
+    /// SPIKE: los fotogramas medidos son los de la interpolación geométrica.
+    geo: bool,
     /// El tramo aproximado salió por la variante de caras rígidas.
     by_face: bool,
     /// ¿El intento en curso va con la guía rígida? ¿Con lo quieto atado? ¿Generado?
@@ -292,6 +303,8 @@ struct StageJob {
     stats: UnfoldStats,
     /// `s` local del intento en curso (1 → 0), para el avance.
     s: f64,
+    /// SPIKE: reloj gastado por la etapa.
+    secs: f64,
 }
 
 impl StageJob {
@@ -312,6 +325,12 @@ impl StageJob {
             solved: false,
             forced: false,
             approx: None,
+            sprung: false,
+            order_sched: None,
+            order: None,
+            order_lag: None,
+            extra_levels: 0,
+            geo: false,
             by_face: false,
             guided: false,
             pinned: false,
@@ -320,6 +339,21 @@ impl StageJob {
             attempt_start: 0,
             stats: UnfoldStats::default(),
             s: 1.0,
+            secs: 0.0,
+        }
+    }
+
+    /// SPIKE: un suceso de la etapa en el diario.
+    fn event(&self, what: &str, extra: &str) {
+        if spike::logging() {
+            spike::log(&format!(
+                r#"{{"ev":"{what}","stage":{},"lo":{},"units":{},"secs":{:.3},"s":{:.5}{extra}}}"#,
+                self.i + 1,
+                self.lo,
+                self.units,
+                self.secs,
+                self.s
+            ));
         }
     }
 
@@ -384,11 +418,13 @@ impl StageJob {
     /// Una ronda: pasos atómicos hasta gastar `budget` unidades o terminar. Devuelve el gasto.
     fn round(&mut self, env: &Env, budget: u64) -> u64 {
         let mut spent = 0;
+        let t0 = std::time::Instant::now();
         while !self.finished() && spent < budget {
             let cost = self.step(env);
             self.units += cost;
             spent += cost;
         }
+        self.secs += t0.elapsed().as_secs_f64();
         spent
     }
 
@@ -419,6 +455,7 @@ impl StageJob {
         creases: Vec<u32>,
         faces: Vec<u32>,
     ) {
+        self.event("falla", &format!(r#","kind":"{kind:?}","n":{}"#, creases.len()));
         self.state = JobState::Failed(Box::new(FailInfo { kind, limit, op, creases, faces }));
     }
 
@@ -521,6 +558,43 @@ impl StageJob {
         let mut model = Model::new(Arc::clone(&mesh), params);
         self.pinned = pin.is_some();
         model.pin = pin;
+        if stage_op(env.chain, i, self.lo).is_some_and(|o| o.kind == OperationKind::Collapse) {
+            let asg = &hi.assignment;
+            if spike::logging() {
+                let p = spike::precedence(&env.ctx.cp, asg);
+                let d = spike::depths(&model, asg.len());
+                let dmax = d.iter().flatten().copied().fold(0.0, f64::max);
+                let mut per = vec![0usize; p.levels];
+                p.level.iter().flatten().for_each(|&l| per[l] += 1);
+                self.event(
+                    "precedencia",
+                    &format!(
+                        r#","folded":{},"deg4":{},"deg4_seq":{},"more":{},"classes":{},"levels":{},"self_conflict":{},"cyc_classes":{},"cyc_creases":{},"prof_max":{dmax:.1},"por_nivel":{per:?}"#,
+                        p.folded,
+                        p.deg4,
+                        p.deg4_seq,
+                        p.more,
+                        p.classes,
+                        p.levels,
+                        p.self_conflict,
+                        p.cyc_classes,
+                        p.cyc_creases
+                    ),
+                );
+            }
+            model.sched = spike::calendar(&model, &env.ctx.cp, asg);
+            if let Some(w) = &model.sched {
+                // la ventana es más corta que todo el tramo: el paso de t, en proporción
+                let w = w[0][1] - w[0][0];
+                model.p.dt0 *= w;
+                model.p.dtmin *= w;
+            }
+        }
+        if self.sprung {
+            self.order_sched = spike::order_key().and_then(|k| {
+                spike::order_windows(&model, &env.ctx.cp, &hi.assignment, k, spike::order_width())
+            });
+        }
         let sky = Skyline::new(mesh.paper.len(), &model.adjacency());
         let step_cost = 1 + sky.flops() / UNIT_FLOPS;
         let cur: Vec<f64> = mesh
@@ -536,6 +610,16 @@ impl StageJob {
         self.guided = guide.is_some();
         self.attempt_start = self.units;
         self.s = 1.0;
+        self.event(
+            "marcha",
+            &format!(
+                r#","op":"{:?}","guided":{},"pinned":{},"step_cost":{step_cost},"nodes":{}"#,
+                stage_op(env.chain, i, self.lo).map(|o| o.kind),
+                self.guided,
+                self.pinned,
+                mesh.paper.len()
+            ),
+        );
         self.state = JobState::Unfold(Box::new(Unfold {
             mesh,
             model,
@@ -610,7 +694,76 @@ impl StageJob {
     }
 
     /// Un paso de la marcha de `s = 1` a `s = 0`.
+    /// SPIKE: deja la marcha y lleva el papel al hito con el muelle del acercamiento.
+    fn spring(&mut self, u: &mut Unfold, off: f64, tau: f64) {
+        let lo = u.mesh.lo.as_ref().expect("malla de etapa");
+        let Some((rot, tr)) = measure::kabsch(lo, &u.x) else { return };
+        let anchor: Vec<V3> = lo.iter().map(|p| rot * p + tr).collect();
+        self.event("muelle", &format!(r#","t":{:.5},"off":{off:.5}"#, u.t));
+        let from = if self.sprung { spike::spring_from() } else { 0 };
+        u.model.anchor = Some((anchor, approach_k(from)));
+        u.model.p.iters = if self.sprung {
+            spike::spring_iters().unwrap_or(APPROACH_ITERS)
+        } else {
+            APPROACH_ITERS
+        };
+        u.approached = Some(off);
+        u.approach = Some(from);
+        if self.sprung && spike::contact_k() > 0.0 {
+            u.model.contact = Some(super::model::Contact::new(
+                &u.mesh,
+                spike::contact_k(),
+                spike::contact_d0_tau() * tau,
+                spike::contact_stacked(),
+            ));
+        }
+        u.relax = None;
+        u.t = 0.0;
+        if self.sprung && spike::order_mode() == "ancla" {
+            if let Some(w) = self.order_sched.as_ref() {
+                // MUELLE GRADUADO: los nodos de los pliegues que se abren antes reciben el muelle
+                // antes; el último, `lag` escalones más tarde (y se añaden esos escalones)
+                let lag = spike::node_lags(&u.model, w, spike::order_lag());
+                let max = lag.iter().copied().fold(0.0, f64::max);
+                self.extra_levels = max.ceil() as usize;
+                u.model.anchor_w =
+                    Some(lag.iter().map(|&l| spike::lagged_k(from as f64, l)).collect());
+                self.event("orden", &format!(r#","modo":"ancla","retraso_max":{max:.2}"#));
+                self.order_lag = Some(lag);
+            }
+        }
+        if self.sprung && spike::order_mode() == "sub" {
+            if let Some(w) = self.order_sched.clone() {
+                // RESCATE ORDENADO: primero `n` subobjetivos SIN muelle (los pliegues se abren
+                // por grupos, en el orden de sus ventanas); después, el muelle de M desde `from`
+                let n = spike::order_steps();
+                u.model.sched = Some(w);
+                u.model.anchor = None;
+                if let Some(it) = spike::order_iters() {
+                    u.model.p.iters = it;
+                }
+                self.order = Some((0, n));
+                let t = 1.0 - 1.0 / n as f64;
+                self.event("orden", &format!(r#","paso":0,"n":{n},"t":{t:.4}"#));
+                u.polish = Some((Relax::start(&u.model, u.x.clone(), u.cur.clone(), t), 0));
+                return;
+            }
+        }
+        u.polish = Some((Relax::start(&u.model, u.x.clone(), u.cur.clone(), 0.0), 0));
+    }
+
     fn march(&mut self, mut u: Box<Unfold>, env: &Env) -> u64 {
+        if (spike::spring_at() == "inicio" || self.sprung)
+            && u.frames.len() <= 1
+            && u.relax.is_none()
+            && u.model.pin.is_none()
+            && u.guide.is_none()
+        {
+            self.spring(&mut u, 1.0, env.ctx.thickness / env.ctx.d);
+            self.s = 0.0;
+            self.state = JobState::Unfold(u);
+            return 1;
+        }
         let mut cost = u.step_cost;
         match u.relax.take() {
             None => {
@@ -665,7 +818,45 @@ impl StageJob {
                         let lo = u.mesh.lo.as_ref().expect("malla de etapa");
                         let off = measure::rms_aligned(&u.x, lo);
                         let err = hinge_angle_error(&u.mesh, &u.model, &u.cur, u.t, &self.scope);
-                        if self.watch.observe(off, err).is_some() {
+                        if spike::logging() {
+                            let p = Params::staged().power;
+                            let e = spike::energies(&u.model, &u.x, &u.cur, u.t);
+                            let (w, n) = spike::worst_creases(&u.model, &u.cur, u.t, 5);
+                            let sigue = spike::follow(&u.model, &u.cur, u.t);
+                            self.event(
+                                "eq",
+                                &format!(
+                                    r#","t":{:.6},"dt":{:.6},"off":{off:.5},"err":{err:.4},"strain":{:.5},"e":[{:.3e},{:.3e},{:.3e},{:.3e}],"solves":{},"lm":{},"retries":{},"unconv":{},"jumps":{},"worst":{:?},"over":{:?},"sigue":{:?},"quieto":{:.3}"#,
+                                    u.t,
+                                    u.dt,
+                                    strain_motion_p99(&u.mesh, &u.x, u.t, p, 1e-3),
+                                    e[0],
+                                    e[1],
+                                    e[2],
+                                    e[3],
+                                    u.stats.solves,
+                                    u.stats.lm_steps,
+                                    u.stats.retries,
+                                    u.stats.unconverged,
+                                    u.stats.jumps,
+                                    w.iter().map(|w| [w.0 as f64, w.1]).collect::<Vec<_>>(),
+                                    n,
+                                    sigue.0,
+                                    sigue.1
+                                ),
+                            );
+                        }
+                        let doom = self.watch.observe(off, err);
+                        if let Some(d) = doom {
+                            self.event("corte", &format!(r#","why":"{d:?}","t":{:.5}"#, u.t));
+                        }
+                        if doom.is_some() && spike::spring_at() == "corte" {
+                            self.spring(&mut u, off, env.ctx.thickness / env.ctx.d);
+                            self.s = 0.0;
+                            self.state = JobState::Unfold(u);
+                            return cost;
+                        }
+                        if doom.is_some() && !spike::no_cut() {
                             let Unfold { mesh, frames, stats, .. } = *u;
                             self.cut = true;
                             return cost + self.finish_frames(mesh, frames, stats, None, env);
@@ -694,6 +885,10 @@ impl StageJob {
         // ACERCAMIENTO en curso: un muelle hacia el hito, cada vez más rígido
         if let Some(level) = u.approach {
             if !r.finished(&u.model) {
+                if let Some(c) = u.model.contact.as_mut() {
+                    c.refresh(&u.mesh, &r.x);
+                    r.refresh(&u.model);
+                }
                 r.step(&u.model, &mut u.sky);
                 u.stats.lm_steps += 1;
                 u.polish = Some((r, extra));
@@ -701,10 +896,58 @@ impl StageJob {
                 return cost;
             }
             u.ending_path.append(&mut r.path);
-            let next = level + 1;
-            if next < APPROACH_LEVELS {
+            if let Some((j, n)) = self.order {
+                let lo = u.mesh.lo.as_ref().expect("malla de etapa");
+                self.event(
+                    "orden_fin",
+                    &format!(
+                        r#","paso":{j},"lm":{},"off":{:.5},"strain":{:.5},"camino":{}"#,
+                        u.stats.lm_steps,
+                        measure::rms_aligned(&r.x, lo),
+                        strain_motion_p99(&u.mesh, &r.x, 0.0, u.model.p.power, 1e-3),
+                        u.ending_path.len()
+                    ),
+                );
+                if j + 1 < n {
+                    let t = (1.0 - (j + 2) as f64 / n as f64).max(0.0);
+                    self.order = Some((j + 1, n));
+                    u.polish = Some((Relax::start(&u.model, r.x.clone(), r.cur.clone(), t), extra));
+                } else {
+                    // los subobjetivos acabaron: el muelle de M hacia el hito, desde `level`
+                    self.order = None;
+                    let anchor: Vec<V3> = match measure::kabsch(lo, &r.x) {
+                        Some((rot, tr)) => lo.iter().map(|p| rot * p + tr).collect(),
+                        None => lo.clone(),
+                    };
+                    u.model.anchor = Some((anchor, approach_k(level)));
+                    u.model.p.iters = spike::spring_iters().unwrap_or(APPROACH_ITERS);
+                    u.polish =
+                        Some((Relax::start(&u.model, r.x.clone(), r.cur.clone(), 0.0), extra));
+                }
+                self.state = JobState::Unfold(u);
+                return cost;
+            }
+            if spike::logging() {
+                let lo = u.mesh.lo.as_ref().expect("malla de etapa");
+                self.event(
+                    "nivel",
+                    &format!(
+                        r#","nivel":{level},"lm":{},"off":{:.5},"strain":{:.5},"camino":{}"#,
+                        u.stats.lm_steps,
+                        measure::rms_aligned(&r.x, lo),
+                        strain_motion_p99(&u.mesh, &r.x, 0.0, u.model.p.power, 1e-3),
+                        u.ending_path.len()
+                    ),
+                );
+            }
+            let next = level + if self.sprung { spike::spring_step() } else { 1 };
+            if next < APPROACH_LEVELS + self.extra_levels {
                 if let Some((_, k)) = u.model.anchor.as_mut() {
-                    *k = approach_k(next);
+                    *k = approach_k(next.min(APPROACH_LEVELS - 1));
+                }
+                if let Some(lag) = &self.order_lag {
+                    u.model.anchor_w =
+                        Some(lag.iter().map(|&l| spike::lagged_k(next as f64, l)).collect());
                 }
                 u.approach = Some(next);
                 let r2 = Relax::start(&u.model, r.x.clone(), r.cur.clone(), 0.0);
@@ -713,7 +956,17 @@ impl StageJob {
                 // se suelta el muelle: los ángulos se leen en la rama del hito (un pliegue
                 // plano a ±π no tiene vuelta definida) y se afina sin muelle
                 u.model.anchor = None;
+                u.model.anchor_w = None;
                 u.approach = None;
+                if let Some(c) = u.model.contact.take() {
+                    self.event(
+                        "contacto",
+                        &format!(
+                            r#","refrescos":{},"pares":{},"activos":{}"#,
+                            c.refreshes, c.pairs_seen, c.active_seen
+                        ),
+                    );
+                }
                 let cur = hinge_branches(&u.model, &r.x);
                 u.polish = Some((Relax::start(&u.model, r.x.clone(), cur, 0.0), 0));
             }
@@ -743,6 +996,13 @@ impl StageJob {
         let off = measure::rms_aligned(&r.x, lo);
         if u.approached.is_none() && off > APPROACH_FROM * FLAT_RMS_MAX {
             if let Some((rot, tr)) = measure::kabsch(lo, &r.x) {
+                self.event(
+                    "acercamiento",
+                    &format!(
+                        r#","off":{off:.5},"strain":{:.5}"#,
+                        strain_motion_p99(&u.mesh, &r.x, 0.0, u.model.p.power, 1e-3)
+                    ),
+                );
                 u.approached = Some(off);
                 let anchor: Vec<V3> = lo.iter().map(|p| rot * p + tr).collect();
                 u.model.anchor = Some((anchor, approach_k(0)));
@@ -817,6 +1077,16 @@ impl StageJob {
             _ => rms,
         };
         let failed = rms.is_nan() || rms > FLAT_RMS_MAX || disp_max > CONTINUITY_MAX;
+        self.event(
+            "fin",
+            &format!(
+                r#","rms":{rms:.6},"rms_end":{:.6},"strain":{strain:.5},"disp":{disp_max:.5},"frames":{},"cut":{cut},"failed":{failed},"generated":{},"approx":{}"#,
+                measure::rms_aligned(end, lo),
+                frames.len(),
+                self.generated,
+                self.approx.is_some()
+            ),
+        );
         if self.generated && (failed || strain > APPROACH_STRAIN_MAX) {
             // el pliegue simple GENERADO no vale (no llega o estira el papel): la MISMA etapa,
             // resuelta como antes. La generación no deja una etapa peor de lo que estaba
@@ -839,7 +1109,35 @@ impl StageJob {
             self.state = JobState::Begin;
             return 0;
         }
-        if rms.is_nan() || rms > FLAT_RMS_MAX {
+        let end_rms = measure::rms_aligned(end, lo);
+        let by_spring = approached.is_some()
+            && strain > APPROACH_STRAIN_MAX
+            && strain <= spike::spring_strain()
+            && end_rms <= FLAT_RMS_MAX
+            && disp_max <= CONTINUITY_MAX
+            && approx::generate(&mesh, env.variant).is_none_or(|a| {
+                // se queda el movimiento que menos estire de los dos
+                let n = a.frames.len();
+                let geo = a.frames[1..n - 1]
+                    .iter()
+                    .map(|f| strain_motion_p99(&mesh, &f.x, f.t, power, 1e-3))
+                    .fold(0.0f64, f64::max);
+                self.event("compara", &format!(r#","muelle":{strain:.5},"geometrico":{geo:.5}"#));
+                strain <= geo
+            });
+        if by_spring {
+            // SPIKE: el camino físico acabó en el hito estirando más de lo que se admite a una
+            // etapa certificada: sigue siendo APROXIMADA, pero con este movimiento
+            self.event("muelle_vale", &format!(r#","strain":{strain:.5}"#));
+            self.approx = Some(FailInfo {
+                kind: StageFailKind::Blocked,
+                limit: TrackLimit::Blocked { rms_to_plane: rms, stuck_creases: op_creases.clone() },
+                op: kind,
+                creases: op_creases.clone(),
+                faces: faces.clone(),
+            });
+        }
+        if !by_spring && (rms.is_nan() || rms > FLAT_RMS_MAX) {
             let lo_asg = &env.chain.milestones[self.lo].assignment;
             let mut stuck: Vec<u32> = measure::crease_angles(&mesh, end)
                 .into_iter()
@@ -935,6 +1233,7 @@ impl StageJob {
             return 1;
         };
         self.s = 0.0;
+        self.geo = true;
         self.by_face = a.variant == approx::Variant::FaceRigid;
         let cost = a.units;
         cost + self.finish_frames(mesh, a.frames, UnfoldStats::default(), None, env)
@@ -942,7 +1241,24 @@ impl StageJob {
 
     /// El tope de trabajo se agotó con la etapa a medias: se abandona el intento y la etapa se
     /// hace APROXIMADA (si ya está medida, se deja).
+    /// SPIKE: antes de darla por aproximada, la etapa entera con el muelle. `true` si se intenta.
+    fn spring_rescue(&mut self) -> bool {
+        if spike::spring_at() != "rescate" || self.sprung || self.mesh.is_none() {
+            return false;
+        }
+        self.event("rescate", "");
+        self.sprung = true;
+        self.unpinned = true;
+        self.plain = true;
+        self.solved = true;
+        self.cut = false;
+        self.attempt_start = self.units;
+        self.state = JobState::Begin;
+        true
+    }
+
     fn abandon(&mut self, info: FailInfo) {
+        self.event("tope", "");
         self.approx = Some(info);
         self.solved = false;
         self.cut = false;
@@ -983,7 +1299,46 @@ impl StageJob {
             if kk == 0 {
                 done.first_raw = measure::triangles_of(&pairs).len() as u32;
             }
-            done.pen.push(marks.marked(kk, tris, &done.frames[kk].x, &pairs));
+            let marked = marks.marked(kk, tris, &done.frames[kk].x, &pairs);
+            if spike::pairs_on() {
+                // SPIKE: los pares marcados (los dos triángulos marcados y corte > MARK_CUT) con
+                // su corte, su hundimiento y su separación de capas en los dos hitos, en grosores
+                let x = &done.frames[kk].x;
+                let tau = marks.tau;
+                let ends = &marks.ends[0];
+                let g = |v: Option<f64>| v.map_or(-1.0, |g| g / tau);
+                let list: Vec<String> = pairs
+                    .iter()
+                    .filter(|&&(a, b)| {
+                        marked.binary_search(&(a as u32)).is_ok()
+                            && marked.binary_search(&(b as u32)).is_ok()
+                            && measure::cut_length(tris[a], tris[b], x) > MARK_CUT * tau
+                            && !spike::layer_gap(tris[a], tris[b], &ends.0).is_some_and(|v| v < tau)
+                            && !spike::layer_gap(tris[a], tris[b], &ends.1).is_some_and(|v| v < tau)
+                    })
+                    .map(|&(a, b)| {
+                        format!(
+                            "[{a},{b},{:.2},{:.2},{:.2},{:.2}]",
+                            measure::cut_length(tris[a], tris[b], x) / tau,
+                            spike::cross_depth(tris[a], tris[b], x) / tau,
+                            g(spike::layer_gap(tris[a], tris[b], &ends.0)),
+                            g(spike::layer_gap(tris[a], tris[b], &ends.1))
+                        )
+                    })
+                    .collect();
+                spike::pairs_log(&format!(
+                    r#"{{"i":{},"lo":{},"n":{},"k":{kk},"t":{:.5},"tau":{tau:.3e},"sprung":{},"geo":{},"approx":{},"p":[{}]}}"#,
+                    done.i + 1,
+                    done.lo,
+                    done.frames.len(),
+                    done.frames[kk].t,
+                    self.sprung,
+                    self.geo,
+                    done.approx.is_some(),
+                    list.join(",")
+                ));
+            }
+            done.pen.push(marked);
             done.strain_p99.push(s);
         }
         *k = k1;
@@ -1310,6 +1665,7 @@ impl FoldTrackJob {
 
     /// Arranca el modo por etapas (si el job conoce las capas de la figura).
     pub(super) fn begin_staged(&mut self) -> bool {
+        spike::phase(&format!(r#""ev":"fin_una_etapa","units":{}"#, self.units));
         let Some(layers) = self.layers.take() else { return false };
         let (cp, fig) = &*layers;
         let cap = self.params.staged_cap.unwrap_or(DEFAULT_STAGED_CAP);
@@ -1324,7 +1680,7 @@ impl FoldTrackJob {
             return false;
         };
         let ctx = Ctx::new(cp, fig.figure.thickness, LayerParams::default().rel_tolerance);
-        self.cap = cap;
+        self.cap = (cap as f64 * spike::total_x()) as u64;
         let mut run = Run::new(ctx, self.threads);
         run.force_fail.clone_from(&self.force_fail);
         run.variant = self.test_variant;
@@ -1428,6 +1784,13 @@ impl FoldTrackJob {
     }
 
     fn milestones_done(&mut self, chain: MilestoneChain) {
+        spike::phase(&format!(
+            r#""ev":"hitos","units":{},"hitos":{},"realizaciones":{},"parada":{}"#,
+            self.units,
+            chain.milestones.len(),
+            chain.realizations,
+            matches!(chain.end, ChainEnd::Stopped { .. })
+        ));
         if let ChainEnd::Stopped { folded, .. } = &chain.end {
             let creases: Vec<u32> = folded.iter().map(|&c| c as u32).collect();
             let run = self.staged.as_mut().expect("modo por etapas");
@@ -1509,15 +1872,32 @@ impl FoldTrackJob {
         // TOPE POR ETAPA: una etapa cuyo camino físico ya gastó `STAGE_UNITS_CAP` unidades sin
         // llegar se hace aproximada (no se espera a que acabe, ni al tope de toda la pista)
         if only.is_none() {
-            let stage_cap = stage_units_cap(env.common.paper.len());
+            let stage_cap =
+                (stage_units_cap(env.common.paper.len()) as f64 * spike::stage_x()) as u64;
             for j in jobs.iter_mut() {
                 let running = !j.finished()
                     && !matches!(j.state, JobState::Measure(_))
                     && j.approx.is_none()
+                    && !j.sprung
                     && !j.forced;
                 if running && j.units > stage_cap {
                     let lo = lo_of.get(&j.i).copied().unwrap_or(j.i);
                     let info = budget_fail(env.chain, j.i, lo, j.progress() as f32);
+                    if !j.spring_rescue() {
+                        j.abandon(info);
+                    }
+                }
+                // SPIKE: tope propio del rescate con muelle; agotado, la interpolación de siempre
+                let cap = spike::spring_cap();
+                let sprung_running = !j.finished()
+                    && !matches!(j.state, JobState::Measure(_))
+                    && j.approx.is_none()
+                    && j.sprung
+                    && !j.forced;
+                if cap > 0 && sprung_running && j.units.saturating_sub(j.attempt_start) > cap {
+                    let lo = lo_of.get(&j.i).copied().unwrap_or(j.i);
+                    let info = budget_fail(env.chain, j.i, lo, j.progress() as f32);
+                    j.event("tope_muelle", "");
                     j.abandon(info);
                 }
             }
@@ -1534,7 +1914,7 @@ impl FoldTrackJob {
                 // si la etapa sola no ha gastado ya más de `FUSION_OWN_CAP`
                 let fits = jobs[k].units <= left.saturating_sub(cost);
                 let small = env.common.paper.len() <= FUSION_MAX_NODES;
-                if fits && small && jobs[k].units <= FUSION_OWN_CAP {
+                if fits && small && !jobs[k].sprung && jobs[k].units <= FUSION_OWN_CAP {
                     if let Some(lo) = jobs[k].rescue() {
                         let spans: Vec<(usize, usize)> = jobs.iter().map(|j| (j.i, j.lo)).collect();
                         let lo = fused_lo(lo, f, &spans);
@@ -1546,7 +1926,7 @@ impl FoldTrackJob {
                     }
                 }
                 // sin rescate físico: el tramo sale APROXIMADO entre sus hitos
-                if jobs[k].approx.is_none() {
+                if jobs[k].approx.is_none() && !jobs[k].spring_rescue() {
                     jobs[k].make_approx();
                 }
             }
