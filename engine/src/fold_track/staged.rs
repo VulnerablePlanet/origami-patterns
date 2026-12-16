@@ -719,6 +719,10 @@ impl StageJob {
         }
         u.relax = None;
         u.t = 0.0;
+        if self.sprung {
+            // SPIKE `posturas-intermedias`: caras más rígidas en el rescate (1 = la base)
+            u.model.p.kf *= spike::spring_kf();
+        }
         if self.sprung && spike::order_mode() == "ancla" {
             if let Some(w) = self.order_sched.as_ref() {
                 // MUELLE GRADUADO: los nodos de los pliegues que se abren antes reciben el muelle
@@ -1235,7 +1239,35 @@ impl StageJob {
         self.s = 0.0;
         self.geo = true;
         self.by_face = a.variant == approx::Variant::FaceRigid;
-        let cost = a.units;
+        let mut cost = a.units;
+        if spike::postures_on() {
+            // SPIKE `posturas-intermedias`: el papel SIGUE la interpolación con un muelle blando
+            let tr = track_postures(&mesh, &a, &|w, x| self.event(w, x));
+            cost += tr.units;
+            let reaches = tr.end_rms <= FLAT_RMS_MAX && tr.disp_max <= CONTINUITY_MAX;
+            let certified = reaches && tr.strain <= APPROACH_STRAIN_MAX;
+            let better = reaches && tr.strain < a.strain;
+            self.event(
+                "posturas",
+                &format!(
+                    r#","strain":{:.5},"geometrico":{:.5},"end_rms":{:.6},"disp":{:.5},"frames":{},"units":{},"certificada":{certified},"mejor":{better}"#,
+                    tr.strain,
+                    a.strain,
+                    tr.end_rms,
+                    tr.disp_max,
+                    tr.frames.len(),
+                    tr.units
+                ),
+            );
+            if certified || better {
+                self.geo = false;
+                if certified {
+                    self.approx = None;
+                }
+                return cost
+                    + self.finish_frames(mesh, tr.frames, UnfoldStats::default(), None, env);
+            }
+        }
         cost + self.finish_frames(mesh, a.frames, UnfoldStats::default(), None, env)
     }
 
@@ -1350,6 +1382,217 @@ impl StageJob {
         };
         cost
     }
+}
+
+/// SPIKE `posturas-intermedias`: lo que da el seguimiento de una interpolación.
+struct Tracked {
+    frames: Vec<Frame>,
+    /// Percentil 99 del estirado propio, el mayor de los fotogramas intermedios.
+    strain: f64,
+    /// RMS alineado del último fotograma al hito menos plegado (fracción de D).
+    end_rms: f64,
+    disp_max: f64,
+    units: u64,
+}
+
+/// SPIKE `posturas-intermedias`: POSTURAS INTERMEDIAS REALES por SEGUIMIENTO de la interpolación.
+///
+/// La interpolación geométrica ([`approx::generate`]) da, para cada `s`, una posición de cada nodo
+/// que estira el papel (las caras rígidas no casan en las costuras). Aquí no se dibuja esa
+/// posición: el modelo de siempre (barras, área y bisagras con `θ*(s)`) se relaja con un muelle
+/// BLANDO (`SPIKE_POSTURAS_K`, muy por debajo de las barras) que tira de cada nodo hacia ella. Las
+/// barras mandan, así que el resultado es (casi) isométrico al papel: la postura del papel más
+/// cercana a la interpolación. Se encadena de `s = 1` a `s = 0` (cada fotograma clave arranca del
+/// anterior, desplazado lo que se desplaza la interpolación); en `s = 0` el muelle se endurece
+/// hacia el hito como en el acercamiento y se suelta para afinar sin él. Es un movimiento de
+/// equilibrios con una «mano» que sujeta el papel, no la marcha en ángulos (que acaba en otro
+/// equilibrio, causa C3) ni el muelle de M (que tira de todo hacia el FINAL a la vez).
+fn track_postures(
+    mesh: &Arc<SimMesh>,
+    a: &approx::Approximation,
+    ev: &dyn Fn(&str, &str),
+) -> Tracked {
+    let mut p = Params::staged();
+    p.iters = spike::postures_iters();
+    p.kf *= spike::postures_kf();
+    let dmax = p.dmax;
+    let power = p.power;
+    let k_track = spike::postures_k();
+    let mut model = Model::new(Arc::clone(mesh), p);
+    let mut sky = Skyline::new(mesh.paper.len(), &model.adjacency());
+    let step_cost = 1 + sky.flops() / UNIT_FLOPS;
+    let mut steps: u64 = 0;
+    let n = a.frames.len();
+    // fotogramas clave: cada vez que la interpolación se aleja `paso·dmax` del anterior clave (el
+    // temblor de fotograma a fotograma de la interpolación no cuenta), y el último
+    let paso = spike::postures_step() * dmax;
+    let mut keys: Vec<usize> = Vec::new();
+    let mut last_key = 0usize;
+    for k in 1..n {
+        if k + 1 == n || measure::max_displacement(&a.frames[k].x, &a.frames[last_key].x) >= paso {
+            keys.push(k);
+            last_key = k;
+        }
+    }
+    let nk = keys.len();
+    let mut x = a.frames[0].x.clone();
+    let mut cur: Vec<f64> = mesh
+        .hinges
+        .iter()
+        .map(|h| match math::dihedral(&x[h.c], &x[h.d], &x[h.a], &x[h.b]) {
+            Some((t, _)) => math::unwrap(t, h.theta_fig),
+            None => h.theta_fig,
+        })
+        .collect();
+    let mut frames = vec![Frame { t: 1.0, x: x.clone(), snap: false }];
+    let mut prev_y = a.frames[0].x.clone();
+    // los iterados de una relajación que se mueve más de `dmax` salen como fotogramas (camino
+    // continuo, como en `conclude_solve`)
+    let push_path = |frames: &mut Vec<Frame>, path: &[Vec<V3>], t: f64, from: &[V3]| {
+        let mut last = from.to_vec();
+        for r in path {
+            if measure::max_displacement(r, &last) >= 0.5 * dmax {
+                frames.push(Frame { t, x: r.clone(), snap: true });
+                last = r.clone();
+            }
+        }
+    };
+    let pred = spike::postures_pred();
+    // un objetivo cuyo equilibrio se mueve más de `dmax` se PARTE (objetivo intermedio entre el
+    // anterior y este, mezcla lineal) hasta `SUB_MAX` veces: todos los fotogramas son equilibrios,
+    // el predictor solo es el punto de partida (no se dibuja: estira)
+    const SUB_MAX: u32 = 6;
+    let mut subs = 0u32;
+    let mut snaps = 0u32;
+    for (jj, &idx) in keys.iter().enumerate() {
+        let j = jj + 1;
+        let f = &a.frames[idx];
+        let (t_prev, y_prev) = (frames.last().map_or(1.0, |fr| fr.t), prev_y.clone());
+        // pila de fracciones pendientes hacia este objetivo (1 = el objetivo)
+        let mut todo: Vec<f64> = vec![1.0];
+        let mut done_w = 0.0f64;
+        let mut depth = 0u32;
+        while let Some(&w) = todo.last() {
+            let y: Vec<V3> = y_prev.iter().zip(&f.x).map(|(p0, p1)| p0 + (p1 - p0) * w).collect();
+            let t = t_prev + (f.t - t_prev) * w;
+            let yb: Vec<V3> =
+                y_prev.iter().zip(&f.x).map(|(p0, p1)| p0 + (p1 - p0) * done_w).collect();
+            let guess: Vec<V3> = if pred {
+                x.iter().zip(&y).zip(&yb).map(|((xi, y), yp)| xi + (y - yp)).collect()
+            } else {
+                x.clone()
+            };
+            model.anchor = Some((y.clone(), k_track));
+            let mut r = Relax::start(&model, guess, cur.clone(), t);
+            while !r.finished(&model) {
+                r.step(&model, &mut sky);
+                steps += 1;
+            }
+            let disp = measure::max_displacement(&r.x, &x);
+            if disp > dmax && depth < SUB_MAX {
+                todo.push(0.5 * (done_w + w));
+                depth += 1;
+                subs += 1;
+                continue;
+            }
+            if disp > dmax {
+                // un SALTO que no se parte: el camino continuo de la relajación desde el anterior
+                snaps += 1;
+                let mut r2 = Relax::start(&model, x.clone(), cur.clone(), t);
+                while !r2.finished(&model) {
+                    r2.step(&model, &mut sky);
+                    steps += 1;
+                }
+                push_path(&mut frames, &r2.path, t, &x);
+                r = r2;
+            }
+            x = r.x;
+            cur = r.cur;
+            frames.push(Frame { t, x: x.clone(), snap: false });
+            done_w = w;
+            todo.pop();
+            depth = depth.saturating_sub(1);
+        }
+        prev_y.clone_from(&f.x);
+        if spike::logging() && (j % 10 == 0 || j == nk) {
+            ev(
+                "seguir",
+                &format!(
+                    r#","j":{j},"t":{:.4},"al_objetivo":{:.5},"strain":{:.5},"subs":{subs},"snaps":{snaps}"#,
+                    f.t,
+                    measure::rms_aligned(&x, &f.x),
+                    strain_motion_p99(mesh, &x, f.t, power, 1e-3),
+                ),
+            );
+        }
+    }
+    // en `s = 0`: el muelle se endurece hacia el hito (como el acercamiento) y se suelta
+    let lo_al = a.frames[n - 1].x.clone();
+    let level0 = (2.0 * (k_track / 1e-8).log10()).ceil().max(0.0) as usize;
+    model.p.iters = APPROACH_ITERS;
+    for level in level0..APPROACH_LEVELS {
+        model.anchor = Some((lo_al.clone(), approach_k(level)));
+        let mut r = Relax::start(&model, x.clone(), cur.clone(), 0.0);
+        while !r.finished(&model) {
+            r.step(&model, &mut sky);
+            steps += 1;
+        }
+        push_path(&mut frames, &r.path, 0.0, &x);
+        if measure::max_displacement(&r.x, &x) > 1e-9 {
+            frames.push(Frame { t: 0.0, x: r.x.clone(), snap: false });
+        }
+        x = r.x;
+        cur = r.cur;
+    }
+    model.anchor = None;
+    model.p.iters = POLISH_STEPS as usize;
+    let cur0 = hinge_branches(&model, &x);
+    let mut r = Relax::start(&model, x.clone(), cur0, 0.0);
+    while !r.finished(&model) {
+        r.step(&model, &mut sky);
+        steps += 1;
+    }
+    push_path(&mut frames, &r.path, 0.0, &x);
+    if measure::max_displacement(&r.x, &x) > 1e-9 {
+        frames.push(Frame { t: 0.0, x: r.x.clone(), snap: false });
+    }
+    let lo = mesh.lo.as_ref().expect("malla de etapa");
+    let end_rms = measure::rms_aligned(&r.x, lo);
+    let strain = frames
+        .iter()
+        .enumerate()
+        .filter(|(k, _)| *k > 0 && k + 1 < frames.len())
+        .map(|(_, f)| strain_motion_p99(mesh, &f.x, f.t, power, 1e-3))
+        .fold(0.0f64, f64::max);
+    let disp_max = (1..frames.len())
+        .map(|k| measure::max_displacement(&frames[k].x, &frames[k - 1].x))
+        .fold(0.0f64, f64::max);
+    if spike::logging() {
+        // de dónde sale el estirado: equilibrios, iterados de un salto o el final (s = 0)
+        let mut by = [0.0f64; 3];
+        for (k, f) in frames.iter().enumerate() {
+            if k == 0 || k + 1 == frames.len() {
+                continue;
+            }
+            let s = strain_motion_p99(mesh, &f.x, f.t, power, 1e-3);
+            let c = if f.t <= 0.0 {
+                2
+            } else if f.snap {
+                1
+            } else {
+                0
+            };
+            by[c] = by[c].max(s);
+        }
+        ev(
+            "seguir_fin",
+            &format!(
+                r#","claves":{nk},"subs":{subs},"snaps":{snaps},"strain_eq":{:.5},"strain_salto":{:.5},"strain_final":{:.5}"#,
+                by[0], by[1], by[2]
+            ),
+        );
+    }
+    Tracked { frames, strain, end_rms, disp_max, units: steps * step_cost }
 }
 
 /// La medida en curso de una etapa que llegó: la etapa hecha (con `pen` y `strain_p99` a medio

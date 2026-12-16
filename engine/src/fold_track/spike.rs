@@ -628,3 +628,52 @@ pub(super) fn node_lags(m: &Model, w: &[[f64; 2]], lag: f64) -> Vec<f64> {
 pub(super) fn lagged_k(level: f64, lag: f64) -> f64 {
     1e-8 * 10f64.powf((level - lag).min(20.0) / 2.0)
 }
+
+// ------------------------------------------------- spike `posturas-intermedias` (no se fusiona)
+
+/// `SPIKE_POSTURAS=seguir`: la etapa que hoy sale APROXIMADA no se queda con la interpolación
+/// geométrica: el papel la SIGUE con un muelle blando hacia cada fotograma de la interpolación
+/// (las barras mandan: el papel no se estira para alcanzarla) y se relaja en cada uno. Sin la
+/// variable, la base.
+pub(super) fn postures_on() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("SPIKE_POSTURAS").is_ok_and(|v| v == "seguir"))
+}
+
+/// `SPIKE_POSTURAS_K`: rigidez del muelle de seguimiento (1e-3 por defecto; barras `kb/L` ≥ 1).
+pub(super) fn postures_k() -> f64 {
+    static V: OnceLock<Option<f64>> = OnceLock::new();
+    V.get_or_init(|| opt_num("SPIKE_POSTURAS_K")).unwrap_or(1e-3)
+}
+
+/// `SPIKE_POSTURAS_PASO`: un fotograma clave cada vez que la interpolación se aleja esto (en
+/// `dmax`, el paso de la marcha) del clave anterior (1 por defecto).
+pub(super) fn postures_step() -> f64 {
+    static V: OnceLock<Option<f64>> = OnceLock::new();
+    V.get_or_init(|| opt_num("SPIKE_POSTURAS_PASO")).unwrap_or(1.0)
+}
+
+/// `SPIKE_POSTURAS_ITERS`: iteraciones de Gauss-Newton por fotograma clave (20 por defecto).
+pub(super) fn postures_iters() -> usize {
+    static V: OnceLock<Option<f64>> = OnceLock::new();
+    V.get_or_init(|| opt_num("SPIKE_POSTURAS_ITERS")).map_or(20, |v| (v as usize).max(1))
+}
+
+/// `SPIKE_POSTURAS_KF`: multiplica la rigidez de las bisagras de CARA en el seguimiento (1 = la de
+/// siempre, igual que la de pliegue).
+pub(super) fn postures_kf() -> f64 {
+    static V: OnceLock<Option<f64>> = OnceLock::new();
+    V.get_or_init(|| opt_num("SPIKE_POSTURAS_KF")).unwrap_or(1.0)
+}
+
+/// `SPIKE_POSTURAS_PRED=0`: sin predictor (cada fotograma clave arranca donde quedó el anterior).
+pub(super) fn postures_pred() -> bool {
+    static V: OnceLock<bool> = OnceLock::new();
+    *V.get_or_init(|| std::env::var("SPIKE_POSTURAS_PRED").map_or(true, |v| v != "0"))
+}
+
+/// `SPIKE_MUELLE_KF`: multiplica la rigidez de las bisagras de CARA en el rescate con muelle (M).
+pub(super) fn spring_kf() -> f64 {
+    static V: OnceLock<Option<f64>> = OnceLock::new();
+    V.get_or_init(|| opt_num("SPIKE_MUELLE_KF")).unwrap_or(1.0)
+}
