@@ -2,7 +2,7 @@
 
 **Cambio**: menos-etapas-aproximadas
 **Origen**: fase 3 del cambio `secuencia-plegado-3d` (archivado el 2026-12-15 con las fases 1 y 2, publicadas en la v0.2.0).
-**Estado**: APLAZADO a la versión siguiente a la v0.2.0. Decisión del usuario, 2026-12-15: «podemos aparcar la fase 3 para la siguiente version despues de esta».
+**Estado**: EN CURSO para la v0.2.1 (decisión del usuario, 2026-12-16: rescate con caras rígidas, Mf; ver `design.md`). Antes, aplazado el 2026-12-15.
 
 ## Intención
 
