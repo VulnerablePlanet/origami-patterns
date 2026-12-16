@@ -97,8 +97,8 @@ Las etapas que el rescate CERTIFICA salen sin marca de aproximado, y su traspaso
 - **Veredicto** (`rescue_verdict`, función pura): certificada / candidata / respaldo según estirado, distancia y salto, en sus bordes.
 - **Caras rígidas solo en el rescate** (`rescue_params`): multiplica `kf` y deja `kc` y lo demás; `Params::staged()` no cambia.
 - **Determinismo**: con el interruptor `with_test_rescue_stage`, el mismo patrón con 1 y con 4 hilos da la misma pista bit a bit y las mismas unidades.
-- **Respaldo**: si el rescate no mejora a la interpolación, el tramo es EXACTAMENTE el de la interpolación (mismos fotogramas que `with_test_fail_stage`).
-- **La marcha normal no cambia**: la grulla con y sin rescate (`with_test_without_rescue`) da la misma pista y las mismas unidades.
+- **Respaldo**: con `with_test_rescue_compete` el rescate no certifica nunca y compite con la interpolación. Si gana la interpolación, el tramo es EXACTAMENTE el de `with_test_fail_stage`; si gana el rescate, estira menos y sigue marcado. En los patrones pequeños el rescate certifica siempre (Miura, waterbomb 3), por eso hace falta el interruptor para ver las dos ramas.
+- **La marcha normal no cambia**: Miura de 3 etapas y waterbomb 3 (con fusión) con y sin rescate (`with_test_without_rescue`) dan la misma pista y las mismas unidades. La grulla, en los controles del banco (tarda minutos).
 - **Banco**: los 7 patrones con colapso aproximado más los controles (grulla, 3x3_SC), base frente a Mf.
 
 ## Riesgos

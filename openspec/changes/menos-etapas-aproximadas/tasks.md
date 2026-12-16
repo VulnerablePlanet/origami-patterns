@@ -10,8 +10,8 @@ TDD estricto, igual que en `secuencia-plegado-3d`: ROJO (prueba nombrada) → VE
 
 - [x] 6.1 Puerta de decisión: banco completo, criterios previos y causa clasificada de cada tramo; candidato elegido y prueba corta. Partes H e I de [investigacion-posturas.md](investigacion-posturas.md): Mf.
 - [x] 6.2 Diseño de Mf (`design.md`) y escenarios del spec.
-- [ ] 6.3 ROJO→VERDE: veredicto del rescate (`rescue_verdict`: certificada / candidata / respaldo) y `rescue_params` (`kf` ×100 solo en el rescate).
-- [ ] 6.4 ROJO→VERDE: el rescate en `staged.rs` (entra en el tope por etapa y en la etapa fallida sin fusión; tope propio; sin rescate con el tope de la pista agotado; compite con la interpolación en `approximate()`). Interruptores de test `with_test_rescue_stage` y `with_test_without_rescue`.
-- [ ] 6.5 Pruebas de integración: determinismo (1 y 4 hilos), respaldo exacto a la interpolación y la grulla igual con y sin rescate.
-- [ ] 6.6 `GENERATOR_VERSION` del caché de pistas a 14.
+- [x] 6.3 ROJO→VERDE: veredicto del rescate (`rescue_verdict`: certificada / candidata / respaldo) y `rescue_params` (`kf` ×100 solo en el rescate).
+- [x] 6.4 ROJO→VERDE: el rescate en `staged.rs` (entra en el tope por etapa y en la etapa fallida sin fusión; tope propio; sin rescate con el tope de la pista agotado; compite con la interpolación en `approximate()`). Interruptores de test `with_test_rescue_stage`, `with_test_rescue_compete` y `with_test_without_rescue`.
+- [x] 6.5 Pruebas de integración: determinismo (1 y 4 hilos), el rescate que no certifica compite con la interpolación (respaldo exacto si gana ella) y la marcha normal igual con y sin rescate (Miura de 3 etapas y waterbomb 3 con fusión; la grulla, en los controles del banco).
+- [x] 6.6 `GENERATOR_VERSION` del caché de pistas a 14.
 - [ ] 6.7 Banco: los 7 patrones con colapso aproximado más los controles, base frente a Mf, con el traspaso con la barra del método y con la de la base. `verify-report.md`.
