@@ -16,7 +16,8 @@ use engine::flat_figure::{
 };
 use engine::flat_fold::FlatFoldViolationKind;
 use engine::flat_layers::job::{LayerParams, LayerPhase, Unsatisfiability};
-use engine::fold_track::{FoldTrack, FoldTrackJob, TrackPhase, TrackStep};
+use engine::fold_track::{FoldTrack, FoldTrackJob, KeepGoing, TrackPhase, TrackStep};
+use std::sync::Arc;
 
 /// Unidades de trabajo por paso del job. Fijo y en UNIDADES (nunca tiempo): asi el resultado y
 /// la cadencia del progreso no dependen de la maquina. (El resultado ademas no depende del
@@ -136,10 +137,39 @@ pub fn run_job_and_track(
 /// figura). Una pista de una sola etapa no lo llama nunca.
 pub fn run_job_and_track_staged(
     req: &TrackRequest,
+    on_figure: impl FnMut(&FigureReport),
+    progress: impl FnMut(RunProgress),
+    on_stage: impl FnMut(u32, u32),
+    keep_going: impl FnMut() -> bool,
+) -> Option<TrackOutcome> {
+    track_loop(req, on_figure, progress, on_stage, keep_going, None)
+}
+
+/// Como [`run_job_and_track_staged`], con una consulta de cancelación que la pista mira también
+/// DENTRO de sus pasos largos (las etapas de una ronda, que corren en paralelo, y cada fotograma
+/// del tramo aproximado): ver [`FoldTrackJob::with_keep_going`]. Es el camino del escritorio, que
+/// cancela con un `AtomicBool`; la web cancela con `terminate()` del worker.
+///
+/// MEDIDO (proyecto 5x5 de la comunidad, v0.2.0): consultando solo entre pasos, un paso del tramo
+/// aproximado tuvo la CPU ~114 s después de «Cancelar». Sin cancelar, el resultado es el mismo.
+pub fn run_job_and_track_cancellable(
+    req: &TrackRequest,
+    on_figure: impl FnMut(&FigureReport),
+    progress: impl FnMut(RunProgress),
+    on_stage: impl FnMut(u32, u32),
+    keep_going: KeepGoing,
+) -> Option<TrackOutcome> {
+    let outer = Arc::clone(&keep_going);
+    track_loop(req, on_figure, progress, on_stage, move || outer(), Some(keep_going))
+}
+
+fn track_loop(
+    req: &TrackRequest,
     mut on_figure: impl FnMut(&FigureReport),
     mut progress: impl FnMut(RunProgress),
     mut on_stage: impl FnMut(u32, u32),
     mut keep_going: impl FnMut() -> bool,
+    inner: Option<KeepGoing>,
 ) -> Option<TrackOutcome> {
     let (report, certified) = run_figure(
         &req.figure,
@@ -151,6 +181,9 @@ pub fn run_job_and_track_staged(
         return Some(TrackOutcome { report, track: None });
     };
     let mut job = FoldTrackJob::with_layers(&convex, &figure, req.track);
+    if let Some(inner) = inner {
+        job = job.with_keep_going(inner);
+    }
     let mut stage = None;
     loop {
         if !keep_going() {
@@ -169,6 +202,10 @@ pub fn run_job_and_track_staged(
             }
             TrackStep::Done => break,
         }
+    }
+    // cancelada a mitad de un paso: no hay pista
+    if job.interrupted() {
+        return None;
     }
     let mut track = job.into_outcome();
     if let (Some(t), Some(c)) = (track.as_mut(), canon.as_ref()) {
