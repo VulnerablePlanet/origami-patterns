@@ -140,6 +140,15 @@ struct Env<'a> {
     force_fail: &'a [usize],
     /// Variante única del tramo aproximado (solo medidas).
     variant: Option<approx::Variant>,
+    /// La cancelación ([`FoldTrackJob::with_keep_going`]), que se mira dentro de la ronda.
+    keep_going: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
+}
+
+impl Env<'_> {
+    /// ¿Sigue? (sin consulta de cancelación, siempre). Solo LEE: no cambia el resultado.
+    fn go(&self) -> bool {
+        self.keep_going.is_none_or(|f| f())
+    }
 }
 
 /// La operación de un tramo FUSIONADO del hito `lo` al `hi` (no consecutivos): un colapso que
@@ -384,7 +393,8 @@ impl StageJob {
     /// Una ronda: pasos atómicos hasta gastar `budget` unidades o terminar. Devuelve el gasto.
     fn round(&mut self, env: &Env, budget: u64) -> u64 {
         let mut spent = 0;
-        while !self.finished() && spent < budget {
+        // la cancelación se mira antes de CADA paso atómico, no solo al cerrar la ronda
+        while !self.finished() && spent < budget && env.go() {
             let cost = self.step(env);
             self.units += cost;
             spent += cost;
@@ -928,7 +938,11 @@ impl StageJob {
         self.guided = false;
         self.pinned = false;
         self.attempt_start = self.units;
-        let Some(a) = approx::generate(&mesh, env.variant) else {
+        let Some(a) = approx::generate(&mesh, env.variant, &|| env.go()) else {
+            if !env.go() {
+                // cancelado a mitad del tramo: la etapa se queda como estaba (no hay resultado)
+                return 1;
+            }
             // sin el hito menos plegado en la malla no hay tramo que inventar: el fallo de siempre
             let info = self.approx.take().expect("causa del fallo físico");
             self.fail_with(info.kind, info.limit, info.op, info.creases, info.faces);
@@ -1445,6 +1459,7 @@ impl FoldTrackJob {
     pub(super) fn advance_stages(&mut self) -> u64 {
         let cap = self.cap;
         let units = self.units;
+        let keep_going = self.keep_going.clone();
         let run = self.staged.as_mut().expect("modo por etapas");
         let top = run.top().expect("hay etapas");
         if run.common.is_none() {
@@ -1494,6 +1509,7 @@ impl FoldTrackJob {
             threads: *threads,
             force_fail,
             variant: *variant,
+            keep_going: keep_going.as_deref(),
         };
         // cada etapa en curso avanza una ronda; cerca del tope, la ronda se reparte lo que queda
         // Si una etapa ya falló una vez y está en sus fusiones, las MENOS plegadas esperan: si la
@@ -1506,6 +1522,10 @@ impl FoldTrackJob {
         let left = cap.saturating_sub(units);
         let budget = if over_cap { ROUND_UNITS } else { (left / live).clamp(1, ROUND_UNITS) };
         let cost = run_round(jobs, &env, *threads, budget, hold).max(1);
+        if !env.go() {
+            // cancelado a mitad de la ronda: lo de después (topes, rescates, el cierre) sobra
+            return cost;
+        }
         // TOPE POR ETAPA: una etapa cuyo camino físico ya gastó `STAGE_UNITS_CAP` unidades sin
         // llegar se hace aproximada (no se espera a que acabe, ni al tope de toda la pista)
         if only.is_none() {
