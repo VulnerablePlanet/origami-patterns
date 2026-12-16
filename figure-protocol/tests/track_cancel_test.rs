@@ -95,25 +95,45 @@ fn sin_cancelar_la_pista_es_la_misma_y_se_consulta_dentro_de_los_pasos() {
     assert!(calls > 4 * (steps + 1), "{calls} consultas en {} pasos de `step`", steps + 1);
 }
 
-/// GARANTIZA: cancelada en cualquier punto, la pista para EN SEGUIDA y sin resultado: tras el
-/// primer «para» solo hay las consultas de quien ya estaba en marcha (un hilo por etapa, la ronda
-/// y el job), nunca un paso más de trabajo.
+/// Consultas que una etapa puede hacer DESPUÉS del primer «para», todas de salida y sin trabajo
+/// entre ellas: el fotograma del tramo aproximado que lo recibe, la vuelta de la variante
+/// (`pick_variant`), la del nivel de rigidez (`generate`), la de la etapa (`approximate`) y la
+/// condición de su ronda (`StageJob::round`).
+const SALIDA_POR_ETAPA: usize = 5;
+/// Y las del job: al cerrar la ronda (`advance_stages`) y tras el paso (`step`).
+const SALIDA_DEL_JOB: usize = 2;
+
+/// GARANTIZA: cancelada en cualquier punto y con cualquier número de hilos, la pista para EN
+/// SEGUIDA y sin resultado. Tras el primer «para» solo quedan las consultas de SALIDA de cada etapa
+/// en curso y del job (una cota que sale de la estructura, no de la máquina): ninguna consulta de
+/// un paso de trabajo nuevo, que harían falta para seguir calculando. Con un hilo, además, es
+/// determinista.
 #[test]
 fn cancelada_a_mitad_para_en_seguida_y_sin_resultado() {
     let (convex, fig) = figure_of(&miura_tres_etapas());
-    let (_, total) = {
+    for threads in [1, 2, 8] {
+        let job = || job(&convex, &fig).with_threads(threads);
         let (calls, go) = stop_after(usize::MAX);
-        let _ = run(job(&convex, &fig).with_keep_going(go));
-        ((), calls.load(Ordering::SeqCst))
-    };
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    for k in [0, 1, 2, 5, total / 4, total / 2, total - 2] {
-        let (calls, go) = stop_after(k);
-        let (out, interrupted, _) = run(job(&convex, &fig).with_keep_going(go));
-        assert!(interrupted, "k = {k}: cancelada");
-        assert!(out.is_none(), "k = {k}: sin resultado");
-        let after = calls.load(Ordering::SeqCst) - k;
-        assert!(after <= threads + 3, "k = {k}: {after} consultas tras el «para»");
+        let (track, _, _) = run(job().with_keep_going(go));
+        let stages = track.expect("pista").metrics.stages as usize;
+        let total = calls.load(Ordering::SeqCst);
+        let cota = SALIDA_POR_ETAPA * stages + SALIDA_DEL_JOB;
+        for k in [0, 1, 2, 5, total / 4, total / 2, total.saturating_sub(2)] {
+            let (calls, go) = stop_after(k);
+            let (out, interrupted, _) = run(job().with_keep_going(go));
+            assert!(interrupted, "{threads} hilos, k = {k}: cancelada");
+            assert!(out.is_none(), "{threads} hilos, k = {k}: sin resultado");
+            let after = calls.load(Ordering::SeqCst).saturating_sub(k);
+            assert!(
+                after <= cota,
+                "{threads} hilos, k = {k}: {after} consultas tras el «para» (cota {cota})"
+            );
+            if threads == 1 {
+                let (again, go) = stop_after(k);
+                let _ = run(job().with_keep_going(go));
+                assert_eq!(again.load(Ordering::SeqCst), k + after, "k = {k}: determinista");
+            }
+        }
     }
 }
 
