@@ -564,6 +564,8 @@ pub struct FoldTrackJob {
     force_fail: Vec<usize>,
     /// SOLO medidas: variante única del tramo aproximado.
     test_variant: Option<approx::Variant>,
+    /// Interruptores de TEST del rescate con caras rígidas.
+    test_rescue: staged::TestRescue,
 }
 
 fn empty_track(status: TrackStatus, metrics: TrackMetrics, diagonal: f64) -> FoldTrack {
@@ -603,6 +605,7 @@ impl FoldTrackJob {
             threads: staged::default_threads(),
             force_fail: Vec::new(),
             test_variant: None,
+            test_rescue: staged::TestRescue::default(),
         }
     }
 

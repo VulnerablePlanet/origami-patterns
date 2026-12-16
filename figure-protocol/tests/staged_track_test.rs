@@ -806,3 +806,89 @@ fn un_tramo_aproximado_no_dobla_las_caras_por_lineas_que_no_son_pliegue() {
     assert!(sag < 2e-3, "flecha {sag:e} (aristas > 5°: {:.1} %)", 100.0 * over_5);
     assert!(over_5 < 0.05, "aristas > 5°: {:.1} %", 100.0 * over_5);
 }
+
+/// La pista por etapas (`always`) de `convex` con `f` aplicado al job antes de empezar.
+fn staged_with(
+    convex: &CreasePattern,
+    fig: &FinalFigure,
+    f: impl FnOnce(FoldTrackJob) -> FoldTrackJob,
+) -> FoldTrack {
+    let mut job = f(FoldTrackJob::with_layers(convex, fig, always()));
+    while let TrackStep::Running { .. } = job.step(64) {}
+    job.into_outcome().unwrap()
+}
+
+/// GARANTIZA (rescate con caras rígidas, `menos-etapas-aproximadas`): una etapa que pasa por el
+/// rescate da la MISMA pista con uno o con varios hilos, y las mismas unidades; el rescate se
+/// corre de verdad (la pista no es la de la etapa anulada sin rescate) y la barra llega al 100 %
+/// con los hitos exactos.
+#[test]
+fn el_rescate_es_determinista_con_cualquier_numero_de_hilos() {
+    let (convex, fig) = miura_tres_etapas();
+    let one = staged_with(&convex, &fig, |j| j.with_test_rescue_stage(1).with_threads(1));
+    let four = staged_with(&convex, &fig, |j| j.with_test_rescue_stage(1).with_threads(4));
+    assert_eq!(one, four);
+    assert_eq!(one.metrics.work_units, four.metrics.work_units);
+    let interp = staged_with(&convex, &fig, |j| j.with_test_fail_stage(1));
+    assert_ne!(one.frames, interp.frames, "el rescate no se corrió");
+    assert!(one.metrics.work_units > interp.metrics.work_units);
+    assert_eq!(one.status, TrackStatus::Complete, "{:?}", one.status);
+    assert_eq!((one.arc[0], *one.arc.last().unwrap()), (0.0, 1.0));
+    let (full, _) = run_with(&convex, &fig, always(), 64);
+    let (ms, fms) = (&one.metrics.milestones, &full.metrics.milestones);
+    assert_eq!(ms.len(), fms.len());
+    for j in 0..ms.len() {
+        let d = same_state(&one, ms[j].frame as usize, &full, fms[j].frame as usize);
+        assert!(d < 1e-5, "hito {j}: {d:e}");
+    }
+}
+
+/// GARANTIZA: la marcha normal no cambia. Las pistas que no pasan por el rescate (Miura de 3
+/// etapas, que llega, y waterbomb 3 forzado a etapas, cuya etapa que no llega se rescata
+/// FUSIONÁNDOLA, que va antes que el rescate) salen iguales bit a bit con el rescate y sin él, con
+/// las mismas unidades.
+#[test]
+fn la_marcha_normal_sale_igual_con_el_rescate_y_sin_el() {
+    let (miura, miura_fig) = miura_tres_etapas();
+    let (wb, wb_fig) = figure_of(&waterbomb(3));
+    for (name, convex, fig) in [("miura_12", &miura, &miura_fig), ("waterbomb_3", &wb, &wb_fig)] {
+        let on = staged_with(convex, fig, |j| j);
+        let off = staged_with(convex, fig, FoldTrackJob::with_test_without_rescue);
+        assert_eq!(on, off, "{name}");
+        assert_eq!(on.metrics.work_units, off.metrics.work_units, "{name}");
+    }
+}
+
+/// GARANTIZA: un rescate que no certifica COMPITE con la interpolación y se queda el que menos
+/// estira; si gana la interpolación, el tramo es EXACTAMENTE el de hoy (respaldo). Las dos ramas
+/// salen en estos patrones pequeños: en Miura la interpolación casi no estira, y en el waterbomb 3
+/// estira más que el rescate.
+#[test]
+fn el_rescate_que_no_certifica_compite_con_la_interpolacion() {
+    let (miura, miura_fig) = miura_tres_etapas();
+    let (wb, wb_fig) = figure_of(&waterbomb(3));
+    let (mut kept_interp, mut kept_rescue) = (0, 0);
+    for (name, convex, fig, stage) in
+        [("miura_12", &miura, &miura_fig, 1), ("waterbomb_3", &wb, &wb_fig, 0)]
+    {
+        let r = staged_with(convex, fig, |j| j.with_test_rescue_compete(stage));
+        let i = staged_with(convex, fig, |j| j.with_test_fail_stage(stage));
+        let (ra, ia) = (&r.metrics.approximate, &i.metrics.approximate);
+        assert_eq!((ra.len(), ia.len()), (1, 1), "{name}: {ra:?} {ia:?}");
+        assert_eq!(r.status, TrackStatus::Complete, "{name}");
+        assert_eq!((r.arc[0], *r.arc.last().unwrap()), (0.0, 1.0), "{name}");
+        // la causa es la del fallo físico, no la del rescate
+        assert_eq!(ra[0].kind, ia[0].kind, "{name}");
+        assert!(ra[0].strain_p99 <= ia[0].strain_p99, "{name}: {ra:?} {ia:?}");
+        if r.frames == i.frames {
+            assert_eq!(ra[0].strain_p99, ia[0].strain_p99, "{name}");
+            assert_eq!(ra[0].by_face, ia[0].by_face, "{name}");
+            kept_interp += 1;
+        } else {
+            assert!(ra[0].strain_p99 < ia[0].strain_p99, "{name}: {ra:?} {ia:?}");
+            assert!(!ra[0].by_face, "{name}");
+            kept_rescue += 1;
+        }
+    }
+    assert_eq!((kept_interp, kept_rescue), (1, 1));
+}

@@ -77,6 +77,26 @@ const APPROACH_STRAIN_MAX: f64 = 5e-3;
 /// Escalones del muelle del acercamiento (ver [`approach_k`]) e iteraciones por escalón.
 const APPROACH_LEVELS: usize = 21;
 const APPROACH_ITERS: usize = 40;
+/// RESCATE con caras rígidas (Mf, ver [`StageJob::start_rescue`]): rigidez de las bisagras de
+/// CARA en el rescate, en veces la de la marcha normal (en ella `kf = kc`). MEDIDO (partes H e I de
+/// `menos-etapas-aproximadas`): con `kf = kc` el rescate arruga las caras (curvado p90 de 8,5° a
+/// 35,3° en los colapsos); con ×100, de 3,4° a 7,5° con las mismas unidades, y ×10/×1000 dan el
+/// mismo traspaso. En la marcha normal NO: ahí estropea colapsos que hoy llegan (parte I).
+const RESCUE_KF_SCALE: f64 = 100.0;
+/// Estirado propio p99 máximo de un rescate que llega a su hito para competir con la
+/// interpolación (sigue APROXIMADO). MEDIDO: el peor rescate aceptado del corpus, el colapso del
+/// dragón, estira 0,093; la interpolación de los colapsos, 0,14–0,44.
+const RESCUE_STRAIN_MAX: f64 = 0.1;
+/// Mallas de al menos estos nodos recorren el muelle del rescate desde el escalón 6, de dos en
+/// dos (si no, desde el 0, de uno en uno). MEDIDO: así se midió Mf (`d0s1` hasta 1.453 nodos,
+/// `d6s2` en el dragón, 2.778); `d6s2` estira 2–3 veces más en los colapsos pequeños (parte E) y
+/// cuesta ~2,6 veces menos. El umbral cae entre los dos tamaños medidos.
+const RESCUE_COARSE_NODES: usize = 2_000;
+/// Tope de unidades de UN rescate (desde que empieza): agotado, la etapa vuelve a la
+/// interpolación. MEDIDO: un rescate cuesta de 2.000 (3x3_FC) a 158.000 (6x6) unidades y 303.000
+/// en el dragón; el tope deja un 30 % sobre este. Sin él, un rescate patológico se comería el tope
+/// de toda la pista ([`DEFAULT_STAGED_CAP`]), que el rescate también respeta.
+const RESCUE_UNITS_CAP: u64 = 400_000;
 /// Unidades que cada etapa en curso avanza por RONDA (la unidad de reparto entre hilos y de
 /// cancelación: ~5 pasos de Gauss-Newton de la grulla, ~0,1 s).
 pub(super) const ROUND_UNITS: u64 = 256;
@@ -89,6 +109,57 @@ const GEN_ITEMS_PER_UNIT: u64 = 25_000;
 /// `kc·le` ~ 1e-7) a 1e2 (por encima de las barras, `kb/L` ≤ 1e3), ×√10 por escalón.
 fn approach_k(level: usize) -> f64 {
     1e-8 * 10f64.powf(level as f64 / 2.0)
+}
+
+/// Qué sale de un rescate que terminó.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RescueVerdict {
+    /// Llegó al hito estirando como un movimiento físico: etapa CERTIFICADA, sin marca.
+    Certified,
+    /// Llegó estirando más, pero de forma admisible: compite con la interpolación y sigue
+    /// APROXIMADA.
+    Candidate,
+    /// No llegó, saltó o estiró demasiado: la interpolación de siempre.
+    Fallback,
+}
+
+/// El veredicto de un rescate con su estirado propio p99 (`strain`), la distancia del final al
+/// hito (`end_rms`) y el mayor salto entre fotogramas (`disp_max`), fracciones de D.
+fn rescue_verdict(strain: f64, end_rms: f64, disp_max: f64) -> RescueVerdict {
+    let arrived = end_rms <= FLAT_RMS_MAX && disp_max <= CONTINUITY_MAX;
+    if !arrived || strain.is_nan() || strain > RESCUE_STRAIN_MAX {
+        RescueVerdict::Fallback
+    } else if strain <= APPROACH_STRAIN_MAX {
+        RescueVerdict::Certified
+    } else {
+        RescueVerdict::Candidate
+    }
+}
+
+/// Los `Params` del rescate: los de la marcha con las caras [`RESCUE_KF_SCALE`] veces más rígidas.
+fn rescue_params(p: Params) -> Params {
+    Params { kf: p.kf * RESCUE_KF_SCALE, ..p }
+}
+
+/// Escalón de arranque del muelle del rescate y escalones que avanza cada vez, para una malla de
+/// `nodes` nodos (ver [`RESCUE_COARSE_NODES`]).
+fn rescue_steps(nodes: usize) -> (usize, usize) {
+    if nodes >= RESCUE_COARSE_NODES {
+        (6, 2)
+    } else {
+        (0, 1)
+    }
+}
+
+/// Interruptores de TEST del rescate.
+#[derive(Debug, Clone, Default)]
+pub(super) struct TestRescue {
+    /// Etapas cuya marcha se anula (como `force_fail`) pero que SÍ intentan el rescate.
+    pub stages: Vec<usize>,
+    /// Sin rescate (la pista de la v0.2.0).
+    pub off: bool,
+    /// Etapas cuyo rescate NUNCA certifica: compite siempre con la interpolación.
+    pub compete: Vec<usize>,
 }
 
 /// ¿El último equilibrio de una etapa estira el papel más de lo que admite un movimiento
@@ -140,6 +211,8 @@ struct Env<'a> {
     force_fail: &'a [usize],
     /// Variante única del tramo aproximado (solo medidas).
     variant: Option<approx::Variant>,
+    /// Interruptores de test del rescate.
+    test_rescue: &'a TestRescue,
 }
 
 /// La operación de un tramo FUSIONADO del hito `lo` al `hi` (no consecutivos): un colapso que
@@ -292,6 +365,21 @@ struct StageJob {
     stats: UnfoldStats,
     /// `s` local del intento en curso (1 → 0), para el avance.
     s: f64,
+    /// RESCATE (ver [`StageJob::start_rescue`]): la causa del fallo físico que lo abrió (`Some`
+    /// desde que empieza: no hay un segundo rescate), si el intento en curso es el rescate, las
+    /// unidades de la etapa al empezarlo y lo que dio si llegó al hito como CANDIDATO.
+    rescue_cause: Option<FailInfo>,
+    sprung: bool,
+    rescue_start: u64,
+    rescued: Option<Box<Rescued>>,
+    /// La marcha se anuló por el interruptor de test del rescate (el rescate sí se intenta).
+    test_rescue: bool,
+}
+
+/// Lo que dio un rescate que llegó a su hito estirando de forma admisible (candidato).
+struct Rescued {
+    frames: Vec<Frame>,
+    strain: f64,
 }
 
 impl StageJob {
@@ -320,6 +408,11 @@ impl StageJob {
             attempt_start: 0,
             stats: UnfoldStats::default(),
             s: 1.0,
+            rescue_cause: None,
+            sprung: false,
+            rescue_start: 0,
+            rescued: None,
+            test_rescue: false,
         }
     }
 
@@ -458,9 +551,13 @@ impl StageJob {
         if self.approx.is_some() {
             return cost + self.approximate(mesh, env);
         }
-        if env.force_fail.iter().any(|&f| f == i || f == usize::MAX) {
+        let test_rescue = env.test_rescue.stages.contains(&i);
+        if !self.sprung
+            && (test_rescue || env.force_fail.iter().any(|&f| f == i || f == usize::MAX))
+        {
             // interruptor de test: el resolvedor físico no llega y no hay fusiones
             self.forced = true;
+            self.test_rescue = test_rescue;
             let op = stage_op(env.chain, i, self.lo);
             let creases: Vec<u32> = op
                 .as_ref()
@@ -518,6 +615,9 @@ impl StageJob {
         if guide.is_some() {
             params.iters = GUIDE_ITERS;
         }
+        if self.sprung {
+            params = rescue_params(params);
+        }
         let mut model = Model::new(Arc::clone(&mesh), params);
         self.pinned = pin.is_some();
         model.pin = pin;
@@ -536,6 +636,27 @@ impl StageJob {
         self.guided = guide.is_some();
         self.attempt_start = self.units;
         self.s = 1.0;
+        // RESCATE: sin marcha. El papel arranca en el hito más plegado con los objetivos del menos
+        // plegado (`t = 0`) y el muelle del acercamiento tira de él hacia ese hito desde el
+        // principio, cada vez más rígido, y luego se suelta (ver [`StageJob::polish`])
+        let (mut t, mut approach, mut approached, mut polish) = (1.0, None, None, None);
+        if self.sprung {
+            let lo_x = mesh.lo.as_ref().expect("hito del rescate");
+            let Some((rot, tr)) = measure::kabsch(lo_x, &x) else {
+                // sin pose del hito no hay muelle: la interpolación de siempre
+                self.sprung = false;
+                self.approx = self.rescue_cause.clone();
+                return cost;
+            };
+            let (from, _) = rescue_steps(env.common.paper.len());
+            let anchor: Vec<V3> = lo_x.iter().map(|p| rot * p + tr).collect();
+            model.anchor = Some((anchor, approach_k(from)));
+            model.p.iters = APPROACH_ITERS;
+            t = 0.0;
+            approach = Some(from);
+            approached = Some(measure::rms_aligned(&x, lo_x));
+            polish = Some((Relax::start(&model, x.clone(), cur.clone(), 0.0), 0));
+        }
         self.state = JobState::Unfold(Box::new(Unfold {
             mesh,
             model,
@@ -544,16 +665,16 @@ impl StageJob {
             start: x.clone(),
             x,
             cur,
-            t: 1.0,
+            t,
             dt,
             frames,
             relax: None,
             stats: UnfoldStats::default(),
             units_at_start: 0,
             guide,
-            polish: None,
-            approach: None,
-            approached: None,
+            polish,
+            approach,
+            approached,
             ending_path: Vec::new(),
             prev: None,
         }));
@@ -701,7 +822,10 @@ impl StageJob {
                 return cost;
             }
             u.ending_path.append(&mut r.path);
-            let next = level + 1;
+            let next = level + if self.sprung { rescue_steps(env.common.paper.len()).1 } else { 1 };
+            if self.sprung {
+                self.s = (1.0 - next as f64 / APPROACH_LEVELS as f64).max(0.0);
+            }
             if next < APPROACH_LEVELS {
                 if let Some((_, k)) = u.model.anchor.as_mut() {
                     *k = approach_k(next);
@@ -810,6 +934,27 @@ impl StageJob {
             .filter(|(k, _)| *k > 0 && k + 1 < frames.len())
             .map(|(_, f)| strain_motion_p99(&mesh, &f.x, f.t, power, 1e-3))
             .fold(0.0f64, f64::max);
+        // RESCATE terminado: certificado sigue como cualquier etapa física; si no, la etapa pasa a
+        // aproximada con la causa ORIGINAL, y el candidato compite con la interpolación
+        if std::mem::take(&mut self.sprung) {
+            let verdict = match rescue_verdict(strain, rms, disp_max) {
+                RescueVerdict::Certified if env.test_rescue.compete.contains(&i) => {
+                    RescueVerdict::Candidate
+                }
+                v => v,
+            };
+            match verdict {
+                RescueVerdict::Certified => {}
+                verdict => {
+                    if verdict == RescueVerdict::Candidate {
+                        self.rescued = Some(Box::new(Rescued { frames, strain }));
+                    }
+                    self.approx = self.rescue_cause.clone();
+                    self.state = JobState::Begin;
+                    return 0;
+                }
+            }
+        }
         // un acercamiento que estira el papel no es un movimiento: la etapa no llegó, y queda a
         // la distancia del hito a la que empezó
         let rms = match approached {
@@ -935,18 +1080,71 @@ impl StageJob {
             return 1;
         };
         self.s = 0.0;
-        self.by_face = a.variant == approx::Variant::FaceRigid;
         let cost = a.units;
-        cost + self.finish_frames(mesh, a.frames, UnfoldStats::default(), None, env)
+        // el rescate CANDIDATO se queda si no estira más que la interpolación (no deja la etapa
+        // peor de lo que estaba)
+        let frames = match self.rescued.take() {
+            Some(r) if r.strain <= a.strain => {
+                self.by_face = false;
+                r.frames
+            }
+            _ => {
+                self.by_face = a.variant == approx::Variant::FaceRigid;
+                a.frames
+            }
+        };
+        cost + self.finish_frames(mesh, frames, UnfoldStats::default(), None, env)
     }
 
     /// El tope de trabajo se agotó con la etapa a medias: se abandona el intento y la etapa se
     /// hace APROXIMADA (si ya está medida, se deja).
     fn abandon(&mut self, info: FailInfo) {
+        self.sprung = false;
+        self.rescued = None;
         self.approx = Some(info);
         self.solved = false;
         self.cut = false;
         self.state = JobState::Begin;
+    }
+
+    /// RESCATE con caras rígidas (Mf): antes de hacer APROXIMADA una etapa que el camino físico no
+    /// consigue (por `cause`), se intenta UNA vez un camino físico distinto: desde el hito más
+    /// plegado, un muelle de posición hacia el menos plegado cada vez más rígido, con las caras
+    /// [`RESCUE_KF_SCALE`] veces más rígidas que los pliegues (ver `design.md` de
+    /// `menos-etapas-aproximadas`). `false` si no procede (ya rescatada o aproximada, sin malla o
+    /// sin el hito, malla rota, o anulada por un test que no es el del rescate).
+    fn start_rescue(&mut self, cause: FailInfo) -> bool {
+        let has_lo = self.mesh.as_ref().is_some_and(|m| m.lo.is_some());
+        if self.rescue_cause.is_some()
+            || self.approx.is_some()
+            || !has_lo
+            || (self.forced && !self.test_rescue)
+            || matches!(cause.kind, StageFailKind::BadMesh)
+        {
+            return false;
+        }
+        self.rescue_cause = Some(cause);
+        self.sprung = true;
+        self.plain = true;
+        self.unpinned = true;
+        self.solved = true;
+        self.cut = false;
+        self.rescue_start = self.units;
+        self.s = 1.0;
+        self.state = JobState::Begin;
+        true
+    }
+
+    /// [`StageJob::start_rescue`] de una etapa FALLIDA, con la causa de su fallo (la de la etapa
+    /// sola, si la hubo antes de fusionar).
+    fn rescue_failed(&mut self) -> bool {
+        let JobState::Failed(info) = &self.state else { return false };
+        let cause = self.first_fail.clone().unwrap_or_else(|| (**info).clone());
+        if !self.start_rescue(cause) {
+            return false;
+        }
+        self.first_fail = None;
+        true
     }
 
     /// El camino físico no llegó y no se intentan (más) fusiones: la etapa se hace APROXIMADA, con
@@ -1167,6 +1365,8 @@ pub(super) struct Run {
     pub(super) over_cap: bool,
     /// Variante única del tramo aproximado (solo medidas).
     variant: Option<approx::Variant>,
+    /// Interruptores de test del rescate.
+    test_rescue: TestRescue,
 }
 
 /// El hito `i + 1` de la pista, al que llega la etapa `i` que empieza en el hito `lo`, en el
@@ -1200,6 +1400,7 @@ impl Run {
             approximate: Vec::new(),
             over_cap: false,
             variant: None,
+            test_rescue: TestRescue::default(),
             lo_of: Default::default(),
             eff_stages: None,
             only: None,
@@ -1328,6 +1529,7 @@ impl FoldTrackJob {
         let mut run = Run::new(ctx, self.threads);
         run.force_fail.clone_from(&self.force_fail);
         run.variant = self.test_variant;
+        run.test_rescue.clone_from(&self.test_rescue);
         self.staged = Some(Box::new(run));
         self.stage = Stage::Milestones(Box::new(mj));
         self.fold_t = 1.0;
@@ -1365,6 +1567,40 @@ impl FoldTrackJob {
         self.test_variant = Some(v);
         if let Some(run) = self.staged.as_mut() {
             run.variant = Some(v);
+        }
+        self
+    }
+
+    /// Interruptor de TEST: la marcha de la etapa `stage` se anula (como
+    /// [`FoldTrackJob::with_test_fail_stage`]) pero la etapa SÍ intenta el rescate con caras
+    /// rígidas antes de hacerse aproximada.
+    #[doc(hidden)]
+    pub fn with_test_rescue_stage(mut self, stage: usize) -> FoldTrackJob {
+        self.test_rescue.stages.push(stage);
+        if let Some(run) = self.staged.as_mut() {
+            run.test_rescue.stages.push(stage);
+        }
+        self
+    }
+
+    /// Interruptor de TEST: como [`FoldTrackJob::with_test_rescue_stage`], pero el rescate de la
+    /// etapa no certifica nunca: compite siempre con la interpolación.
+    #[doc(hidden)]
+    pub fn with_test_rescue_compete(self, stage: usize) -> FoldTrackJob {
+        let mut job = self.with_test_rescue_stage(stage);
+        job.test_rescue.compete.push(stage);
+        if let Some(run) = job.staged.as_mut() {
+            run.test_rescue.compete.push(stage);
+        }
+        job
+    }
+
+    /// Interruptor de TEST: sin el rescate con caras rígidas (la pista de la v0.2.0).
+    #[doc(hidden)]
+    pub fn with_test_without_rescue(mut self) -> FoldTrackJob {
+        self.test_rescue.off = true;
+        if let Some(run) = self.staged.as_mut() {
+            run.test_rescue.off = true;
         }
         self
     }
@@ -1483,9 +1719,12 @@ impl FoldTrackJob {
             force_fail,
             over_cap,
             variant,
+            test_rescue,
             ..
         } = &mut **run;
         let over_cap = *over_cap;
+        // el rescate gasta del tope de la pista: agotado este, lo que queda va a la interpolación
+        let rescue_on = !over_cap && !test_rescue.off;
         let env = Env {
             ctx,
             chain: chain.as_ref().expect("cadena"),
@@ -1494,6 +1733,7 @@ impl FoldTrackJob {
             threads: *threads,
             force_fail,
             variant: *variant,
+            test_rescue,
         };
         // cada etapa en curso avanza una ronda; cerca del tope, la ronda se reparte lo que queda
         // Si una etapa ya falló una vez y está en sus fusiones, las MENOS plegadas esperan: si la
@@ -1515,9 +1755,20 @@ impl FoldTrackJob {
                     && !matches!(j.state, JobState::Measure(_))
                     && j.approx.is_none()
                     && !j.forced;
-                if running && j.units > stage_cap {
+                if running && j.rescue_cause.is_none() && j.units > stage_cap {
                     let lo = lo_of.get(&j.i).copied().unwrap_or(j.i);
                     let info = budget_fail(env.chain, j.i, lo, j.progress() as f32);
+                    if !(rescue_on && j.start_rescue(info.clone())) {
+                        j.abandon(info);
+                    }
+                }
+                // TOPE DEL RESCATE: agotado, la interpolación de siempre con la causa original
+                let rescuing = j.sprung
+                    && !j.finished()
+                    && !matches!(j.state, JobState::Measure(_))
+                    && j.approx.is_none();
+                if rescuing && j.units - j.rescue_start > RESCUE_UNITS_CAP {
+                    let info = j.rescue_cause.clone().expect("causa del rescate");
                     j.abandon(info);
                 }
             }
@@ -1545,8 +1796,9 @@ impl FoldTrackJob {
                         continue;
                     }
                 }
-                // sin rescate físico: el tramo sale APROXIMADO entre sus hitos
-                if jobs[k].approx.is_none() {
+                // sin fusión: el rescate con caras rígidas y, si no procede, el tramo sale
+                // APROXIMADO entre sus hitos
+                if jobs[k].approx.is_none() && !(rescue_on && jobs[k].rescue_failed()) {
                     jobs[k].make_approx();
                 }
             }
@@ -1860,7 +2112,61 @@ impl FoldTrackJob {
 
 #[cfg(test)]
 mod tests {
-    use super::fused_lo;
+    use super::{
+        fused_lo, rescue_params, rescue_steps, rescue_verdict, Params, RescueVerdict,
+        APPROACH_STRAIN_MAX, CONTINUITY_MAX, FLAT_RMS_MAX, RESCUE_COARSE_NODES, RESCUE_KF_SCALE,
+        RESCUE_STRAIN_MAX,
+    };
+
+    /// GARANTIZA: el veredicto del rescate. Certificada solo con el estirado de un movimiento
+    /// físico (el del acercamiento); candidata (sigue aproximada) hasta `RESCUE_STRAIN_MAX`; lo
+    /// que no llega al hito, salta o estira más, al respaldo (la interpolación de hoy).
+    #[test]
+    fn el_veredicto_del_rescate_certifica_compite_o_vuelve_a_la_interpolacion() {
+        let ok = |strain| rescue_verdict(strain, 0.0, 0.0);
+        assert_eq!(ok(0.0), RescueVerdict::Certified);
+        assert_eq!(ok(APPROACH_STRAIN_MAX), RescueVerdict::Certified);
+        assert_eq!(ok(APPROACH_STRAIN_MAX * 1.01), RescueVerdict::Candidate);
+        assert_eq!(ok(RESCUE_STRAIN_MAX), RescueVerdict::Candidate);
+        assert_eq!(ok(RESCUE_STRAIN_MAX * 1.01), RescueVerdict::Fallback);
+        assert_eq!(ok(f64::NAN), RescueVerdict::Fallback);
+        // no llega al hito o salta: respaldo, estire lo que estire
+        assert_eq!(rescue_verdict(0.0, FLAT_RMS_MAX * 1.01, 0.0), RescueVerdict::Fallback);
+        assert_eq!(rescue_verdict(0.0, f64::NAN, 0.0), RescueVerdict::Fallback);
+        assert_eq!(rescue_verdict(0.0, FLAT_RMS_MAX, CONTINUITY_MAX), RescueVerdict::Certified);
+        assert_eq!(rescue_verdict(0.0, 0.0, CONTINUITY_MAX * 1.01), RescueVerdict::Fallback);
+        assert_eq!(rescue_verdict(0.05, 0.0, CONTINUITY_MAX * 1.01), RescueVerdict::Fallback);
+    }
+
+    /// GARANTIZA: las caras rígidas son SOLO del rescate. `rescue_params` multiplica `kf` y no toca
+    /// nada más; los `Params` de la marcha normal siguen con `kf = kc` (parte I: `kf` en la
+    /// marcha estropea colapsos que hoy llegan).
+    #[test]
+    fn las_caras_rigidas_son_solo_del_rescate() {
+        let base = Params::staged();
+        let r = rescue_params(base.clone());
+        assert_eq!(r.kf, base.kf * RESCUE_KF_SCALE);
+        assert_eq!(RESCUE_KF_SCALE, 100.0);
+        assert_eq!(
+            (r.kc, r.kb, r.ka, r.iters, r.gtol),
+            (base.kc, base.kb, base.ka, base.iters, base.gtol)
+        );
+        assert_eq!((r.power, r.dmax, r.lfloor), (base.power, base.dmax, base.lfloor));
+        assert_eq!(base.kf, base.kc, "la marcha normal no cambia");
+        assert_eq!(base.kf, Params::default().kf);
+    }
+
+    /// GARANTIZA: las cotas del muelle del rescate son las MEDIDAS: desde el escalón 0 de uno en
+    /// uno en las mallas de hasta 1.453 nodos (H4) y desde el 6 de dos en dos en el dragón
+    /// (2.778 nodos, I5).
+    #[test]
+    fn las_cotas_del_muelle_del_rescate_dependen_del_tamano_de_la_malla() {
+        assert_eq!(rescue_steps(219), (0, 1));
+        assert_eq!(rescue_steps(1453), (0, 1));
+        assert_eq!(rescue_steps(RESCUE_COARSE_NODES - 1), (0, 1));
+        assert_eq!(rescue_steps(RESCUE_COARSE_NODES), (6, 2));
+        assert_eq!(rescue_steps(2778), (6, 2));
+    }
 
     /// MEDIDO en el waterbomb 5 forzado a etapas: la etapa 29 se fusionó hasta el hito 27; luego la
     /// 30 se fusionó «con la siguiente» (hasta el 28) y dejó sin cubrir el tramo 27 → 28: salto de
