@@ -581,6 +581,8 @@ pub struct FoldTrackJob {
     test_seam: Option<(usize, f64)>,
     /// SOLO medidas: variante única del tramo aproximado.
     test_variant: Option<approx::Variant>,
+    /// Interruptores de TEST del rescate con caras rígidas.
+    test_rescue: staged::TestRescue,
     /// La cancelación que se consulta dentro de los pasos ([`FoldTrackJob::with_keep_going`]).
     keep_going: Option<KeepGoing>,
     /// Se canceló a mitad: el job ya no avanza y no tiene resultado.
@@ -625,6 +627,7 @@ impl FoldTrackJob {
             force_fail: Vec::new(),
             test_seam: None,
             test_variant: None,
+            test_rescue: staged::TestRescue::default(),
             keep_going: None,
             interrupted: false,
         }

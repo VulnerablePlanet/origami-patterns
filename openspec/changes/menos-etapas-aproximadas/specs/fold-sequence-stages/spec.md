@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Reducir las etapas aproximadas de la secuencia de plegado. El enfoque (calendario por profundidad de capa y/o maniobras ORIZU) lo eligen los datos del banco; aquí solo van los requisitos válidos sea cual sea. Los umbrales numéricos NO se fijan aquí: se fijan en los criterios del banco antes de medir.
+Reducir las etapas aproximadas de la secuencia de plegado. El enfoque lo eligieron los datos del banco (partes H e I de `investigacion-posturas.md`): el RESCATE con caras rígidas (Mf), aprobado por el usuario el 2026-12-16. Los umbrales del banco NO se fijan aquí: se fijan en los criterios del banco antes de medir.
 
 ## Requirements
 
@@ -56,3 +56,55 @@ Tras la fase 3, el porcentaje de barra aproximado y el estirado p99 del corpus M
 - GIVEN una etapa mejorada
 - WHEN se mide
 - THEN el porcentaje de fotogramas con traspaso se informa y no empeora respecto al criterio del banco
+
+### Requirement: rescate con caras rígidas antes de interpolar
+
+Una etapa que no llega a su hito por la marcha normal (tope por etapa agotado, o fallida sin fusión que la rescate) MUST intentar una vez el rescate Mf antes de caer a la interpolación. El rescate es un muelle de posición hacia el hito menos plegado, con las bisagras de cara 100 veces más rígidas que las de pliegue SOLO en ese intento. [S]
+
+#### Scenario: el rescate certifica
+- GIVEN una etapa cuyo rescate llega al hito estirando ≤ 5e-3 y sin saltos
+- WHEN se construye la pista
+- THEN la etapa sale como física, sin marca de aproximado
+
+#### Scenario: el rescate mejora pero no certifica
+- GIVEN una etapa cuyo rescate llega al hito estirando entre 5e-3 y 0,1, y menos que la interpolación
+- WHEN se construye la pista
+- THEN el tramo sale con el movimiento del rescate, MARCADO como aproximado y con la causa del fallo físico original
+
+#### Scenario: respaldo si el rescate no mejora
+- GIVEN una etapa cuyo rescate no llega, salta, estira más de 0,1 o estira más que la interpolación
+- WHEN se construye la pista
+- THEN el tramo es exactamente la interpolación de hoy
+
+#### Scenario: tope propio del rescate
+- GIVEN un rescate que gasta más que su tope propio de unidades
+- WHEN se agota
+- THEN la etapa sale por la interpolación y la barra llega al 100 %
+
+#### Scenario: sin rescate con el tope de la pista agotado
+- GIVEN una pista que agotó el tope del modo por etapas
+- WHEN quedan etapas sin terminar
+- THEN van a la interpolación sin intentar el rescate
+
+### Requirement: la marcha normal no cambia
+
+Las etapas que llegan por la marcha normal MUST salir idénticas, con las mismas unidades: el rescate y su `kf` no tocan los `Params` de la marcha, del afinado ni del acercamiento. [S]
+
+#### Scenario: grulla con y sin rescate
+- GIVEN la grulla por etapas
+- WHEN se calcula con el rescate y sin él
+- THEN las dos pistas son iguales bit a bit y gastan las mismas unidades
+
+#### Scenario: controles del banco
+- GIVEN la grulla y el 3x3_SC en el banco
+- WHEN se miden con Mf
+- THEN dan las mismas unidades y la misma pista que en la base [M]
+
+### Requirement: rescate determinista
+
+La pista con rescate MUST ser la misma con cualquier número de hilos. [S]
+
+#### Scenario: hilos
+- GIVEN una etapa que pasa por el rescate
+- WHEN se calcula con 1 y con 4 hilos
+- THEN las pistas y las unidades son iguales

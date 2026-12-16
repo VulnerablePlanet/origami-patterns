@@ -137,6 +137,37 @@ fn cancelada_a_mitad_para_en_seguida_y_sin_resultado() {
     }
 }
 
+/// GARANTIZA: cancelada a mitad del RESCATE con caras rígidas (las tres etapas pasan por él), la
+/// pista para EN SEGUIDA y sin resultado, con la misma cota de consultas de salida; sin cancelar,
+/// es la misma pista bit a bit. El rescate avanza por pasos atómicos dentro de la ronda.
+#[test]
+fn cancelada_a_mitad_del_rescate_para_en_seguida_y_sin_resultado() {
+    let (convex, fig) = figure_of(&miura_tres_etapas());
+    let job = || {
+        (0..3).fold(FoldTrackJob::with_layers(&convex, &fig, always()), |j, i| {
+            j.with_test_rescue_stage(i)
+        })
+    };
+    let (base, _, base_units) = run(job());
+    let base = base.expect("pista");
+    let (plain, _, _) = run(FoldTrackJob::with_layers(&convex, &fig, always()));
+    assert_ne!(plain.expect("pista").frames, base.frames, "el caso pasa por el rescate");
+    let (calls, go) = stop_after(usize::MAX);
+    let (track, _, units) = run(job().with_keep_going(go));
+    assert_eq!(units, base_units);
+    assert_eq!(track.expect("pista"), base, "la misma pista, bit a bit");
+    let total = calls.load(Ordering::SeqCst);
+    let cota = SALIDA_POR_ETAPA * base.metrics.stages as usize + SALIDA_DEL_JOB;
+    for k in [1, total / 4, total / 2, 3 * total / 4] {
+        let (calls, go) = stop_after(k);
+        let (out, interrupted, _) = run(job().with_keep_going(go));
+        assert!(interrupted, "k = {k}: cancelada");
+        assert!(out.is_none(), "k = {k}: sin resultado");
+        let after = calls.load(Ordering::SeqCst).saturating_sub(k);
+        assert!(after <= cota, "k = {k}: {after} consultas tras el «para» (cota {cota})");
+    }
+}
+
 /// GARANTIZA: el camino de la app (`run_job_and_track_cancellable`) da lo mismo que el de siempre
 /// sin cancelar, y `None` si se cancela con la pista a medias.
 #[test]
