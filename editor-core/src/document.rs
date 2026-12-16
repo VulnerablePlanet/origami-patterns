@@ -2402,6 +2402,18 @@ mod tests {
         assert_eq!(d.paper_outline(), before, "el contorno no se toca");
     }
 
+    /// GARANTIZA: un corte RECHAZADO (interior o sobre el borde) deja el documento ENTERO igual,
+    /// asi que no puede marcar «Sin guardar».
+    #[test]
+    fn a_rejected_cut_leaves_the_whole_document_equal() {
+        let mut d = EditorDocument::new(2.0, 8).unwrap();
+        d.add_crease((0.2, 0.2), (1.8, 1.8), SegmentAssignment::Mountain).unwrap().unwrap();
+        let before = d.clone();
+        assert!(d.cut_paper((0.5, 0.5), (1.5, 0.5)).is_err(), "interior");
+        assert!(d.cut_paper((0.0, 0.0), (2.0, 0.0)).is_err(), "sobre el borde");
+        assert_eq!(d, before, "un intento rechazado no cambia el documento");
+    }
+
     /// GARANTIZA: cortes sucesivos ACUMULAN — cuatro esquinas dan un octógono.
     #[test]
     fn successive_cuts_accumulate_into_an_octagon() {

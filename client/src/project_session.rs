@@ -511,9 +511,11 @@ impl ProjectSessionRes {
         self.in_flight.as_ref().and_then(|f| f.req)
     }
 
-    /// ¿Difiere lo que hay en pantalla de lo último guardado?
-    pub fn is_dirty(&self, document: &EditorDocument, view: Option<ViewPrefs>) -> bool {
-        self.last_saved.as_ref() != Some(document) || self.last_view != view
+    /// ¿Difiere el DOCUMENTO de lo último guardado? La vista (cámara, foco de un fallo, zoom)
+    /// NO cuenta: enfocar o mover la cámara no es editar y dejaba la barra en «Sin guardar»
+    /// sin que nadie tocara nada. La vista viaja con el siguiente guardado real.
+    pub fn is_dirty(&self, document: &EditorDocument, _view: Option<ViewPrefs>) -> bool {
+        self.last_saved.as_ref() != Some(document)
     }
 
     /// Avanza el reloj del autoguardado `dt` segundos. Si toca guardar (pasó el
@@ -1629,13 +1631,19 @@ mod tests {
     }
 
     #[test]
-    fn un_cambio_solo_de_vista_tambien_cuenta() {
+    fn un_cambio_solo_de_vista_no_cuenta_pero_viaja_con_el_siguiente_guardado() {
         let doc = with_crease();
         let mut s = open_session(&doc);
         let vista = Some(ViewPrefs { center: (0.5, 0.5), half_extent: 0.7 });
-        let Some(StoreRequest::Save { view, .. }) = s.tick(AUTOSAVE_PERIOD_SECS, &doc, vista)
+        assert!(!s.is_dirty(&doc, vista), "enfocar o mover la camara no es editar");
+        assert_eq!(s.tick(AUTOSAVE_PERIOD_SECS, &doc, vista), None, "no se autoguarda");
+        // Una edicion real SI marca «Sin guardar» y se lleva la vista actual.
+        let mut editado = doc.clone();
+        editado.add_crease((0.2, 0.8), (0.8, 0.2), SegmentAssignment::Valley).unwrap().unwrap();
+        assert!(s.is_dirty(&editado, vista), "una edicion real sigue marcando");
+        let Some(StoreRequest::Save { view, .. }) = s.tick(AUTOSAVE_PERIOD_SECS, &editado, vista)
         else {
-            panic!("la vista cambio")
+            panic!("la edicion debe guardarse")
         };
         assert_eq!(view, vista);
     }
@@ -2571,9 +2579,9 @@ mod header_tests {
     fn sin_guardar_cuando_hay_cambios() {
         let s = session(true);
         assert_eq!(s.indicator(&editado(), None), Some(SaveIndicator::Unsaved));
-        // Tambien un cambio solo de vista.
+        // Un cambio solo de vista (enfocar un fallo, mover la camara) NO es una edicion.
         let vista = Some(ViewPrefs { center: (0.5, 0.5), half_extent: 0.9 });
-        assert_eq!(s.indicator(&EditorDocument::default(), vista), Some(SaveIndicator::Unsaved));
+        assert_eq!(s.indicator(&EditorDocument::default(), vista), Some(SaveIndicator::Saved));
     }
 
     #[test]
