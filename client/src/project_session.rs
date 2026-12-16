@@ -362,7 +362,8 @@ impl ProjectSessionRes {
             return None;
         }
         // En solo lectura no hay nada propio que guardar: se exporta lo que hay.
-        let must_save = self.writable && (self.is_dirty(document, view) || self.problem.is_some());
+        let must_save =
+            self.writable && (self.needs_save(document, view) || self.problem.is_some());
         if must_save {
             self.export = ExportPhase::Saving;
             let request = self.save_request(document, view, ThumbPolicy::Skip, false);
@@ -518,6 +519,13 @@ impl ProjectSessionRes {
         self.last_saved.as_ref() != Some(document)
     }
 
+    /// ¿Hay algo que ESCRIBIR? El documento o la vista difieren de lo guardado. Decide el
+    /// autoguardado (cada `AUTOSAVE_PERIOD_SECS`, sin escrituras extra) y la despedida; la
+    /// etiqueta «Sin guardar» usa [`Self::is_dirty`], que ignora la vista.
+    pub fn needs_save(&self, document: &EditorDocument, view: Option<ViewPrefs>) -> bool {
+        self.is_dirty(document, view) || self.last_view != view
+    }
+
     /// Avanza el reloj del autoguardado `dt` segundos. Si toca guardar (pasó el
     /// periodo, hay proyecto, se puede escribir, no hay otro guardado en vuelo y
     /// el documento cambió) devuelve la petición `Save` y anota su instantánea
@@ -544,7 +552,7 @@ impl ProjectSessionRes {
             || self.in_flight.is_some()
             || self.blocks_autosave()
             || self.leaving.is_some()
-            || !self.is_dirty(document, view)
+            || !self.needs_save(document, view)
         {
             return None;
         }
@@ -586,7 +594,7 @@ impl ProjectSessionRes {
             || self.in_flight.is_some()
             || self.blocks_autosave()
             || self.leaving.is_some()
-            || !self.is_dirty(document, view)
+            || !self.needs_save(document, view)
         {
             return None;
         }
@@ -660,8 +668,13 @@ impl ProjectSessionRes {
         self.id?;
         Some(if !self.writable {
             SaveIndicator::ReadOnly
-        } else if self.in_flight.is_some() {
+        } else if self.in_flight.as_ref().is_some_and(|f| {
+            // Un guardado de SOLO la vista es silencioso: la etiqueta no parpadea.
+            f.for_leave || f.for_export || self.is_dirty(document, view) || f.document != *document
+        }) {
             SaveIndicator::Saving
+        } else if self.in_flight.is_some() && self.problem.is_none() {
+            SaveIndicator::Saved
         } else if matches!(self.problem, Some(SaveProblem::Busy)) {
             // Otra pestaña lo tiene ocupado: no es un error, se reintenta solo.
             SaveIndicator::Unsaved
@@ -788,7 +801,7 @@ impl ProjectSessionRes {
     ) -> LeaveStep {
         let Some(id) = self.id else { return LeaveStep::Wait };
         // Qué hay en juego se mide ANTES de tomar `leaving` (préstamo mutable).
-        let dirty = self.is_dirty(document, view);
+        let dirty = self.needs_save(document, view);
         let copying = self.copy_in_flight();
         let Some(leaving) = &mut self.leaving else { return LeaveStep::Wait };
         leaving.waited += dt;
@@ -819,7 +832,7 @@ impl ProjectSessionRes {
         if leaving.failed.is_some() || self.in_flight.is_some() {
             return LeaveStep::Wait;
         }
-        if leaving.saved && !self.is_dirty(document, view) {
+        if leaving.saved && !self.needs_save(document, view) {
             return self.finish_leave(id, then);
         }
         // Guardar al despedirse regenera la miniatura (solo aquí y al crear).
@@ -1631,16 +1644,32 @@ mod tests {
     }
 
     #[test]
-    fn un_cambio_solo_de_vista_no_cuenta_pero_viaja_con_el_siguiente_guardado() {
+    fn un_cambio_solo_de_vista_no_marca_sin_guardar_pero_se_autoguarda_en_silencio() {
         let doc = with_crease();
         let mut s = open_session(&doc);
         let vista = Some(ViewPrefs { center: (0.5, 0.5), half_extent: 0.7 });
+        // (a) Solo la vista: la etiqueta sigue en «Guardado»...
         assert!(!s.is_dirty(&doc, vista), "enfocar o mover la camara no es editar");
-        assert_eq!(s.tick(AUTOSAVE_PERIOD_SECS, &doc, vista), None, "no se autoguarda");
-        // Una edicion real SI marca «Sin guardar» y se lleva la vista actual.
+        assert_eq!(s.indicator(&doc, vista), Some(SaveIndicator::Saved));
+        // ...pero la vista SI se autoguarda, respetando el periodo.
+        assert_eq!(s.tick(AUTOSAVE_PERIOD_SECS - 1.0, &doc, vista), None, "sin saltarse el ritmo");
+        let Some(StoreRequest::Save { view, .. }) = s.tick(1.0, &doc, vista) else {
+            panic!("la vista debe autoguardarse")
+        };
+        assert_eq!(view, vista);
+        s.attach(ReqId(1));
+        assert_eq!(s.indicator(&doc, vista), Some(SaveIndicator::Saved), "en silencio");
+    }
+
+    #[test]
+    fn una_edicion_real_marca_sin_guardar_y_guarda_documento_y_vista() {
+        let doc = with_crease();
+        let mut s = open_session(&doc);
+        let vista = Some(ViewPrefs { center: (0.5, 0.5), half_extent: 0.7 });
         let mut editado = doc.clone();
         editado.add_crease((0.2, 0.8), (0.8, 0.2), SegmentAssignment::Valley).unwrap().unwrap();
-        assert!(s.is_dirty(&editado, vista), "una edicion real sigue marcando");
+        assert!(s.is_dirty(&editado, vista));
+        assert_eq!(s.indicator(&editado, vista), Some(SaveIndicator::Unsaved));
         let Some(StoreRequest::Save { view, .. }) = s.tick(AUTOSAVE_PERIOD_SECS, &editado, vista)
         else {
             panic!("la edicion debe guardarse")
