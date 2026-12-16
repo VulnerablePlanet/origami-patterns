@@ -175,13 +175,15 @@ jobs:
         run: du -sh target
 
   # `persistence` contra un PostgreSQL REAL. El job corre en el host: el servicio se alcanza por
-  # `localhost` (en GitLab era el hostname `postgres`).
+  # `localhost` (en GitLab era el hostname `postgres`). `postgres:16` se baja de su copia oficial en
+  # ECR Public (la publica Docker): la descarga ANONIMA de Docker Hub desde los runners de GitHub
+  # falla por la IP compartida, y este archivo no puede llevar credenciales (forks sin secretos).
   persistence-test:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_DB: origami_ci
           POSTGRES_USER: origami
@@ -214,10 +216,10 @@ jobs:
   db-migrate:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    container: postgres:16
+    container: public.ecr.aws/docker/library/postgres:16
     services:
       postgres:
-        image: postgres:16
+        image: public.ecr.aws/docker/library/postgres:16
         env:
           POSTGRES_DB: origami_ci
           POSTGRES_USER: origami

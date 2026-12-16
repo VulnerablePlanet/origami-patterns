@@ -1885,15 +1885,41 @@ fn wf_comprueba_concurrencia(wf: &str) -> Result<(), String> {
     }
 }
 
+/// Las imagenes oficiales de Docker se bajan de su copia en ECR Public, que publica Docker mismo:
+/// la descarga ANONIMA de Docker Hub desde los runners de GitHub falla por la IP compartida
+/// («too many failed login attempts», «unauthorized»), y `ci.yml` no puede llevar credenciales
+/// (requisito «forks sin secretos»).
+const ECR_LIBRARY: &str = "public.ecr.aws/docker/library/";
+const PG_IMAGE: &str = "public.ecr.aws/docker/library/postgres:16";
+const LINUX_IMAGE: &str = "public.ecr.aws/docker/library/ubuntu:22.04";
+
+/// Toda `image:`/`container:` con una imagen oficial va por [`ECR_LIBRARY`], nunca por el nombre
+/// corto de Docker Hub.
+fn wf_comprueba_imagenes_sin_docker_hub(wf: &str) -> Result<(), String> {
+    for line in wf_lines(wf) {
+        let t = line.trim();
+        for key in ["image:", "container:"] {
+            if let Some(img) = t.strip_prefix(key).map(str::trim) {
+                if !img.is_empty() && !img.starts_with(ECR_LIBRARY) {
+                    return Err(format!("`{key} {img}` sale de Docker Hub: usa `{ECR_LIBRARY}`"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn wf_comprueba_postgres(wf: &str) -> Result<(), String> {
     let p = wf_job(wf, "persistence-test")?;
-    if !p.contains("image: postgres:16") || !p.contains("DATABASE_URL:") {
-        return Err("`persistence-test` necesita `services.postgres` (16) y `DATABASE_URL`".into());
+    if !p.contains(&format!("image: {PG_IMAGE}")) || !p.contains("DATABASE_URL:") {
+        return Err(format!("`persistence-test` necesita `services.postgres` ({PG_IMAGE})"));
     }
     let d = wf_job(wf, "db-migrate")?;
-    if !d.contains("container: postgres:16") || !d.contains("image: postgres:16") {
-        return Err("`db-migrate` corre en `container: postgres:16` con su servicio".into());
+    if !d.contains(&format!("container: {PG_IMAGE}")) || !d.contains(&format!("image: {PG_IMAGE}"))
+    {
+        return Err(format!("`db-migrate` corre en `container: {PG_IMAGE}` con su servicio"));
     }
+    wf_comprueba_imagenes_sin_docker_hub(wf)?;
     if wf_comandos(&d).iter().filter(|c| c.starts_with("psql -v ON_ERROR_STOP=1 ")).count() != 3 {
         return Err("`db-migrate` aplica up, seed y down con `psql -v ON_ERROR_STOP=1`".into());
     }
@@ -2120,8 +2146,12 @@ fn mutacion_concurrencia_sin_cancelar_rompe_la_guarda() {
 #[test]
 fn mutacion_postgres_mal_declarado_rompe_la_guarda() {
     let wf = read(WF_CI);
-    assert!(wf_comprueba_postgres(&muta(&wf, "container: postgres:16", "container: postgres:15"))
-        .is_err());
+    assert!(wf_comprueba_postgres(&muta(
+        &wf,
+        "container: public.ecr.aws/docker/library/postgres:16",
+        "container: public.ecr.aws/docker/library/postgres:15"
+    ))
+    .is_err());
     assert!(wf_comprueba_postgres(&muta(
         &wf,
         "psql -v ON_ERROR_STOP=1 -f db/seed.sql",
@@ -2287,9 +2317,12 @@ fn rel_comprueba_permisos(wf: &str) -> Result<(), String> {
 
 fn rel_comprueba_contenedor_linux(wf: &str) -> Result<(), String> {
     let body = wf_job(wf, "package-linux")?;
-    if !body.lines().any(|l| l.trim() == "container: ubuntu:22.04") {
-        return Err("`package-linux` debe declarar `container: ubuntu:22.04` (glibc 2.35)".into());
+    if !body.lines().any(|l| l.trim() == format!("container: {LINUX_IMAGE}")) {
+        return Err(format!(
+            "`package-linux` debe declarar `container: {LINUX_IMAGE}` (glibc 2.35)"
+        ));
     }
+    wf_comprueba_imagenes_sin_docker_hub(wf)?;
     if wf_lines(wf).iter().any(|l| l.trim().starts_with("runs-on:") && l.contains("ubuntu-22.04")) {
         return Err(
             "ningun job usa `runs-on: ubuntu-22.04`: el suelo de glibc va por contenedor".into()
@@ -2735,7 +2768,11 @@ fn mutacion_permisos_de_mas_o_de_menos_rompen_la_guarda() {
 #[test]
 fn mutacion_otro_contenedor_o_runner_22_04_rompen_la_guarda() {
     let wf = read(WF_REL);
-    let otro = muta(&wf, "container: ubuntu:22.04", "container: ubuntu:24.04");
+    let otro = muta(
+        &wf,
+        "container: public.ecr.aws/docker/library/ubuntu:22.04",
+        "container: public.ecr.aws/docker/library/ubuntu:24.04",
+    );
     assert!(rel_comprueba_contenedor_linux(&otro).is_err());
     let runner =
         muta_desde(&wf, "  package-linux:", "runs-on: ubuntu-24.04", "runs-on: ubuntu-22.04");
@@ -3586,4 +3623,18 @@ fn mutacion_main_que_aplica_antes_o_sale_de_golpe_hace_fallar_la_guarda() {
     ] {
         assert!(main_aplica_tras_run(&malo).is_err(), "{nombre}");
     }
+}
+
+#[test]
+fn mutacion_una_imagen_de_docker_hub_rompe_la_guarda() {
+    let ci = read(WF_CI);
+    let corto = muta(&ci, "image: public.ecr.aws/docker/library/postgres:16", "image: postgres:16");
+    assert!(wf_comprueba_postgres(&corto).is_err());
+    let rel = read(WF_REL);
+    let corto = muta(
+        &rel,
+        "container: public.ecr.aws/docker/library/ubuntu:22.04",
+        "container: ubuntu:22.04",
+    );
+    assert!(rel_comprueba_contenedor_linux(&corto).is_err());
 }
