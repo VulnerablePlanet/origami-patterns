@@ -54,8 +54,8 @@ pub use assign::{
 };
 pub use build::{run_build, BuildKind, BuildOutcome, BuildReason, BuildWireRequest, BUILD_MAGIC};
 pub use run::{
-    run_job, run_job_and_track, run_job_and_track_staged, RunProgress, TrackOutcome, CHUNK,
-    TRACK_CHUNK,
+    run_job, run_job_and_track, run_job_and_track_cancellable, run_job_and_track_staged,
+    RunProgress, TrackOutcome, CHUNK, TRACK_CHUNK,
 };
 pub use serve::{serve_request, PROGRESS_MIN_MS};
 pub use track::{track_messages, TrackAssembler, TrackChunk, TrackHeader, TRACK_CHUNK_FLOATS};

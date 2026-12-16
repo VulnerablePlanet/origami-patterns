@@ -50,20 +50,34 @@ mod backend {
     /// Lo que hay que guardar para cancelar el cálculo en vuelo.
     pub struct Handle(Arc<AtomicBool>);
 
+    /// El TURNO de cálculo de un documento: la tarea lo toma antes de calcular y lo suelta al
+    /// acabar, así que un cálculo nuevo ESPERA a que el anterior (ya cancelado) suelte la CPU.
+    /// Sin él, cada «Simular en 3D» dejaba otro hilo calculando a la vez (MEDIDO en la v0.2.0: dos
+    /// hilos al 100 % de dos intentos sobre el mismo proyecto).
+    pub type Turn = Arc<std::sync::Mutex<()>>;
+
     /// Unidades mínimas entre dos avisos de progreso (el motor avanza de 64 en 64).
     const PROGRESS_STEP: u64 = 256;
 
     /// Lanza `work` en el pool, con red de seguridad: si entra en pánico, el canal recibe
     /// `Crashed` (nunca queda el estado en «calculando» para siempre). `work` recibe el canal,
     /// publica por él sus mensajes y el indicador de cancelación; devuelve `None` si se canceló.
-    pub fn start_task<F>(job: u64, sender: Sender<WorkerMsg>, work: F) -> Handle
+    ///
+    /// La tarea calcula con `turn` tomado (ver [`Turn`]): si se canceló mientras esperaba el
+    /// turno, ni empieza.
+    pub fn start_task<F>(job: u64, sender: Sender<WorkerMsg>, turn: Turn, work: F) -> Handle
     where
-        F: FnOnce(&Sender<WorkerMsg>, &AtomicBool) -> Option<()> + Send + 'static,
+        F: FnOnce(&Sender<WorkerMsg>, &Arc<AtomicBool>) -> Option<()> + Send + 'static,
     {
         let cancel = Arc::new(AtomicBool::new(false));
         let flag = Arc::clone(&cancel);
         AsyncComputeTaskPool::get()
             .spawn(async move {
+                // Un candado envenenado solo dice que el anterior cayó: el turno sigue valiendo.
+                let _turn = turn.lock().unwrap_or_else(|e| e.into_inner());
+                if flag.load(Ordering::Relaxed) {
+                    return;
+                }
                 let result = catch_unwind(AssertUnwindSafe(|| work(&sender, &flag)));
                 // El receptor puede haber desaparecido (cambio de proyecto): no hay a quién avisar.
                 if let Err(payload) = result {
@@ -85,22 +99,22 @@ mod backend {
             .unwrap_or_else(|| "panico sin mensaje".to_string())
     }
 
-    /// Lanza el cálculo de `req` (la figura y, tras certificarla, su pista) con el bucle único
-    /// del motor. Publica por el canal lo mismo que el worker web: `Progress`, `Done` de la
-    /// figura, `TrackStage` y `TrackProgress` de la pista y los mensajes de la pista.
+    /// El trabajo del cálculo de `req` (la figura y, tras certificarla, su pista) con el bucle
+    /// único del motor, para [`start_task`]. Publica por el canal lo mismo que el worker web:
+    /// `Progress`, `Done` de la figura, `TrackStage` y `TrackProgress` de la pista y los mensajes
+    /// de la pista. La pista mira la cancelación DENTRO de sus pasos largos.
     ///
     /// Con `disk`, el cálculo (siempre en el hilo del pool, nunca en el de la ventana) primero
     /// busca la pista del patrón `hash` en la caché de disco: si está, solo calcula la figura (1 s)
     /// y entrega la pista guardada; si no, la calcula y, si sale COMPLETA, la guarda DESPUÉS de
     /// entregarla (la ventana no espera al disco).
-    pub fn start(
+    pub fn track_work(
         req: TrackRequest,
-        sender: Sender<WorkerMsg>,
         disk: Option<TrackDiskCache>,
         hash: u64,
-    ) -> Handle {
+    ) -> impl FnOnce(&Sender<WorkerMsg>, &Arc<AtomicBool>) -> Option<()> + Send + 'static {
         let job = req.figure.job;
-        start_task(job, sender, move |tx, cancel| {
+        move |tx, cancel| {
             let (mut last_figure, mut last_track) = (0u64, 0u64);
             let keep_going = || !cancel.load(Ordering::Relaxed);
             let on_figure_progress = |phase, units: u64, last: &mut u64| {
@@ -124,7 +138,12 @@ mod backend {
                 }
                 return Some(());
             }
-            let outcome = figure_protocol::run_job_and_track_staged(
+            // la pista mira la cancelación también DENTRO de sus pasos largos (las etapas de una
+            // ronda, en paralelo, y el tramo aproximado): ver `FoldTrackJob::with_keep_going`
+            let inner = Arc::clone(cancel);
+            let go: engine::fold_track::KeepGoing =
+                Arc::new(move || !inner.load(Ordering::Relaxed));
+            let outcome = figure_protocol::run_job_and_track_cancellable(
                 &req,
                 |report| {
                     let _ = tx.send(WorkerMsg::Done { job, report: report.clone() });
@@ -149,7 +168,7 @@ mod backend {
                 |stage, stages| {
                     let _ = tx.send(WorkerMsg::TrackStage { job, stage, stages });
                 },
-                keep_going,
+                go,
             )?;
             // Sin figura certificada no hay pista: el `Done` de la figura ya lo dijo todo.
             if let TrackOutcome { track: Some(track), .. } = outcome {
@@ -162,7 +181,7 @@ mod backend {
                 }
             }
             Some(())
-        })
+        }
     }
 
     /// Corta el cálculo en la siguiente frontera de unidad (el resultado, si llega, se descarta
@@ -796,6 +815,9 @@ pub struct FinalFigureRes {
     sender: Sender<WorkerMsg>,
     receiver: Mutex<Receiver<WorkerMsg>>,
     handle: Option<backend::Handle>,
+    /// El turno de cálculo del documento (escritorio): nunca dos cálculos vivos a la vez.
+    #[cfg(not(target_arch = "wasm32"))]
+    turn: backend::Turn,
 }
 
 impl Default for FinalFigureRes {
@@ -821,6 +843,8 @@ impl Default for FinalFigureRes {
             sender,
             receiver: Mutex::new(receiver),
             handle: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            turn: backend::Turn::default(),
         }
     }
 }
@@ -975,12 +999,29 @@ impl FinalFigureRes {
         let figure = FigureRequest { protocol: PROTOCOL, job, cp, work_cap: None, thickness: None };
         let req = TrackRequest { figure, track: FoldTrackParams::default() };
         #[cfg(not(target_arch = "wasm32"))]
-        let handle = backend::start(req, self.sender.clone(), disk.cache.clone(), hash);
+        self.launch(job, backend::track_work(req, disk.cache.clone(), hash));
         #[cfg(target_arch = "wasm32")]
-        let handle = backend::start(req, self.sender.clone());
-        #[cfg(target_arch = "wasm32")]
-        let _ = (disk, hash);
-        self.handle = Some(handle);
+        {
+            self.handle = Some(backend::start(req, self.sender.clone()));
+            let _ = (disk, hash);
+        }
+    }
+
+    /// Lanza `work` en el pool como EL cálculo en vuelo de este documento (escritorio): el que
+    /// hubiera se cancela antes, y el nuevo no empieza a calcular hasta que aquel suelta el turno
+    /// (ver `backend::Turn`).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn launch<F>(&mut self, job: u64, work: F)
+    where
+        F: FnOnce(&Sender<WorkerMsg>, &Arc<std::sync::atomic::AtomicBool>) -> Option<()>
+            + Send
+            + 'static,
+    {
+        if let Some(handle) = self.handle.take() {
+            backend::cancel(handle);
+        }
+        self.handle =
+            Some(backend::start_task(job, self.sender.clone(), Arc::clone(&self.turn), work));
     }
 
     /// Fija un fallo inmediato (el dibujo no se puede convertir en patrón).
@@ -1719,7 +1760,9 @@ mod tests {
         pool();
         let mut res = FinalFigureRes::default();
         res.state = FigureState::Computing { job: 1, hash: 1, phase: None, units: 0 };
-        let handle = backend::start_task(1, res.event_sender(), |_, _| panic!("boom del test"));
+        let handle = backend::start_task(1, res.event_sender(), Default::default(), |_, _| {
+            panic!("boom del test")
+        });
         res.handle = Some(handle);
         settle(&mut res);
         match &res.state {
@@ -1729,6 +1772,59 @@ mod tests {
             }
             other => panic!("debia quedar fallido: {other:?}"),
         }
+    }
+
+    /// GARANTIZA: nunca hay dos cálculos de pista VIVOS a la vez en un documento. Un segundo
+    /// «Simular en 3D» cancela el primero y ESPERA a que suelte la CPU: aunque el primero esté en
+    /// un paso que no mira la cancelación (aquí, 150 ms), el segundo no empieza a calcular hasta
+    /// que el primero acaba. Y lo que el primero publique tarde no entra (otro `job`).
+    #[test]
+    fn a_new_request_waits_for_the_cancelled_one_to_finish() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        pool();
+        let mut res = FinalFigureRes::default();
+        let alive = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let started = Arc::new(AtomicUsize::new(0));
+        let work = |job: u64| {
+            let (alive, most, started) = (alive.clone(), most.clone(), started.clone());
+            move |tx: &Sender<WorkerMsg>, cancel: &Arc<AtomicBool>| {
+                let now = alive.fetch_add(1, Ordering::SeqCst) + 1;
+                most.fetch_max(now, Ordering::SeqCst);
+                started.fetch_add(1, Ordering::SeqCst);
+                while !cancel.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // el último paso atómico, que no mira la cancelación
+                std::thread::sleep(Duration::from_millis(150));
+                // resultado TARDÍO de un cálculo ya cancelado
+                let _ = tx.send(WorkerMsg::Done { job, report: wb3_report(job) });
+                alive.fetch_sub(1, Ordering::SeqCst);
+                None
+            }
+        };
+        let wait = |what: &dyn Fn() -> bool| {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !what() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            assert!(what(), "no llegó a tiempo");
+        };
+        res.state = FigureState::Computing { job: 1, hash: 1, phase: None, units: 0 };
+        res.launch(1, work(1));
+        wait(&|| started.load(Ordering::SeqCst) == 1);
+        res.state = FigureState::Computing { job: 2, hash: 2, phase: None, units: 0 };
+        res.launch(2, work(2));
+        wait(&|| started.load(Ordering::SeqCst) == 2);
+        res.poll();
+        assert!(
+            matches!(res.state, FigureState::Computing { job: 2, .. }),
+            "el Done tardío del 1 no pisa el 2: {:?}",
+            res.state
+        );
+        res.cancel();
+        wait(&|| alive.load(Ordering::SeqCst) == 0);
+        assert_eq!(most.load(Ordering::SeqCst), 1, "dos cálculos vivos a la vez");
     }
 
     /// GARANTIZA: volver a un patrón ya calculado reutiliza la figura (cache por huella) sin
