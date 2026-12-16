@@ -213,6 +213,15 @@ struct Env<'a> {
     variant: Option<approx::Variant>,
     /// Interruptores de test del rescate.
     test_rescue: &'a TestRescue,
+    /// La cancelación ([`FoldTrackJob::with_keep_going`]), que se mira dentro de la ronda.
+    keep_going: Option<&'a (dyn Fn() -> bool + Send + Sync)>,
+}
+
+impl Env<'_> {
+    /// ¿Sigue? (sin consulta de cancelación, siempre). Solo LEE: no cambia el resultado.
+    fn go(&self) -> bool {
+        self.keep_going.is_none_or(|f| f())
+    }
 }
 
 /// La operación de un tramo FUSIONADO del hito `lo` al `hi` (no consecutivos): un colapso que
@@ -477,7 +486,8 @@ impl StageJob {
     /// Una ronda: pasos atómicos hasta gastar `budget` unidades o terminar. Devuelve el gasto.
     fn round(&mut self, env: &Env, budget: u64) -> u64 {
         let mut spent = 0;
-        while !self.finished() && spent < budget {
+        // la cancelación se mira antes de CADA paso atómico, no solo al cerrar la ronda
+        while !self.finished() && spent < budget && env.go() {
             let cost = self.step(env);
             self.units += cost;
             spent += cost;
@@ -1073,7 +1083,11 @@ impl StageJob {
         self.guided = false;
         self.pinned = false;
         self.attempt_start = self.units;
-        let Some(a) = approx::generate(&mesh, env.variant) else {
+        let Some(a) = approx::generate(&mesh, env.variant, &|| env.go()) else {
+            if !env.go() {
+                // cancelado a mitad del tramo: la etapa se queda como estaba (no hay resultado)
+                return 1;
+            }
             // sin el hito menos plegado en la malla no hay tramo que inventar: el fallo de siempre
             let info = self.approx.take().expect("causa del fallo físico");
             self.fail_with(info.kind, info.limit, info.op, info.creases, info.faces);
@@ -1359,6 +1373,8 @@ pub(super) struct Run {
     eff_stages: Option<u32>,
     /// Etapas cuyo resolvedor físico se anula (solo tests).
     force_fail: Vec<usize>,
+    /// Etapa cuyos fotogramas se desplazan al armar la pista, y cuánto (solo tests).
+    test_seam: Option<(usize, f64)>,
     /// Los tramos aproximados de la pista armada.
     approximate: Vec<super::ApproxSegment>,
     /// El tope de trabajo ya se pasó: lo que queda se resuelve como tramo aproximado.
@@ -1397,6 +1413,7 @@ impl Run {
     fn new(ctx: Ctx, threads: usize) -> Run {
         Run {
             force_fail: Vec::new(),
+            test_seam: None,
             approximate: Vec::new(),
             over_cap: false,
             variant: None,
@@ -1528,6 +1545,7 @@ impl FoldTrackJob {
         self.cap = cap;
         let mut run = Run::new(ctx, self.threads);
         run.force_fail.clone_from(&self.force_fail);
+        run.test_seam = self.test_seam;
         run.variant = self.test_variant;
         run.test_rescue.clone_from(&self.test_rescue);
         self.staged = Some(Box::new(run));
@@ -1555,6 +1573,18 @@ impl FoldTrackJob {
         self.force_fail.push(stage);
         if let Some(run) = self.staged.as_mut() {
             run.force_fail.push(stage);
+        }
+        self
+    }
+
+    /// Interruptor de TEST: al armar la pista, los fotogramas de la etapa `stage` (índice de la
+    /// cadena) se desplazan `offset` (fracción de D) en x, como si su pose no casara con la de sus
+    /// vecinas: dos COSTURAS de ese tamaño, a la entrada y a la salida de la etapa.
+    #[doc(hidden)]
+    pub fn with_test_seam(mut self, stage: usize, offset: f64) -> FoldTrackJob {
+        self.test_seam = Some((stage, offset));
+        if let Some(run) = self.staged.as_mut() {
+            run.test_seam = self.test_seam;
         }
         self
     }
@@ -1681,6 +1711,7 @@ impl FoldTrackJob {
     pub(super) fn advance_stages(&mut self) -> u64 {
         let cap = self.cap;
         let units = self.units;
+        let keep_going = self.keep_going.clone();
         let run = self.staged.as_mut().expect("modo por etapas");
         let top = run.top().expect("hay etapas");
         if run.common.is_none() {
@@ -1734,6 +1765,7 @@ impl FoldTrackJob {
             force_fail,
             variant: *variant,
             test_rescue,
+            keep_going: keep_going.as_deref(),
         };
         // cada etapa en curso avanza una ronda; cerca del tope, la ronda se reparte lo que queda
         // Si una etapa ya falló una vez y está en sus fusiones, las MENOS plegadas esperan: si la
@@ -1746,6 +1778,10 @@ impl FoldTrackJob {
         let left = cap.saturating_sub(units);
         let budget = if over_cap { ROUND_UNITS } else { (left / live).clamp(1, ROUND_UNITS) };
         let cost = run_round(jobs, &env, *threads, budget, hold).max(1);
+        if !env.go() {
+            // cancelado a mitad de la ronda: lo de después (topes, rescates, el cierre) sobra
+            return cost;
+        }
         // TOPE POR ETAPA: una etapa cuyo camino físico ya gastó `STAGE_UNITS_CAP` unidades sin
         // llegar se hace aproximada (no se espera a que acabe, ni al tope de toda la pista)
         if only.is_none() {
@@ -1891,6 +1927,9 @@ impl FoldTrackJob {
             let n0 = frames.len();
             let approx = d.approx;
             let mut fs: Vec<Frame> = d.frames.into_iter().rev().collect();
+            if let Some((_, off)) = run.test_seam.filter(|&(s, _)| s == d.i) {
+                fs.iter_mut().flat_map(|f| f.x.iter_mut()).for_each(|p| p.x += off);
+            }
             if n0 > 0 {
                 seam_max = seam_max.max(measure::max_displacement(&fs[0].x, &frames[n0 - 1].x));
             }
@@ -1924,6 +1963,32 @@ impl FoldTrackJob {
             ms.push(hito);
             stage_units.push(d.units);
         }
+        // un salto (costura o dentro de una etapa) no tumba la pista: se cubre con un PUENTE
+        // aproximado cuyo traspaso se marca como el de cualquier tramo (ver [`super::bridge`])
+        let (tau, threads) = (run.ctx.thickness / run.ctx.d, run.threads);
+        let stages = chain.milestones.len().saturating_sub(1) as u32;
+        let measure_bridge = |a: &Frame, b: &Frame, made: &[Frame]| {
+            let mut marks = Marks {
+                tau,
+                stage_of: vec![0; made.len()],
+                ends: vec![Arc::new((a.x.clone(), b.x.clone()))],
+                touch: Default::default(),
+            };
+            let measured = super::measure_frames(&common, made, threads).into_iter();
+            measured
+                .enumerate()
+                .map(|(k, (pairs, s))| (marks.marked(k, &common.tris, &made[k].x, &pairs), s))
+                .collect()
+        };
+        super::bridge::bridge_jumps(
+            &mut frames,
+            &mut pen,
+            &mut strain_p99,
+            &mut ms,
+            &mut segments,
+            stages,
+            measure_bridge,
+        );
         run.approximate = segments;
         run.stage_units = stage_units;
         run.strain_motion = strain;

@@ -231,7 +231,10 @@ pub(crate) fn rms_aligned(x: &[V3], y: &[V3]) -> f64 {
 /// Movimiento rígido `(R, t)` que lleva `src` sobre `dst` (Kabsch, sin reflexión): `dst ≈ R·src + t`.
 pub(crate) fn kabsch(src: &[V3], dst: &[V3]) -> Option<(Matrix3<f64>, V3)> {
     let n = src.len() as f64;
-    if src.is_empty() {
+    // Una posición no finita no tiene alineación: la SVD «converge» a una rotación NaN y, aguas
+    // abajo, `UnitQuaternion::from_matrix` (nalgebra, sin tope de iteraciones) no termina nunca
+    let finite = |x: &[V3]| x.iter().all(|p| p.iter().all(|c| c.is_finite()));
+    if src.is_empty() || !finite(src) || !finite(dst) {
         return None;
     }
     let cs = src.iter().fold(V3::zeros(), |a, p| a + p) / n;
@@ -344,6 +347,24 @@ mod tests {
         let (lo, _) = pair_gap([3, 4, 5], [0, 1, 2], &x).unwrap();
         assert!((lo + 0.3).abs() < 1e-12);
         assert_eq!(pair_gap([0, 1, 2], [6, 7, 8], &x), None);
+    }
+
+    /// GARANTIZA: Kabsch con una posición NO FINITA responde `None` y TERMINA. La SVD 3×3 de
+    /// nalgebra itera sin tope (`max_niter = 0`) y con un NaN no converge nunca: MEDIDO en la app,
+    /// el plegado 3D de un 5×5 se quedó «en la etapa 2 de 9» con un hilo al 100 % durante horas,
+    /// sin poder cancelarse (la cancelación solo se mira entre pasos).
+    #[test]
+    fn kabsch_con_un_nan_responde_none_y_termina() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let a = vec![v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0)];
+                let b = vec![v(0.0, 0.0, 0.0), v(bad, 0.0, 0.0), v(0.0, 1.0, 0.0)];
+                let _ = tx.send((kabsch(&a, &b).is_none(), kabsch(&b, &a).is_none()));
+            });
+            let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+            assert_eq!(got, Ok((true, true)), "Kabsch con {bad} debe terminar y responder None");
+        }
     }
 
     #[test]

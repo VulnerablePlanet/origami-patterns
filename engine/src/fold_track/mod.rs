@@ -54,6 +54,7 @@
 //! MONTAÑA uno positivo.
 
 mod approx;
+mod bridge;
 mod cut;
 #[doc(hidden)]
 pub mod facets;
@@ -293,6 +294,15 @@ pub struct ApproxSegment {
     pub by_face: bool,
     /// Unidades de trabajo que gastó el intento físico antes de rendirse.
     pub physical_units: u64,
+}
+
+impl ApproxSegment {
+    /// ¿Es el PUENTE de un salto entre etapas (ver `bridge`), y no una etapa que no se pudo
+    /// calcular? Un puente lleva la causa `Discontinuous` y ningún intento físico propio: la
+    /// etapa sí se calculó, lo aproximado es el empalme.
+    pub fn is_seam_bridge(&self) -> bool {
+        matches!(self.limit, TrackLimit::Discontinuous { .. }) && self.physical_units == 0
+    }
 }
 
 /// Un hito de la pista por etapas: un estado plano certificado por el que pasa la barra.
@@ -540,6 +550,11 @@ enum Stage {
     Finished,
 }
 
+/// La consulta de cancelación que el job mira también DENTRO de sus pasos largos (ver
+/// [`FoldTrackJob::with_keep_going`]): `false` = cancelado. La leen los hilos de las etapas, así
+/// que es `Send + Sync` (en el escritorio, un `AtomicBool`).
+pub type KeepGoing = Arc<dyn Fn() -> bool + Send + Sync>;
+
 /// Generador de la pista, reanudable y con presupuesto.
 pub struct FoldTrackJob {
     cap: u64,
@@ -562,10 +577,16 @@ pub struct FoldTrackJob {
     /// Interruptor de TEST ([`FoldTrackJob::with_test_fail_stage`]): etapas cuyo resolvedor físico
     /// se anula (la etapa «no llega», sin fusiones).
     force_fail: Vec<usize>,
+    /// Interruptor de TEST ([`FoldTrackJob::with_test_seam`]): etapa desplazada y cuánto.
+    test_seam: Option<(usize, f64)>,
     /// SOLO medidas: variante única del tramo aproximado.
     test_variant: Option<approx::Variant>,
     /// Interruptores de TEST del rescate con caras rígidas.
     test_rescue: staged::TestRescue,
+    /// La cancelación que se consulta dentro de los pasos ([`FoldTrackJob::with_keep_going`]).
+    keep_going: Option<KeepGoing>,
+    /// Se canceló a mitad: el job ya no avanza y no tiene resultado.
+    interrupted: bool,
 }
 
 fn empty_track(status: TrackStatus, metrics: TrackMetrics, diagonal: f64) -> FoldTrack {
@@ -604,9 +625,35 @@ impl FoldTrackJob {
             fallback: None,
             threads: staged::default_threads(),
             force_fail: Vec::new(),
+            test_seam: None,
             test_variant: None,
             test_rescue: staged::TestRescue::default(),
+            keep_going: None,
+            interrupted: false,
         }
+    }
+
+    /// Con una consulta de cancelación que el job mira también DENTRO de sus pasos largos (cada
+    /// paso atómico de las etapas de una ronda y cada fotograma del tramo aproximado), no solo
+    /// entre llamadas a [`FoldTrackJob::step`]. En cuanto devuelve `false`, `step` acaba con
+    /// [`TrackStep::Done`] SIN resultado ([`FoldTrackJob::interrupted`]). Mientras devuelva `true`
+    /// no cambia nada: solo se lee, así que el resultado es el mismo bit a bit.
+    ///
+    /// MEDIDO (proyecto 5x5 de la comunidad, v0.2.0): un solo paso del tramo aproximado tardó
+    /// ~114 s de reloj y, consultando solo entre pasos, «Cancelar» no lo paraba.
+    pub fn with_keep_going(mut self, keep_going: KeepGoing) -> FoldTrackJob {
+        self.keep_going = Some(keep_going);
+        self
+    }
+
+    /// ¿Se canceló a mitad (con [`FoldTrackJob::with_keep_going`])? Entonces no hay resultado.
+    pub fn interrupted(&self) -> bool {
+        self.interrupted
+    }
+
+    /// ¿Sigue? (sin consulta de cancelación, siempre).
+    fn go(&self) -> bool {
+        self.keep_going.as_ref().is_none_or(|f| f())
     }
 
     /// Como [`FoldTrackJob::new`] con la figura certificada COMPLETA (sus capas): si una sola
@@ -683,8 +730,17 @@ impl FoldTrackJob {
             if self.outcome.is_some() {
                 return TrackStep::Done;
             }
+            if self.interrupted || !self.go() {
+                self.interrupted = true;
+                return TrackStep::Done;
+            }
             let cost = self.advance();
             self.units += cost;
+            if !self.go() {
+                // cancelado a mitad del paso: lo que dejó a medias no se remata
+                self.interrupted = true;
+                return TrackStep::Done;
+            }
             budget = budget.saturating_sub(cost);
             if self.outcome.is_some() {
                 return TrackStep::Done;
