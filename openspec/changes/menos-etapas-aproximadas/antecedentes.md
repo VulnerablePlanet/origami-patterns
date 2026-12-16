@@ -13,3 +13,5 @@ Lo ya medido y descartado:
 - **Único hallazgo útil**: g10 certifica GM16 entero (229 391 u frente a 512 000 de (b)), pero con más traspaso y la hoja curvada; una etapa de un patrón.
 
 Sin saberse (parte G): qué movimiento saldría de un muelle hacia hitos intermedios de **posición** (no existen; fabricarlos por interpolación es lo que estira), y si las variantes ordenadas se comportarían distinto en 5x5, 6x6, dragón o 3x3_FC.
+
+Parte H (posturas intermedias reales y caras más rígidas en el rescate, 2026-12-15): [investigacion-posturas.md](investigacion-posturas.md).
