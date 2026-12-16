@@ -35,6 +35,29 @@ fn bary(t: &[Point2<f64>; 3], p: Point2<f64>) -> [f64; 3] {
     [l0, l1, 1.0 - l0 - l1]
 }
 
+/// La posición 3D del punto de papel `p` interpolada en el triángulo de `candidates` que mejor lo
+/// contiene (el de mayor coordenada baricéntrica mínima). Un triángulo DEGENERADO (área 0) no da
+/// coordenadas finitas y se salta: si fuera el primero, su NaN no lo superaría ninguna comparación.
+/// `None` sin candidatos válidos.
+fn lift<'a>(
+    p: Point2<f64>,
+    candidates: impl Iterator<Item = &'a ([Point2<f64>; 3], [V3; 3])>,
+) -> Option<V3> {
+    let mut best: Option<(f64, V3)> = None;
+    for (pp, p3) in candidates {
+        let l = bary(pp, p);
+        let worst = l[0].min(l[1]).min(l[2]);
+        let q = p3[0] * l[0] + p3[1] * l[1] + p3[2] * l[2];
+        if !worst.is_finite() || !q.iter().all(|c| c.is_finite()) {
+            continue;
+        }
+        if best.as_ref().is_none_or(|b| worst > b.0) {
+            best = Some((worst, q));
+        }
+    }
+    best.map(|(_, q)| q)
+}
+
 /// Triángulos de una figura realizada, por cara, en coordenadas de PAPEL, con la posición 3D de
 /// sus esquinas.
 type FaceTris = Vec<([Point2<f64>; 3], [V3; 3])>;
@@ -121,17 +144,8 @@ pub(crate) fn build_stage_mesh(
     let mut x_lo: Vec<V3> = Vec::with_capacity(mesh.paper.len());
     for (node, node_faces) in faces.iter().enumerate() {
         let p = Point2::new(mesh.paper[node].x * d, mesh.paper[node].y * d);
-        let mut best: Option<(f64, V3)> = None;
-        for &f in node_faces {
-            for (pp, p3) in &lo_tris[f] {
-                let l = bary(pp, p);
-                let worst = l[0].min(l[1]).min(l[2]);
-                if best.as_ref().is_none_or(|b| worst > b.0) {
-                    best = Some((worst, p3[0] * l[0] + p3[1] * l[1] + p3[2] * l[2]));
-                }
-            }
-        }
-        let Some((_, q)) = best else { return Err(MeshProblem::Empty) };
+        let candidates = node_faces.iter().flat_map(|&f| lo_tris[f].iter());
+        let Some(q) = lift(p, candidates) else { return Err(MeshProblem::Empty) };
         x_lo.push(q / d);
     }
 
@@ -770,4 +784,35 @@ pub(crate) fn strain_motion_p99(mesh: &SimMesh, x: &[V3], s: f64, power: f64, mi
     }
     v.sort_by(|a, b| a.total_cmp(b));
     v[((v.len() as f64 * 0.99) as usize).min(v.len() - 1)]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// GARANTIZA: un triángulo DEGENERADO (área 0) entre los candidatos no envenena la posición
+    /// del nodo: se interpola en el triángulo bueno. MEDIDO en un 5×5 de la comunidad: un nodo
+    /// con 61 candidatos finitos y uno degenerado salía NaN (el NaN llegaba primero y ninguna
+    /// comparación con él es cierta), y ese NaN colgaba el Kabsch del tramo aproximado.
+    #[test]
+    fn un_triangulo_degenerado_no_envenena_la_posicion_del_nodo() {
+        let pt = |x: f64, y: f64| Point2::new(x, y);
+        let v = |x: f64, y: f64, z: f64| V3::new(x, y, z);
+        // degenerado: tres puntos alineados que pasan por `p`
+        let flat = ([pt(0.0, 0.0), pt(0.5, 0.5), pt(1.0, 1.0)], [v(9.0, 9.0, 9.0); 3]);
+        // bueno: contiene a `p`, elevado a z = 2
+        let good = (
+            [pt(0.0, 0.0), pt(1.0, 0.0), pt(0.0, 1.0)],
+            [v(0.0, 0.0, 2.0), v(1.0, 0.0, 2.0), v(0.0, 1.0, 2.0)],
+        );
+        let p = pt(0.25, 0.25);
+        let q = lift(p, [flat, good].iter()).expect("hay un candidato bueno");
+        assert!(q.iter().all(|c| c.is_finite()), "{q:?}");
+        assert!((q - v(0.25, 0.25, 2.0)).norm() < 1e-12, "{q:?}");
+        // y en el otro orden, igual
+        let q = lift(p, [good, flat].iter()).expect("hay un candidato bueno");
+        assert!((q - v(0.25, 0.25, 2.0)).norm() < 1e-12, "{q:?}");
+        // solo degenerados: no hay posición (antes salía NaN)
+        assert_eq!(lift(p, [flat].iter()), None);
+    }
 }
