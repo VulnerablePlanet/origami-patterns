@@ -14,4 +14,4 @@ Lo ya medido y descartado:
 
 Sin saberse (parte G): qué movimiento saldría de un muelle hacia hitos intermedios de **posición** (no existen; fabricarlos por interpolación es lo que estira), y si las variantes ordenadas se comportarían distinto en 5x5, 6x6, dragón o 3x3_FC.
 
-Parte H (posturas intermedias reales y caras más rígidas en el rescate, 2026-12-15): [investigacion-posturas.md](investigacion-posturas.md).
+Partes H e I (posturas intermedias reales; caras más rígidas en el rescate y en la marcha normal, 2026-12-15): [investigacion-posturas.md](investigacion-posturas.md).

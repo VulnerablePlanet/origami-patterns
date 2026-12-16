@@ -146,3 +146,70 @@ Tiras de 6 fotogramas del colapso (10–85 % de su barra); filas: base, M, Mf (`
 ### Reproducir
 
 Rama `spike/posturas-intermedias`, banco con `--profile ci`. P: `SPIKE_POSTURAS=seguir`, `SPIKE_POSTURAS_K` (10⁻³), `SPIKE_POSTURAS_KF` (1), `SPIKE_POSTURAS_PASO` (1, en `dmax`), `SPIKE_POSTURAS_ITERS` (20), `SPIKE_POSTURAS_PRED=0` (sin predictor). Mf: las variables de M más `SPIKE_MUELLE_KF`. Medida: scripts locales `corre.py`, `mide2.py` (curvado corregido), `etapas.py` (traspaso por etapa), `ponderado.py` (con la barra de la base), `hitos.py` (curvado de los hitos), pintado con `spike_m_render_test`.
+
+## I. Caras rígidas en la marcha normal, y Mf en el dragón
+
+Fecha: 2026-12-15/16. Rama `spike/posturas-intermedias`, `cfac048` (`SPIKE_MARCHA_KF` multiplica `kf` en `Params::staged()`: la marcha, el afinado y el acercamiento de todos los tramos por etapas; el intento de una sola etapa usa `Params::default()` y no cambia). Como mucho 2 bancos a la vez y otro agente compilando en la máquina: se comparan **unidades**. Una pasada por variante. «Traspaso, barra base» como en H3.
+
+### I1. Pregunta e hipótesis
+
+¿Son las caras blandas (`kf = kc`) parte del «otro equilibrio» en que acaba la marcha (causa C3)? Si lo fueran, con caras más rígidas la marcha tendría que llegar más lejos o a más hitos, y el % aproximado bajaría. Se refuta si los colapsos siguen sin llegar, o si llegan menos.
+
+### I2. Con el corte y los topes de hoy
+
+| Patrón | Aprox. % base / ×10 / ×100 | Etapas cert. | Traspaso, barra base | Unidades base / ×10 / ×100 | Corte del colapso (t; la marcha va de 1 a 0) |
+|---|---|---|---|---|---|
+| 4x4 | 50,1 / 52,7 / 55,6 | 4/5 en las tres | 83,3 / 83,3 / 83,4 | 88 601 / 79 888 / 83 992 | 0,60 / 0,68 / 0,73 |
+| Bookman | 100 / 100 / 100 | 0/6 | 79,4 / 79,4 / 79,4 | 170 328 / 163 648 / 155 198 | tope / 0,71 / 0,76 |
+| GM16 | 30,5 / 30,5 / 30,5 | 3/4 | 25,0 / 25,0 / 25,0 | 72 073 / 53 602 / 48 148 | tope / 0,70 / 0,74 |
+| 3x3_FC | 42,9 / 42,9 / 42,9 | 8/9 | 18,1 / 18,1 / 18,1 | 53 674 / 53 422 / 53 133 | 0,65 / 0,72 / 0,76 |
+| 5x5 | 63,0 / 63,0 / **54,4** | 6/9 / 6/9 / **7/9** | 56,3 / 56,3 / 56,4 | 273 854 / 241 663 / 230 421 | tope / 0,72 / 0,75 |
+| 6x6 | 82,9 / 82,9 / 82,9 | 4/7 | 69,3 / 69,3 / 69,3 | 113 943 / 113 996 / 101 589 | tope / tope / 0,76 |
+| Grulla (control) | 0 / 0 / 0 | 9/9 | 61,2 / 61,2 / 61,3 | 267 058 / 219 391 / 219 009 | – |
+| **3x3_SC (control)** | 0 / **24,2** / **44,2** | 9/9 / 10/11 / 9/10 | 30,1 / **71,8** / **61,9** | 83 378 / 106 438 / 92 466 | – |
+
+- Ningún colapso llega. El corte temprano salta **antes** cuanto más rígidas son las caras (t = 0,60 → 0,68 → 0,73 en el 4x4): los ángulos siguen peor al objetivo.
+- Lo único que se gana es una invertida del 5x5 con ×100 (aprox. 63,0 → 54,4 %, traspaso con la barra de la base igual).
+- **Estropea un control**: en el 3x3_SC una etapa que hoy llega acaba a 0,086–0,157·D de su hito y su acercamiento estira 0,031–0,034 (diario de ×10); ni las fusiones la rescatan y sale aproximada (estirado 0,18–0,20). La grulla sigue certificada con el mismo traspaso.
+
+### I3. Sin el corte, con tope ×30 (la prueba de C3)
+
+Mismos ajustes que la columna «Sin corte, tope alto» de la parte B. La base la reproduce con las mismas unidades.
+
+| Colapso | Base | Caras ×100 |
+|---|---|---|
+| 3x3_FC | **llega**: 17 210 u, estirado 0,0011 | se queda a **0,162·D** a las 8 128 u y sale aproximado |
+| 4x4 | **llega**: 83 737 u, estirado 0,0025 | se queda a **0,131·D** a las 16 363 u y sale aproximado |
+| GM16 | se queda a 0,168·D a las 638 034 u | se queda a **0,192·D** a las 87 759 u |
+
+**La hipótesis queda refutada, y al revés de lo esperado**: las caras blandas no son parte del «otro equilibrio», son lo que deja a la marcha **salir** de él. Con caras rígidas la marcha se bloquea antes y más lejos, y dos colapsos que hoy llegan sin corte dejan de llegar. Cuadra con la parte C: con caras rígidas los 7 colapsos aproximados no tienen camino (ciclos de precedencia), y 3x3_FC, 4x4 y GM16 solo avanzan curvando las caras.
+
+La diferencia con el rescate: en la marcha, el papel tiene que encontrar el camino solo, y curvar las caras es su vía de escape; en M, el muelle de posición le da el camino, y las caras blandas solo sirven para arrugarse (parte H).
+
+### I4. Combinación (caras rígidas en la marcha + Mf como rescate)
+
+**No se corre.** I2 e I3 muestran que endurecer las caras en la marcha no hace llegar ningún colapso y rompe un control; combinado con Mf, cada colapso que hoy llega sin corte pasaría a depender del rescate. No hay nada que ganar que Mf no dé ya sola.
+
+### I5. Mf en el dragón
+
+Dragón asignado (`corpus-3d/dragon_asignado.fold`, el de la tabla A), con las cotas `d6s2` del rescate como en la parte F (las pone `corre.py`), `f` = 100.
+
+| Variante | Aprox. % | Etapas cert. | Estirado p99 | Traspaso % de barra | Traspaso, barra base | Colapso: parte con traspaso | Curvado p90, colapso | Salto máx./mediana | Unidades |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| base | 100 | 0/3 | 0,400 | 95,5 | 95,5 | 95 % | 2,3° | 5,4 | 81 623 |
+| M (`d6s2`) | 77,1 | 2/3 | 0,095 | 98,0 | 98,0 | 98 % | 27,8° | 1,6 | 871 347 |
+| **Mf (`d6s2`)** | **74,0** | 2/3 | 0,093 | 96,6 | **96,4** | 96 % | **6,7°** | 1,6 | 859 788 |
+
+Mf hace en el dragón lo mismo que en los otros seis: el curvado baja a la cuarta parte (27,8 → 6,7°), con las mismas unidades que M y el mismo estirado. El traspaso queda entre M y la base (+0,9 puntos sobre la base con su barra). El reloj marcó 240 s con la máquina cargada (M, 48 s en la parte F con otra carga); con las mismas unidades, no se puede comparar.
+
+### I6. Conclusión y recomendación
+
+1. **No tocar `kf` en la marcha normal.** No resuelve C3, lo empeora (dos colapsos que hoy llegan sin corte dejan de llegar) y estropea el 3x3_SC.
+2. **`kf` más rígido solo dentro del rescate (Mf)** sigue siendo la recomendación de H8: medido ya en los 7 patrones con colapso aproximado, curvado 3,4–7,5° frente a 8,5–35,3° de M, con las mismas unidades.
+3. Un dato a favor de reabrir **C1** (el corte temprano): sin corte, 3x3_FC y 4x4 llegan **certificados** por la marcha normal (17 210 y 83 737 u), sin rescate ni arruga añadida. Es lo que ya decía la parte B; no se ha encontrado aquí el criterio que separe estos dos de GM16 y Bookman.
+
+### Lo que sigue sin saberse (después de I)
+
+- Un `kf` intermedio (×2–×5) en la marcha: solo se han medido ×10 y ×100, y los dos estropean el 3x3_SC.
+- Si un `kf` que se endurece solo al **final** de la marcha (para el afinado y el acercamiento) ayudaría sin bloquearla.
+- 5x5, 6x6 y Bookman sin corte con caras rígidas (no se corrieron: I3 ya refuta la hipótesis en los tres más baratos).
