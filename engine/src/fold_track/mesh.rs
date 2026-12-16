@@ -105,6 +105,22 @@ impl Aff {
     }
 }
 
+/// Holgura (fracción del pliegue) dentro de la cual un nodo que cae más allá de un extremo es un
+/// redondeo y va AL extremo.
+const ON_CREASE_SLACK: f64 = 1e-9;
+
+/// El punto de papel de un nodo de la figura que está sobre el pliegue `a → b`: `raw` (su
+/// posición por el mapa inverso de su cara) proyectada sobre el pliegue. Si cae claramente fuera
+/// del tramo, la etiqueta es la de otro pliegue de la MISMA recta (el overlay funde las aristas
+/// colineales de una cara en un segmento): se proyecta sobre la recta, sin aplastarlo contra el
+/// extremo.
+pub(crate) fn on_crease(a: Point2<f64>, b: Point2<f64>, raw: Point2<f64>) -> Point2<f64> {
+    let s = (raw - a).dot(&(b - a)) / (b - a).norm_squared();
+    let s =
+        if (-ON_CREASE_SLACK..=1.0 + ON_CREASE_SLACK).contains(&s) { s.clamp(0.0, 1.0) } else { s };
+    a + (b - a) * s
+}
+
 fn cross2(a: Point2<f64>, b: Point2<f64>, c: Point2<f64>) -> f64 {
     (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
 }
@@ -236,9 +252,7 @@ pub(crate) fn build_mesh_with(
                 PaperRef::Vertex(v) => cp.vertices[v].position,
                 PaperRef::Crease { crease } => {
                     let c = &cp.creases[crease];
-                    let (a, b) = (cp.vertices[c.v0].position, cp.vertices[c.v1].position);
-                    let s = ((raw - a).dot(&(b - a)) / (b - a).norm_squared()).clamp(0.0, 1.0);
-                    a + (b - a) * s
+                    on_crease(cp.vertices[c.v0].position, cp.vertices[c.v1].position, raw)
                 }
                 PaperRef::Interior { .. } => raw,
             };
@@ -397,4 +411,29 @@ pub(crate) fn build_mesh_with(
         hinges.push(h);
     }
     Ok(SimMesh { d, paper, tris, tri_face, edges, hinges, fig: fig_x, lo: None, nonmanifold_edges })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// GARANTIZA: un nodo etiquetado con un pliegue COLINEAL con el suyo (el overlay funde en un
+    /// segmento las aristas colineales de una cara, y la etiqueta sale de la primera que lo
+    /// contiene) se queda en su sitio de la recta, no se aplasta contra el extremo del pliegue.
+    /// MEDIDO en un 5×5 de la comunidad sin sus líneas auxiliares: el punto (2, 2) de la
+    /// hipotenusa x + y = 4 venía como del pliegue (3, 1)→(4, 0) y acababa en (3, 1): 43
+    /// triángulos de área 0, nodos fundidos, la malla con huecos y un salto de √2 (0,031·D) en
+    /// cada costura de la pista.
+    #[test]
+    fn un_nodo_de_un_pliegue_colineal_no_se_aplasta_contra_su_extremo() {
+        let p = |x: f64, y: f64| Point2::new(x, y);
+        let (a, b) = (p(3.0, 1.0), p(4.0, 0.0));
+        // en el pliegue: igual que siempre
+        assert!((on_crease(a, b, p(3.5, 0.5)) - p(3.5, 0.5)).norm() < 1e-12);
+        // un redondeo más allá del extremo sigue cayendo EN el extremo (sin cambio de bits)
+        assert_eq!(on_crease(a, b, p(3.0 - 1e-15, 1.0 + 1e-15)), a);
+        // de la misma recta pero fuera del pliegue: su sitio, no el extremo
+        let q = on_crease(a, b, p(2.0, 2.0));
+        assert!((q - p(2.0, 2.0)).norm() < 1e-12, "{q:?}");
+    }
 }
