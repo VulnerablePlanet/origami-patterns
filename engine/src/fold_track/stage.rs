@@ -12,7 +12,7 @@
 //!   se relaja con pocas iteraciones ([`GUIDE_ITERS`]).
 
 use super::math::{dihedral, V3};
-use super::mesh::{build_mesh_with, HKind, MeshProblem, SimMesh};
+use super::mesh::{build_mesh_with, on_crease, HKind, MeshProblem, SimMesh};
 use crate::cp::CreaseAssignment;
 use crate::flat_figure::PaperRef;
 use crate::flat_milestones::{cp_with, face_area, Aff, Ctx, Milestone, Operation};
@@ -80,8 +80,7 @@ fn paper_tris(ctx: &Ctx, m: &Milestone) -> Vec<FaceTris> {
                 PaperRef::Crease { crease } => {
                     let c = &ctx.cp.creases[crease];
                     let (a, b) = (ctx.cp.vertices[c.v0].position, ctx.cp.vertices[c.v1].position);
-                    let s = ((raw - a).dot(&(b - a)) / (b - a).norm_squared()).clamp(0.0, 1.0);
-                    a + (b - a) * s
+                    on_crease(a, b, raw)
                 }
                 PaperRef::Interior { .. } => raw,
             };
