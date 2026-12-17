@@ -473,7 +473,9 @@ impl<'a> Mover<'a> {
     }
 }
 
-fn frames_with(mv: &Mover, n: usize) -> Vec<Frame> {
+/// Los `n + 1` fotogramas del movimiento de `mv`, o `None` si `go` dice que se canceló (se
+/// consulta antes de cada fotograma: un tramo puede tener miles y cada uno reajusta los paneles).
+fn frames_with(mv: &Mover, n: usize, go: &dyn Fn() -> bool) -> Option<Vec<Frame>> {
     let (lo, hi) = mv.endpoints();
     let mut out = Vec::with_capacity(n + 1);
     // del hito más plegado al menos plegado; cada fotograma parte del anterior (con coherencia
@@ -484,6 +486,9 @@ fn frames_with(mv: &Mover, n: usize) -> Vec<Frame> {
     let mut prev = mv.base(1.0);
     out.push(Frame { t: 1.0, x: hi, snap: false });
     for k in (1..n).rev() {
+        if !go() {
+            return None;
+        }
         let u = k as f64 / n as f64;
         let base = mv.base(u);
         for ((p, b), q) in x.iter_mut().zip(&base).zip(&prev) {
@@ -511,17 +516,23 @@ fn frames_with(mv: &Mover, n: usize) -> Vec<Frame> {
         prev = base;
     }
     out.push(Frame { t: 0.0, x: lo, snap: false });
-    out
+    Some(out)
 }
 
-fn generate_variant(mesh: &SimMesh, variant: Variant, rigid: f64) -> Option<Approximation> {
+/// Una variante del tramo, o `None` si no hay hito menos plegado o si `go` dice que se canceló.
+fn generate_variant(
+    mesh: &SimMesh,
+    variant: Variant,
+    rigid: f64,
+    go: &dyn Fn() -> bool,
+) -> Option<Approximation> {
     let mv = Mover::new(mesh, variant, rigid)?;
     let dmax = Params::staged().dmax;
     let n_nodes = mesh.paper.len() as u64;
     let n_edges = mesh.edges.len() as u64;
     // número de pasos: el desplazamiento por paso (medido) no pasa de 0,9·dmax
     let mut n = 24usize;
-    let mut frames = frames_with(&mv, n);
+    let mut frames = frames_with(&mv, n, go)?;
     let mut passes = 1u64;
     let disp = |fs: &[Frame]| {
         (1..fs.len())
@@ -532,16 +543,19 @@ fn generate_variant(mesh: &SimMesh, variant: Variant, rigid: f64) -> Option<Appr
     while d > 0.9 * dmax && n < MAX_STEPS {
         let next = ((n as f64 * d / (STEP_TARGET * dmax)).ceil() as usize).clamp(n + 1, MAX_STEPS);
         n = next;
-        frames = frames_with(&mv, n);
+        frames = frames_with(&mv, n, go)?;
         passes += 1;
         d = disp(&frames);
     }
     let power = Params::staged().power;
-    let strain = frames
-        .iter()
-        .filter(|f| f.t > 0.0 && f.t < 1.0)
-        .map(|f| strain_motion_p99(mesh, &f.x, f.t, power, 1e-3))
-        .fold(0.0f64, f64::max);
+    // el mismo pliegue (`fold` con `f64::max`, en orden) con la cancelación por fotograma
+    let mut strain = 0.0f64;
+    for f in frames.iter().filter(|f| f.t > 0.0 && f.t < 1.0) {
+        if !go() {
+            return None;
+        }
+        strain = f64::max(strain, strain_motion_p99(mesh, &f.x, f.t, power, 1e-3));
+    }
     let per_pass = 1
         + (n_nodes * (2 + PBD_ITERS as u64 + 2 * RIGID_ITERS as u64) + n_edges * PBD_ITERS as u64)
             / ITEMS_PER_UNIT
@@ -552,13 +566,22 @@ fn generate_variant(mesh: &SimMesh, variant: Variant, rigid: f64) -> Option<Appr
 
 /// El tramo aproximado de `mesh` (sus dos hitos: `fig` y `lo`): las dos variantes, y la de menor
 /// estirado (o solo `only`, para medirlas por separado). `None` si la malla no trae el hito menos
-/// plegado.
-pub(super) fn generate(mesh: &SimMesh, only: Option<Variant>) -> Option<Approximation> {
+/// plegado o si `go` dice que se canceló: se consulta antes de cada fotograma de cada pasada (un
+/// tramo de 5x5 tardó ~114 s de reloj en un solo paso atómico). Solo se LEE: con `go` siempre
+/// cierto el tramo es el mismo bit a bit.
+pub(super) fn generate(
+    mesh: &SimMesh,
+    only: Option<Variant>,
+    go: &dyn Fn() -> bool,
+) -> Option<Approximation> {
     // de más rígido a menos: el primer nivel cuya elección estira de forma admisible
     let mut units = 0u64;
     let mut best: Option<Approximation> = None;
     for &rigid in RIGID_LEVELS {
-        let pick = pick_variant(mesh, only, rigid);
+        let pick = pick_variant(mesh, only, rigid, go);
+        if !go() {
+            return None;
+        }
         units += pick.as_ref().map_or(0, |a| a.units);
         best = pick.or(best);
         if best.as_ref().is_some_and(|b| b.strain < FACE_STRAIN_OK) {
@@ -572,10 +595,18 @@ pub(super) fn generate(mesh: &SimMesh, only: Option<Variant>) -> Option<Approxim
 }
 
 /// Las dos variantes con el reajuste rígido `rigid`, y la elegida (con las unidades de las dos).
-fn pick_variant(mesh: &SimMesh, only: Option<Variant>, rigid: f64) -> Option<Approximation> {
+fn pick_variant(
+    mesh: &SimMesh,
+    only: Option<Variant>,
+    rigid: f64,
+    go: &dyn Fn() -> bool,
+) -> Option<Approximation> {
     let a = (only != Some(Variant::Linear))
-        .then(|| generate_variant(mesh, Variant::FaceRigid, rigid))
+        .then(|| generate_variant(mesh, Variant::FaceRigid, rigid, go))
         .flatten();
+    if !go() {
+        return None;
+    }
     let ok = |x: &Approximation| x.disp_max <= 0.9 * Params::staged().dmax * 1.0001;
     // la de caras continua y con estirado admisible gana siempre: la lineal ni se genera (en
     // Bookman, 5 de 6 tramos; la lineal con el reajuste es la cara: miles de unidades)
@@ -583,7 +614,7 @@ fn pick_variant(mesh: &SimMesh, only: Option<Variant>, rigid: f64) -> Option<App
         return a;
     }
     let b = (only != Some(Variant::FaceRigid))
-        .then(|| generate_variant(mesh, Variant::Linear, rigid))
+        .then(|| generate_variant(mesh, Variant::Linear, rigid, go))
         .flatten();
     match (a, b) {
         (Some(a), Some(b)) => {
@@ -602,5 +633,90 @@ fn pick_variant(mesh: &SimMesh, only: Option<Variant>, rigid: f64) -> Option<App
             Some(best)
         }
         (a, b) => a.or(b),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fold_track::mesh::{Edge, Hinge};
+    use nalgebra::Point2;
+    use std::cell::Cell;
+
+    /// Un cuadrado con un pliegue en la diagonal 0-2: la solapa 0-2-3 se dobla encima de la
+    /// 0-1-2 (`fig`, con un grosor) desde el papel plano (`lo`).
+    fn una_solapa() -> SimMesh {
+        let paper = vec![
+            Point2::new(0.0, 0.0),
+            Point2::new(1.0, 0.0),
+            Point2::new(1.0, 1.0),
+            Point2::new(0.0, 1.0),
+        ];
+        let lo: Vec<V3> = paper.iter().map(|p| V3::new(p.x, p.y, 0.0)).collect();
+        let mut fig = lo.clone();
+        fig[3] = V3::new(1.0, 0.0, 0.01);
+        let edges = [(0, 1), (1, 2), (2, 0), (2, 3), (3, 0)]
+            .iter()
+            .map(|&(a, b)| {
+                let l = (paper[a] - paper[b]).norm();
+                Edge { a, b, lp: l, lf: l, ll: l }
+            })
+            .collect();
+        let hinge = Hinge {
+            a: 0,
+            b: 2,
+            c: 1,
+            d: 3,
+            kind: HKind::Crease(0),
+            theta_fig: std::f64::consts::PI,
+            theta_lo: 0.0,
+            le: std::f64::consts::SQRT_2,
+            wgt: 1.0,
+        };
+        SimMesh {
+            d: std::f64::consts::SQRT_2,
+            paper,
+            tris: vec![[0, 1, 2], [0, 2, 3]],
+            tri_face: vec![0, 1],
+            edges,
+            hinges: vec![hinge],
+            fig,
+            lo: Some(lo),
+            nonmanifold_edges: 0,
+        }
+    }
+
+    /// GARANTIZA: el tramo aproximado (un solo paso atómico de la pista: en un 5x5 de la
+    /// comunidad, ~114 s de reloj) consulta la cancelación en CADA fotograma y, en cuanto le dicen
+    /// que pare, para sin terminar; sin cancelar, el tramo es el mismo.
+    #[test]
+    fn el_tramo_aproximado_mira_la_cancelacion_en_cada_fotograma_y_para_en_seguida() {
+        let mesh = una_solapa();
+        let calls = Cell::new(0usize);
+        let siempre = || {
+            calls.set(calls.get() + 1);
+            true
+        };
+        let a = generate(&mesh, None, &siempre).expect("hay tramo");
+        // los fotogramas intermedios de la variante elegida, al menos (sin contar los extremos)
+        let intermedios = a.frames.len() - 2;
+        assert!(
+            calls.get() >= intermedios,
+            "{} consultas para {intermedios} fotogramas intermedios",
+            calls.get()
+        );
+        let b = generate(&mesh, None, &|| true).expect("hay tramo");
+        assert_eq!(a.frames.len(), b.frames.len());
+        assert!(a.frames.iter().zip(&b.frames).all(|(p, q)| p.t == q.t && p.x == q.x));
+        assert_eq!((a.strain, a.disp_max, a.units), (b.strain, b.disp_max, b.units));
+        // cancelado a la tercera consulta: no hay tramo y no se calcula nada más (solo se vuelve
+        // a preguntar al salir de la variante y del nivel de rigidez)
+        let calls = Cell::new(0usize);
+        let cancelado = generate(&mesh, None, &|| {
+            calls.set(calls.get() + 1);
+            calls.get() < 3
+        });
+        assert!(cancelado.is_none(), "cancelado no da tramo");
+        assert!(calls.get() <= 5, "{} consultas: tras el «no» se siguió calculando", calls.get());
     }
 }

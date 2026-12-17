@@ -17,7 +17,7 @@
 //! `ORIGAMI_BENCH_SOLO=a,b` filtra por nombre, `ORIGAMI_BENCH_MAX=n` por número de creases y
 //! `ORIGAMI_BENCH_ITER=n` corta el reparto tras n iteraciones; `ORIGAMI_BENCH_HASTA_RANGO=1` para los prototipos
 //! en la semilla, los GDL y el núcleo (1 GDL), sin rama ni continuación.
-//! Los resultados están en `openspec/changes/secuencia-plegado-3d/apply-progress.md`.
+//! Los resultados están en `openspec/changes/archive/2026-12-15-secuencia-plegado-3d/apply-progress.md`.
 use super::*;
 use std::path::PathBuf;
 use std::time::Instant;

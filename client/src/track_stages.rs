@@ -111,20 +111,52 @@ pub fn approx_spans(track: &FoldTrack) -> Vec<ApproxSpan> {
         .collect()
 }
 
-/// El aviso de los tramos aproximados (`None` si no hay): cuántas etapas, y qué significa.
+/// El aviso de los tramos aproximados (`None` si no hay): cuántas etapas, y qué significa. Las
+/// etapas que no se pudieron calcular y los PUENTES de costura (un salto entre dos etapas que sí
+/// se calcularon, ver [`engine::fold_track::ApproxSegment::is_seam_bridge`]) se cuentan aparte,
+/// cada etapa una vez.
 pub fn approx_summary(metrics: &TrackMetrics) -> Option<String> {
-    let n = metrics.approximate.len();
-    if n == 0 {
+    let mut approx: Vec<u32> =
+        metrics.approximate.iter().filter(|a| !a.is_seam_bridge()).map(|a| a.stage).collect();
+    approx.sort_unstable();
+    approx.dedup();
+    let mut seams: Vec<u32> = metrics
+        .approximate
+        .iter()
+        .filter(|a| a.is_seam_bridge() && !approx.contains(&a.stage))
+        .map(|a| a.stage)
+        .collect();
+    seams.sort_unstable();
+    seams.dedup();
+    if approx.is_empty() && seams.is_empty() {
         return None;
     }
     let total = metrics.approximate.first().map_or(1, |a| a.stages).max(metrics.stages).max(1);
-    let which = if n == 1 { "1 de".to_string() } else { format!("{n} de") };
-    let verb = if n == 1 { "se muestra" } else { "se muestran" };
     let noun = if total == 1 { "etapa" } else { "etapas" };
-    Some(format!(
-        "{which} {total} {noun} {verb} de forma aproximada: el movimiento real no pudo calcularse \
-         y el papel puede atravesarse. El estado final es exacto."
-    ))
+    let mut text = String::new();
+    if !approx.is_empty() {
+        let n = approx.len();
+        let verb = if n == 1 { "se muestra" } else { "se muestran" };
+        text = format!(
+            "{n} de {total} {noun} {verb} de forma aproximada: el movimiento real no pudo \
+             calcularse y el papel puede atravesarse."
+        );
+    }
+    if !seams.is_empty() {
+        let n = seams.len();
+        let start = if n == 1 { "empieza" } else { "empiezan" };
+        let what = "tras un salto entre etapas, que se muestra como una transición directa";
+        if text.is_empty() {
+            text = format!(
+                "{n} de {total} {noun} {start} {what}: el papel puede atravesarse en ese tramo."
+            );
+        } else {
+            let etapa = if n == 1 { "etapa" } else { "etapas" };
+            text.push_str(&format!(" Además, {n} {etapa} {start} {what}."));
+        }
+    }
+    text.push_str(" El estado final es exacto.");
+    Some(text)
 }
 
 /// Los pliegues de los tramos aproximados, como segmentos del documento (índices del patrón
@@ -229,7 +261,13 @@ pub fn penetration_spans(track: &FoldTrack) -> Vec<PenSpan> {
         let (a, b) = (pair[0].frame as usize, pair[1].frame as usize);
         let first = if j == 0 { a } else { a + 1 };
         let stage = pair[1].index;
-        if metrics.approximate.iter().any(|s| s.stage == stage) {
+        // solo se deja fuera la etapa que un tramo aproximado cubre ENTERA (el puente de una
+        // costura cubre solo su empalme: el traspaso del resto de la etapa no se oculta)
+        if metrics
+            .approximate
+            .iter()
+            .any(|s| s.frame_first as usize <= a && s.frame_last as usize >= b)
+        {
             continue;
         }
         let (Some(&lo), Some(&hi)) = (track.pen_offsets.get(first), track.pen_offsets.get(b + 1))
@@ -548,6 +586,82 @@ mod tests {
         assert!(note.contains("2 de 3 etapas"), "{note}");
         assert!(note.contains("el estado final es exacto"), "{note}");
         assert!(!note.to_lowercase().contains("rojo"), "{note}");
+    }
+
+    /// GARANTIZA: el PUENTE de una costura (tramo aproximado que cubre solo el principio de una
+    /// etapa física) no oculta el traspaso del resto de la etapa: la etapa sigue en la barra.
+    /// Solo deja de contar la etapa que su tramo aproximado cubre ENTERA.
+    #[test]
+    fn a_bridge_over_a_seam_does_not_hide_the_stage_penetration() {
+        let mut track = staged_track_penetrating(&[3]);
+        track.metrics.approximate = vec![engine::fold_track::ApproxSegment {
+            stage: 2,
+            stages: 3,
+            frame_first: 1,
+            frame_last: 2,
+            op: None,
+            creases: vec![],
+            faces: vec![],
+            kind: StageFailKind::Discontinuous,
+            limit: engine::fold_track::TrackLimit::Discontinuous { disp_max: 0.031 },
+            strain_p99: 0.0,
+            disp_max: 0.008,
+            by_face: false,
+            physical_units: 0,
+        }];
+        let stages: Vec<u32> = penetration_spans(&track).iter().map(|s| s.stage).collect();
+        assert_eq!(stages, vec![2], "el traspaso de la etapa 2 no se oculta");
+    }
+
+    /// Un tramo aproximado de la etapa `stage` de 3: el PUENTE de una costura (salto entre
+    /// etapas, sin movimiento calculado) o una etapa que no se pudo calcular.
+    fn approx_segment(stage: u32, bridge: bool) -> engine::fold_track::ApproxSegment {
+        use engine::fold_track::TrackLimit;
+        engine::fold_track::ApproxSegment {
+            stage,
+            stages: 3,
+            frame_first: 0,
+            frame_last: 1,
+            op: None,
+            creases: vec![],
+            faces: vec![],
+            kind: if bridge { StageFailKind::Discontinuous } else { StageFailKind::Blocked },
+            limit: if bridge {
+                TrackLimit::Discontinuous { disp_max: 0.031 }
+            } else {
+                TrackLimit::BudgetExhausted { t_reached: 0.5 }
+            },
+            strain_p99: 0.0,
+            disp_max: 0.008,
+            by_face: false,
+            physical_units: if bridge { 0 } else { 64_000 },
+        }
+    }
+
+    /// GARANTIZA: el aviso de un PUENTE de costura dice lo que es (un salto entre etapas que se
+    /// muestra como transición directa), no que «el movimiento real no pudo calcularse»: esa
+    /// etapa sí se calculó. Y una etapa no se cuenta dos veces.
+    #[test]
+    fn a_seam_bridge_is_announced_as_a_jump_between_stages() {
+        let metrics = TrackMetrics {
+            stages: 3,
+            approximate: vec![approx_segment(2, true)],
+            ..Default::default()
+        };
+        let text = approx_summary(&metrics).unwrap();
+        assert!(text.contains("salto entre etapas"), "{text}");
+        assert!(!text.contains("no pudo calcularse"), "{text}");
+        assert!(text.contains("El estado final es exacto"), "{text}");
+        // una etapa aproximada (la 1) y un puente en otra (la 2): cada cosa con su frase
+        let metrics = TrackMetrics {
+            stages: 3,
+            approximate: vec![approx_segment(1, false), approx_segment(2, true)],
+            ..Default::default()
+        };
+        let text = approx_summary(&metrics).unwrap();
+        assert!(text.starts_with("1 de 3 etapas se muestra de forma aproximada"), "{text}");
+        assert!(text.contains("no pudo calcularse"), "{text}");
+        assert!(text.contains("salto entre etapas"), "{text}");
     }
 
     // ------------------------------------------------------------ la etapa que no sale

@@ -37,7 +37,7 @@ Todo job Rust MUST usar la toolchain `1.97.1`, igual al `channel` de `rust-toolc
 
 ### Requirement: PostgreSQL de servicio
 
-`persistence:test` MUST correr contra un servicio `postgres:16` con `DATABASE_URL` al servicio, y `db:migrate` MUST aplicar `0001_init.up.sql`, `seed.sql` y `0001_init.down.sql` con `ON_ERROR_STOP=1`. `db:migrate` MUST ejecutarse solo si cambia `db/**` en PR y siempre en `push`. [CI]
+`persistence:test` MUST correr contra un servicio `postgres:16` con `DATABASE_URL` al servicio (en GitHub Actions, toda imagen oficial MUST bajarse de `public.ecr.aws/docker/library/`, nunca por su nombre corto de Docker Hub: la descarga anónima desde los runners falla por la IP compartida y `ci.yml` no lleva credenciales), y `db:migrate` MUST aplicar `0001_init.up.sql`, `seed.sql` y `0001_init.down.sql` con `ON_ERROR_STOP=1`. `db:migrate` MUST ejecutarse solo si cambia `db/**` en PR y siempre en `push`. [CI]
 
 #### Scenario: migración con error de SQL
 - GIVEN un `.sql` con error de sintaxis en `db/`

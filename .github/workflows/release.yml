@@ -150,14 +150,16 @@ jobs:
           if-no-files-found: error
 
   # `.deb` y AppImage. Corren en un CONTENEDOR `ubuntu:22.04` sobre el runner de 24.04: el binario
-  # se enlaza contra glibc 2.35 y arranca en cualquier distribucion igual o mas nueva. NUNCA
+  # se enlaza contra glibc 2.35 y arranca en cualquier distribucion igual o mas nueva. La imagen
+  # oficial se baja de su copia en ECR Public (la publica Docker): la descarga anonima de Docker Hub
+  # desde los runners de GitHub falla por la IP compartida. NUNCA
   # `runs-on: ubuntu-22.04` (esa imagen se retira). `git` se instala ANTES de `actions/checkout`:
   # con git hace un clon real; sin el, cae a la descarga del archivo por la API.
   package-linux:
     needs: [check-tag, licenses]
     if: ${{ !cancelled() && needs.licenses.result == 'success' && contains(fromJSON('["success","skipped"]'), needs.check-tag.result) }}
     runs-on: ubuntu-24.04
-    container: ubuntu:22.04
+    container: public.ecr.aws/docker/library/ubuntu:22.04
     timeout-minutes: 120
     env:
       DEBIAN_FRONTEND: noninteractive

@@ -741,6 +741,48 @@ fn una_etapa_que_el_resolvedor_no_consigue_sale_como_tramo_aproximado() {
     assert!(m.strain_motion_p99_max < 5e-3, "{:e}", m.strain_motion_p99_max);
 }
 
+/// GARANTIZA: una COSTURA entre etapas mayor que [`CONTINUITY_MAX`] ya no tumba la pista entera
+/// (antes: `Unavailable { Discontinuous }`). MEDIDO en un 5×5 de la comunidad: 8 costuras de
+/// 0,031·D. Aquí se provocan desplazando la etapa central de la Miura de 3 etapas 0,05·D: la
+/// pista sale COMPLETA hasta el 100 %, cada costura queda cubierta por un PUENTE aproximado
+/// marcado con su causa (el salto y su tamaño), ningún paso de la barra supera el umbral, y la
+/// figura final sigue siendo la certificada.
+#[test]
+fn una_costura_grande_no_tumba_la_pista_y_se_cubre_con_puentes_marcados() {
+    let (convex, fig) = miura_tres_etapas();
+    let (full, _) = run_with(&convex, &fig, always(), 64);
+    let offset = 0.05;
+    let mut job = FoldTrackJob::with_layers(&convex, &fig, always()).with_test_seam(1, offset);
+    while let TrackStep::Running { .. } = job.step(64) {}
+    let track = job.into_outcome().unwrap();
+    let m = &track.metrics;
+    assert_eq!(track.status, TrackStatus::Complete, "{:?} {m:?}", track.status);
+    assert!(m.failure.is_none());
+    assert!((m.seam_max - offset).abs() < 1e-3, "la costura se mide: {:e}", m.seam_max);
+    assert!(m.disp_max <= CONTINUITY_MAX, "salto {:e}", m.disp_max);
+    assert_eq!((track.arc[0], *track.arc.last().unwrap()), (0.0, 1.0));
+    assert_eq!(*track.fold_t.last().unwrap(), 1.0);
+    assert!(m.pen_measured && m.pen_end == 0);
+    assert_eq!(track.frame(track.frame_count() - 1), full.frame(full.frame_count() - 1));
+    // las dos costuras (entrada y salida de la etapa 2 de la barra), cada una con su puente
+    let stages: Vec<u32> = m.approximate.iter().map(|a| a.stage).collect();
+    assert_eq!(stages, vec![2, 3], "{:?}", m.approximate);
+    for a in &m.approximate {
+        assert!(a.is_seam_bridge(), "{a:?}");
+        assert_eq!(a.kind, StageFailKind::Discontinuous);
+        match a.limit {
+            TrackLimit::Discontinuous { disp_max } => {
+                assert!((disp_max - offset).abs() < 1e-3, "{a:?}")
+            }
+            ref other => panic!("{other:?}"),
+        }
+        assert!(a.frame_first < a.frame_last && a.disp_max <= CONTINUITY_MAX, "{a:?}");
+    }
+    // los puentes se suman a los fotogramas: los hitos se renumeran y siguen crecientes
+    assert!(track.frame_count() > full.frame_count());
+    assert!(m.milestones.windows(2).all(|w| w[0].frame < w[1].frame));
+}
+
 /// Umbral del estirado propio p99 de un tramo aproximado (ver el barrido de corpus).
 const APPROX_STRAIN_MAX: f64 = 0.25;
 
@@ -805,4 +847,90 @@ fn un_tramo_aproximado_no_dobla_las_caras_por_lineas_que_no_son_pliegue() {
     let (over_5, sag) = approx_facets(&track, &convex);
     assert!(sag < 2e-3, "flecha {sag:e} (aristas > 5°: {:.1} %)", 100.0 * over_5);
     assert!(over_5 < 0.05, "aristas > 5°: {:.1} %", 100.0 * over_5);
+}
+
+/// La pista por etapas (`always`) de `convex` con `f` aplicado al job antes de empezar.
+fn staged_with(
+    convex: &CreasePattern,
+    fig: &FinalFigure,
+    f: impl FnOnce(FoldTrackJob) -> FoldTrackJob,
+) -> FoldTrack {
+    let mut job = f(FoldTrackJob::with_layers(convex, fig, always()));
+    while let TrackStep::Running { .. } = job.step(64) {}
+    job.into_outcome().unwrap()
+}
+
+/// GARANTIZA (rescate con caras rígidas, `menos-etapas-aproximadas`): una etapa que pasa por el
+/// rescate da la MISMA pista con uno o con varios hilos, y las mismas unidades; el rescate se
+/// corre de verdad (la pista no es la de la etapa anulada sin rescate) y la barra llega al 100 %
+/// con los hitos exactos.
+#[test]
+fn el_rescate_es_determinista_con_cualquier_numero_de_hilos() {
+    let (convex, fig) = miura_tres_etapas();
+    let one = staged_with(&convex, &fig, |j| j.with_test_rescue_stage(1).with_threads(1));
+    let four = staged_with(&convex, &fig, |j| j.with_test_rescue_stage(1).with_threads(4));
+    assert_eq!(one, four);
+    assert_eq!(one.metrics.work_units, four.metrics.work_units);
+    let interp = staged_with(&convex, &fig, |j| j.with_test_fail_stage(1));
+    assert_ne!(one.frames, interp.frames, "el rescate no se corrió");
+    assert!(one.metrics.work_units > interp.metrics.work_units);
+    assert_eq!(one.status, TrackStatus::Complete, "{:?}", one.status);
+    assert_eq!((one.arc[0], *one.arc.last().unwrap()), (0.0, 1.0));
+    let (full, _) = run_with(&convex, &fig, always(), 64);
+    let (ms, fms) = (&one.metrics.milestones, &full.metrics.milestones);
+    assert_eq!(ms.len(), fms.len());
+    for j in 0..ms.len() {
+        let d = same_state(&one, ms[j].frame as usize, &full, fms[j].frame as usize);
+        assert!(d < 1e-5, "hito {j}: {d:e}");
+    }
+}
+
+/// GARANTIZA: la marcha normal no cambia. Las pistas que no pasan por el rescate (Miura de 3
+/// etapas, que llega, y waterbomb 3 forzado a etapas, cuya etapa que no llega se rescata
+/// FUSIONÁNDOLA, que va antes que el rescate) salen iguales bit a bit con el rescate y sin él, con
+/// las mismas unidades.
+#[test]
+fn la_marcha_normal_sale_igual_con_el_rescate_y_sin_el() {
+    let (miura, miura_fig) = miura_tres_etapas();
+    let (wb, wb_fig) = figure_of(&waterbomb(3));
+    for (name, convex, fig) in [("miura_12", &miura, &miura_fig), ("waterbomb_3", &wb, &wb_fig)] {
+        let on = staged_with(convex, fig, |j| j);
+        let off = staged_with(convex, fig, FoldTrackJob::with_test_without_rescue);
+        assert_eq!(on, off, "{name}");
+        assert_eq!(on.metrics.work_units, off.metrics.work_units, "{name}");
+    }
+}
+
+/// GARANTIZA: un rescate que no certifica COMPITE con la interpolación y se queda el que menos
+/// estira; si gana la interpolación, el tramo es EXACTAMENTE el de hoy (respaldo). Las dos ramas
+/// salen en estos patrones pequeños: en Miura la interpolación casi no estira, y en el waterbomb 3
+/// estira más que el rescate.
+#[test]
+fn el_rescate_que_no_certifica_compite_con_la_interpolacion() {
+    let (miura, miura_fig) = miura_tres_etapas();
+    let (wb, wb_fig) = figure_of(&waterbomb(3));
+    let (mut kept_interp, mut kept_rescue) = (0, 0);
+    for (name, convex, fig, stage) in
+        [("miura_12", &miura, &miura_fig, 1), ("waterbomb_3", &wb, &wb_fig, 0)]
+    {
+        let r = staged_with(convex, fig, |j| j.with_test_rescue_compete(stage));
+        let i = staged_with(convex, fig, |j| j.with_test_fail_stage(stage));
+        let (ra, ia) = (&r.metrics.approximate, &i.metrics.approximate);
+        assert_eq!((ra.len(), ia.len()), (1, 1), "{name}: {ra:?} {ia:?}");
+        assert_eq!(r.status, TrackStatus::Complete, "{name}");
+        assert_eq!((r.arc[0], *r.arc.last().unwrap()), (0.0, 1.0), "{name}");
+        // la causa es la del fallo físico, no la del rescate
+        assert_eq!(ra[0].kind, ia[0].kind, "{name}");
+        assert!(ra[0].strain_p99 <= ia[0].strain_p99, "{name}: {ra:?} {ia:?}");
+        if r.frames == i.frames {
+            assert_eq!(ra[0].strain_p99, ia[0].strain_p99, "{name}");
+            assert_eq!(ra[0].by_face, ia[0].by_face, "{name}");
+            kept_interp += 1;
+        } else {
+            assert!(ra[0].strain_p99 < ia[0].strain_p99, "{name}: {ra:?} {ia:?}");
+            assert!(!ra[0].by_face, "{name}");
+            kept_rescue += 1;
+        }
+    }
+    assert_eq!((kept_interp, kept_rescue), (1, 1));
 }
