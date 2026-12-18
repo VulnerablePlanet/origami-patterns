@@ -9,7 +9,7 @@ use std::path::PathBuf;
 fn pdf_path() -> PathBuf {
     std::env::var_os("ORIGAMI_IMG_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\sergi\OneDrive\Pictures\origami"))
+        .unwrap_or_else(|| PathBuf::from("ORIGAMI_IMG_DIR-sin-definir"))
         .join("dragon_drop_cp.pdf")
 }
 

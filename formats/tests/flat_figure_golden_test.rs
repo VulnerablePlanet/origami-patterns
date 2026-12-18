@@ -158,7 +158,7 @@ const GOLDEN_CORPUS: &[(&str, u64)] =
 fn huellas_doradas_y_rendimiento_del_corpus() {
     let dir = std::env::var_os("ORIGAMI_FOLD_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\sergi\OneDrive\Pictures\origami\fold-255c3e0"));
+        .unwrap_or_else(|| PathBuf::from("ORIGAMI_FOLD_DIR-sin-definir"));
     let mut actual: Vec<(&str, u64)> = Vec::new();
     for (name, _) in GOLDEN_CORPUS {
         let Ok(text) = std::fs::read_to_string(dir.join(format!("{name}.fold"))) else {

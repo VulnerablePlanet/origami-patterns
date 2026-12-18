@@ -10,7 +10,7 @@ use std::path::PathBuf;
 fn pdf_bytes() -> Option<Vec<u8>> {
     let dir = std::env::var_os("ORIGAMI_IMG_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\sergi\OneDrive\Pictures\origami"));
+        .unwrap_or_else(|| PathBuf::from("ORIGAMI_IMG_DIR-sin-definir"));
     std::fs::read(dir.join("dragon_drop_cp.pdf")).ok()
 }
 

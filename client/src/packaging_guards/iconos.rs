@@ -172,9 +172,6 @@ fn el_repositorio_no_nombra_la_ruta_personal_del_original() {
         ["packaging/icons/make-icons.py", "README.md", "client/build.rs", "client/Cargo.toml"]
     {
         let t = read(rel);
-        assert!(
-            !t.contains("OneDrive") && !t.contains("Users\\sergi"),
-            "`{rel}` nombra una ruta personal"
-        );
+        assert!(!t.contains("OneDrive"), "`{rel}` nombra una ruta personal");
     }
 }

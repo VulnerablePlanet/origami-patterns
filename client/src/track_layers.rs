@@ -465,7 +465,7 @@ mod measure_layer_work {
             concat!(env!("CARGO_MANIFEST_DIR"), "/../figure-protocol/tests/fixtures/crane.fold")
                 .to_owned();
         let corpus = std::env::var("ORIGAMI_FOLD_DIR")
-            .unwrap_or_else(|_| r"C:\Users\sergi\OneDrive\Pictures\origami\fold-255c3e0".into());
+            .unwrap_or_else(|_| "ORIGAMI_FOLD_DIR-sin-definir".into());
         let gm = format!("{corpus}/genericman16.fold");
         for (name, path) in [("grulla", crane), ("genericman16", gm)] {
             let Some((cp, mesh, track, secs)) = load(&path) else {

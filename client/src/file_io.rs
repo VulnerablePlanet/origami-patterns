@@ -2038,14 +2038,11 @@ mod tests {
         assert_eq!(history.0.current(), &document.0, "la historia parte del documento visible");
     }
 
-    /// El FOLD de la grulla (Rabbit Ear), por el camino de la app: rejilla visible.
+    /// El FOLD de la grulla del repositorio, por el camino de la app: rejilla visible.
     #[test]
     fn la_grulla_importada_tiene_rejilla_visible() {
-        let Ok(text) = std::fs::read_to_string(r"C:\Users\sergi\Downloads\crane.fold") else {
-            eprintln!("sin crane.fold: test omitido");
-            return;
-        };
-        let (doc, _p, _n) = parse_incoming(&text, IncomingKind::Pattern).expect("importa");
+        let text = include_str!("../../figure-protocol/tests/fixtures/crane.fold");
+        let (doc, _p, _n) = parse_incoming(text, IncomingKind::Pattern).expect("importa");
         eprintln!("grulla: spec {:?} steps {:?}", doc.grid_spec(), doc.grid_steps());
         assert!(lineas_de_rejilla(&doc) > 0);
     }

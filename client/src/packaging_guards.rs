@@ -26,6 +26,8 @@ mod nsis_tools;
 mod panic_hook;
 /// Las guardas de la firma y del feed (`sign`, `sign-rehearsal`, `publish`, `publish-feed`).
 mod release_update;
+/// Ningun archivo del repositorio (publico) nombra la carpeta personal de nadie.
+mod rutas_personales;
 /// Los scripts de `packaging/ci/`, ejecutados de verdad con `bash`.
 #[cfg(unix)]
 mod scripts;
