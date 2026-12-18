@@ -158,7 +158,7 @@ pub fn compute_track_layers(
         match piece {
             Piece::Final(layers) => {
                 if let (Some((track, _)), FigureState::Ready { mesh, .. }) =
-                    (figure.complete_track(), &figure.state)
+                    (figure.layered_track(), &figure.state)
                 {
                     let frames = step_frames(track);
                     job.building = Some(Building {
@@ -197,7 +197,7 @@ pub fn compute_track_layers(
         return;
     }
     let (Some((track, pose)), FigureState::Ready { hash: ready, mesh }) =
-        (figure.complete_track(), &figure.state)
+        (figure.layered_track(), &figure.state)
     else {
         return;
     };
@@ -263,10 +263,12 @@ fn drop_all(job: &mut ResMut<LayersJob>) {
 mod tests {
     use super::*;
     use crate::final_figure::TrackState;
+    use crate::layer_steps::flat_frame_counts;
     use crate::track_view::TrackPose;
     use bevy::ecs::system::RunSystemOnce;
     use bevy::tasks::TaskPool;
     use editor_core::generators;
+    use engine::fold_track::TrackStatus;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -309,7 +311,16 @@ mod tests {
         let (triangles, max_stack) = (track.triangles.len(), mesh.stats.max_stack);
         let mut figure = FinalFigureRes::default();
         figure.state = FigureState::Ready { hash: 7, mesh: Arc::new(mesh) };
-        figure.track = TrackState::Complete { hash: 7, track: Arc::new(track), pose, approx: None };
+        figure.track = if track.status == TrackStatus::Complete {
+            TrackState::Complete { hash: 7, track: Arc::new(track), pose, approx: None }
+        } else {
+            TrackState::Partial {
+                hash: 7,
+                track: Arc::new(track),
+                pose: TrackPose::identity(),
+                why: crate::final_figure::Approximation { summary: "s".into(), items: vec![] },
+            }
+        };
         figure.current_hash = Some(7);
         figure.drives = true;
         let mut world = World::new();
@@ -537,5 +548,101 @@ mod tests {
         assert!(!world.resource::<LayersJob>().is_running(), "todo lo del patrón viejo, soltado");
         let cache = world.resource::<TrackCache>();
         assert!(!cache.layers_done && cache.layers.steps.is_empty());
+    }
+
+    /// La pista por etapas de `staged_world` cortada en su hito `k`: una PARCIAL que empieza ahí
+    /// (sus fotogramas desde el del hito, su barra renormalizada y sus hitos desde ese).
+    fn partial_from(
+        mesh: &figure_protocol::FigureMesh,
+        full: &engine::fold_track::FoldTrack,
+        k: usize,
+        keep_milestones: bool,
+    ) -> engine::fold_track::FoldTrack {
+        let _ = mesh;
+        let f0 = full.metrics.milestones[k].frame as usize;
+        let n = 3 * full.node_count();
+        let arc0 = full.arc[f0];
+        let mut track = full.clone();
+        track.status = TrackStatus::Partial {
+            reason: engine::fold_track::TrackLimit::BudgetExhausted { t_reached: 0.5 },
+        };
+        track.frames = full.frames[f0 * n..].to_vec();
+        track.fold_t = full.fold_t[f0..].to_vec();
+        track.arc = full.arc[f0..].iter().map(|a| (a - arc0) / (1.0 - arc0)).collect();
+        track.pen_offsets.clear();
+        track.pen_tris.clear();
+        track.metrics.milestones = if keep_milestones {
+            full.metrics.milestones[k..]
+                .iter()
+                .map(|m| {
+                    let mut m = m.clone();
+                    m.frame -= f0 as u32;
+                    m
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        track
+    }
+
+    fn staged_parts() -> (figure_protocol::FigureMesh, engine::fold_track::FoldTrack) {
+        use engine::fold_track::{FoldTrackParams, StageMode};
+        use figure_protocol::{
+            run_job_and_track, FigureRequest, FigureVerdict, TrackRequest, PROTOCOL,
+        };
+        let cp = generators::waterbomb(3, 1.0).unwrap().to_crease_pattern().unwrap();
+        let req = TrackRequest {
+            figure: FigureRequest {
+                protocol: PROTOCOL,
+                job: 1,
+                cp,
+                work_cap: None,
+                thickness: None,
+            },
+            track: FoldTrackParams { staged: StageMode::Always, ..FoldTrackParams::default() },
+        };
+        let out = run_job_and_track(&req, |_| {}, |_| {}, || true).expect("sin cancelar");
+        let FigureVerdict::Figure(mesh) = out.report.verdict else { panic!("figura") };
+        (*mesh, out.track.expect("pista"))
+    }
+
+    /// GARANTIZA: una pista parcial POR ETAPAS calcula sus escalones: el primero es la cuenta
+    /// GEOMÉTRICA de su primer hito (no 1: no llega al papel plano) y el último, la figura.
+    #[test]
+    fn compute_track_layers_calcula_la_parcial_por_etapas() {
+        let (mesh, full) = staged_parts();
+        let partial = partial_from(&mesh, &full, 4, true);
+        let first_hito = flat_frame_counts(
+            &partial,
+            partial.metrics.milestones[0].frame as usize,
+            mesh.thickness,
+            mesh.stats.max_stack,
+        )
+        .expect("el hito es plano");
+        assert!(first_hito.iter().any(|&c| c > 1), "el hito 4 ya tiene capas apiladas");
+        let (mut world, ..) = world_of(mesh, partial, ViewMode::LayerDensity);
+        settle(&mut world);
+        let cache = world.resource::<TrackCache>();
+        assert!(cache.layers_done, "la parcial por etapas tiene capas");
+        let steps = &cache.layers.steps;
+        let first: Vec<u32> =
+            (0..first_hito.len()).map(|t| steps.pair(t, steps.blend(0.0)).0).collect();
+        assert_eq!(first, first_hito, "primer escalón = cuenta geométrica del primer hito");
+        let last = steps.pair(0, steps.blend(1.0));
+        assert_eq!(last.1, cache.layers.counts[0]);
+    }
+
+    /// GARANTIZA: una parcial sin hitos (una sola etapa) no tiene escalones: no se calcula nada.
+    #[test]
+    fn la_parcial_sin_hitos_sigue_sin_capas() {
+        let (mesh, full) = staged_parts();
+        let partial = partial_from(&mesh, &full, 4, false);
+        let (mut world, ..) = world_of(mesh, partial, ViewMode::LayerDensity);
+        for _ in 0..3 {
+            world.run_system_once(compute_track_layers).unwrap();
+        }
+        assert!(!world.resource::<LayersJob>().is_running());
+        assert!(!world.resource::<TrackCache>().layers_done);
     }
 }

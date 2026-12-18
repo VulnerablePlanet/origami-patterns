@@ -913,6 +913,16 @@ impl FinalFigureRes {
         }
     }
 
+    /// La pista de la que salen las capas del papel: la completa o una parcial POR ETAPAS (con
+    /// hitos: cada uno da un escalón de la cuenta de capas). Una parcial de una sola etapa no
+    /// tiene escalones.
+    pub fn layered_track(&self) -> Option<(&Arc<FoldTrack>, &TrackPose)> {
+        let (track, pose) = self.playable_track()?;
+        (track.status == TrackStatus::Complete
+            || !crate::layer_steps::step_frames(track).is_empty())
+        .then_some((track, pose))
+    }
+
     /// ¿La pista que recorre la barra es solo un tramo (una etapa no salió)?
     pub fn is_partial(&self) -> bool {
         matches!(
@@ -2147,6 +2157,63 @@ mod tests {
             arc: vec![1.0],
             ..empty_track(TrackStatus::Complete)
         }
+    }
+
+    /// Una pista PARCIAL de un fotograma, con un hito (por etapas) o sin ninguno (una etapa).
+    fn partial_track(with_milestone: bool) -> FoldTrack {
+        let mut track = FoldTrack {
+            status: TrackStatus::Partial { reason: TrackLimit::BudgetExhausted { t_reached: 0.5 } },
+            ..one_frame_track()
+        };
+        if with_milestone {
+            track.metrics.milestones.push(engine::fold_track::TrackMilestone {
+                index: 3,
+                frame: 0,
+                u: 0.0,
+                t: 0.5,
+                folded: 2,
+                op: None,
+                creases: vec![],
+                faces: vec![],
+            });
+        }
+        track
+    }
+
+    fn partial_res(track: FoldTrack) -> FinalFigureRes {
+        let mut res = FinalFigureRes::default();
+        res.track = TrackState::Partial {
+            hash: 7,
+            track: Arc::new(track),
+            pose: TrackPose::identity(),
+            why: Approximation { summary: "s".into(), items: vec![] },
+        };
+        res.current_hash = Some(7);
+        res
+    }
+
+    /// GARANTIZA: una pista parcial POR ETAPAS (con hitos) admite los modos de capas: sus hitos
+    /// dan escalones aunque no llegue al papel plano.
+    #[test]
+    fn layer_support_admite_la_parcial_por_etapas() {
+        let res = partial_res(partial_track(true));
+        assert!(res.complete_track().is_none());
+        assert!(res.layered_track().is_some());
+        assert_eq!(
+            layer_support(res.layered_track().is_some(), 1.0, false),
+            LayerSupport::Available
+        );
+    }
+
+    /// GARANTIZA: una parcial de UNA etapa (sin hitos) no tiene escalones: sigue sin capas.
+    #[test]
+    fn layer_support_rechaza_la_parcial_de_una_etapa() {
+        let res = partial_res(partial_track(false));
+        assert!(res.layered_track().is_none());
+        assert_eq!(
+            layer_support(res.layered_track().is_some(), 1.0, false),
+            LayerSupport::NeedsCompleteFold
+        );
     }
 
     fn wb3_report(job: u64) -> figure_protocol::FigureReport {

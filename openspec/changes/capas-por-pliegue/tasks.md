@@ -54,10 +54,10 @@ Etiquetas: [P] puro, [I] integración con patrón real, [S] sistema ECS, [M] man
 
 ## Lote 4: pistas parciales por etapas (`client`)
 
-- [ ] 4.1 ROJO [P] en `final_figure.rs`: `layer_support_admite_la_parcial_por_etapas`, `layer_support_rechaza_la_parcial_de_una_etapa` (la entrada pasa de «pista completa» a «pista con escalones»).
-- [ ] 4.2 ROJO [S] en `layers_job.rs` y `track_systems.rs`: `compute_track_layers_calcula_la_parcial_por_etapas` (primer escalón = cuenta geométrica de su primer hito, no 1), `la_parcial_sin_hitos_sigue_sin_capas`.
-- [ ] 4.3 VERDE: `compute_track_layers` sobre `playable_track()` cuando hay escalones; `sync_track_view` pasa «hay pista con escalones» a `layer_support`; `layers_figure()` sin cambios.
-- [ ] 4.4 REFACTOR y cierre del lote 4.
+- [x] 4.1 ROJO [P] en `final_figure.rs`: `layer_support_admite_la_parcial_por_etapas`, `layer_support_rechaza_la_parcial_de_una_etapa` (la entrada pasa de «pista completa» a «pista con escalones»).
+- [x] 4.2 ROJO [S] en `layers_job.rs` y `track_systems.rs`: `compute_track_layers_calcula_la_parcial_por_etapas` (primer escalón = cuenta geométrica de su primer hito, no 1), `la_parcial_sin_hitos_sigue_sin_capas`.
+- [x] 4.3 VERDE: `compute_track_layers` sobre `playable_track()` cuando hay escalones; `sync_track_view` pasa «hay pista con escalones» a `layer_support`; `layers_figure()` sin cambios.
+- [x] 4.4 REFACTOR y cierre del lote 4.
 
 ## Lote 5: revisión y cierre
 
