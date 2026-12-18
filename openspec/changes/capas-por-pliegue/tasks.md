@@ -25,20 +25,20 @@ Etiquetas: [P] puro, [I] integración con patrón real, [S] sistema ECS, [M] man
 
 ## Lote 2: la cuenta exacta de cada hito (`client/src/layer_steps.rs`)
 
-- [ ] 2.1 ROJO [P] con pistas `FoldTrack` hechas a mano (campos públicos, `metrics` por defecto):
+- [x] 2.1 ROJO [P] con pistas `FoldTrack` hechas a mano (campos públicos, `metrics` por defecto):
   - `el_papel_plano_cuenta_una_capa`;
   - `dos_caras_superpuestas_cuentan_dos` (un cuadrado doblado por la mitad: los dos triángulos de abajo y los dos de arriba dan 2);
   - `una_cara_volteada_no_tuerce_el_plano` (normales opuestas en el mismo plano);
   - `un_fotograma_a_mitad_de_pliegue_no_pasa_la_guarda` (`flat_frame_counts` → `None`);
   - `step_frames_lee_los_hitos_y_sintetiza_los_de_una_etapa` (con hitos: sus `(frame, arc[frame])`; completa sin hitos: `(0, 0)` y `(último, 1)`; parcial sin hitos: vacío; parcial con hitos: los suyos);
   - `un_hito_que_no_pasa_la_guarda_no_aporta_escalon` (`LayerSteps::new` con un `None` en medio: dos escalones; el color no se adelanta).
-- [ ] 2.2 ROJO [I] con el motor directo (`FinalFigureJob` + `FoldTrackJob::with_layers`, `StageMode::Always`; NO por el protocolo, que renumera caras):
+- [x] 2.2 ROJO [I] con el motor directo (`FinalFigureJob` + `FoldTrackJob::with_layers`, `StageMode::Always`; NO por el protocolo, que renumera caras):
   - `cada_hito_coincide_con_el_oraculo_del_estado_plano`: waterbomb 3 y 4 forzadas a etapas; oráculo de `MilestoneJob` → `Milestone::state.maps` (ver design §3); 0 distintos;
   - `el_ultimo_escalon_geometrico_es_la_cuenta_de_hoy`: Miura 4x4, waterbomb 3 y grulla (por el protocolo, `track_layers::tests::real`/`crane`): cuenta geométrica del último fotograma = `track_layers(..).counts`;
   - `el_fotograma_cero_de_una_completa_cuenta_una_capa` (mismas pistas).
-- [ ] 2.3 VERDE: `flat_frame_counts` (normal alineada por signo, guarda `MILESTONE_FLAT_MAX`, rejilla `⌈√T⌉²`, centroide estricto a `1e-7`·D) y `step_frames`.
-- [ ] 2.4 Medida [I] `#[ignore]`: ampliar `track_layers::measure_layer_work` con el coste de `flat_frame_counts` por hito (máximo y total) en la grulla y GenericMan16 (`ORIGAMI_FOLD_DIR`). Anotar las cifras en `design.md` §3. **PARADA:** si un hito pasa de 16 ms en perfil ci nativo, apply se detiene y propone trocear la cuenta por rangos de triángulos (varias tareas por hito) antes del lote 3.
-- [ ] 2.5 REFACTOR y cierre del lote 2.
+- [x] 2.3 VERDE: `flat_frame_counts` (normal alineada por signo, guarda `MILESTONE_FLAT_MAX`, rejilla `⌈√T⌉²`, centroide estricto a `1e-7`·D) y `step_frames`.
+- [x] 2.4 Medida [I] `#[ignore]`: ampliar `track_layers::measure_layer_work` con el coste de `flat_frame_counts` por hito (máximo y total) en la grulla y GenericMan16 (`ORIGAMI_FOLD_DIR`). Anotar las cifras en `design.md` §3. **PARADA:** si un hito pasa de 16 ms en perfil ci nativo, apply se detiene y propone trocear la cuenta por rangos de triángulos (varias tareas por hito) antes del lote 3.
+- [x] 2.5 REFACTOR y cierre del lote 2.
 
 ## Lote 3: pintar con los escalones (`client`)
 

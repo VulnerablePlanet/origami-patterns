@@ -348,7 +348,7 @@ pub(crate) mod tests {
     }
 
     /// La grulla del repo (le faltan los 7 pliegues de la segunda ala) con su figura y su pista.
-    fn crane() -> (FigureMesh, FoldTrack) {
+    pub(crate) fn crane() -> (FigureMesh, FoldTrack) {
         let text = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../figure-protocol/tests/fixtures/crane.fold"
@@ -494,6 +494,26 @@ mod measure_layer_work {
             let t = Instant::now();
             let l = track_layers(&track, &pose, &mesh);
             println!("track_layers (total)  {:8.2} ms  (max {} capas)", ms(t), l.max);
+            // El coste de la cuenta de cada hito (cambio `capas-por-pliegue`): el máximo y el total.
+            let (mut worst, mut total, mut skipped) = (0.0_f64, 0.0_f64, 0);
+            let frames = crate::layer_steps::step_frames(&track);
+            for &(frame, _) in &frames {
+                let t = Instant::now();
+                let counts = crate::layer_steps::flat_frame_counts(
+                    &track,
+                    frame,
+                    mesh.thickness,
+                    mesh.stats.max_stack,
+                );
+                let took = ms(t);
+                worst = worst.max(took);
+                total += took;
+                skipped += usize::from(counts.is_none());
+            }
+            println!(
+                "flat_frame_counts: {} hitos, maximo {worst:8.2} ms, total {total:8.2} ms, {skipped} sin pasar la guarda",
+                frames.len()
+            );
             let t = Instant::now();
             let _ = crate::track_systems::TrackCache::build(1, &track, Some(&cp), Some(&mesh));
             println!("TrackCache::build (ya sin capas) {:8.2} ms", ms(t));
