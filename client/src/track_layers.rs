@@ -33,7 +33,7 @@ use crate::track_view::TrackPose;
 use engine::fold_track::FoldTrack;
 
 /// Capa de cada triángulo de la pista y el máximo real.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TrackLayers {
     /// Capa (1 = la de más abajo de su región) de cada triángulo de la pista; 0 = sin dato.
     pub per_triangle: Vec<u32>,
@@ -43,6 +43,9 @@ pub struct TrackLayers {
     pub counts: Vec<u32>,
     /// El mayor número de capas de una región.
     pub max: u32,
+    /// La cuenta de cada hito de la pista (cambio `capas-por-pliegue`): lo que se pinta con la
+    /// barra. Vacío hasta que el trabajo de fondo ([`crate::layers_job`]) los calcula.
+    pub steps: crate::layer_steps::LayerSteps,
 }
 
 /// Para cada triángulo de la figura: `(posición contando desde la k más baja, capas de su región)`.
@@ -156,7 +159,7 @@ pub fn track_layers(track: &FoldTrack, pose: &TrackPose, mesh: &FigureMesh) -> T
             })
             .unzip()
     };
-    TrackLayers { per_triangle, counts, max }
+    TrackLayers { per_triangle, counts, max, steps: Default::default() }
 }
 
 #[cfg(test)]
@@ -581,7 +584,7 @@ mod measure_layer_work {
                     &mut b,
                     &normals,
                     &lut,
-                    &l.counts,
+                    Some(&l.steps),
                     f64::from(i) / f64::from(n),
                 );
             }

@@ -42,15 +42,15 @@ Etiquetas: [P] puro, [I] integración con patrón real, [S] sistema ECS, [M] man
 
 ## Lote 3: pintar con los escalones (`client`)
 
-- [ ] 3.1 ROJO [P] en `layer_shading.rs`: `la_densidad_entre_hitos_usa_la_cuenta_del_hito_anterior`, `la_densidad_sin_escalones_es_una_capa`; quitar `shown_layers_is_exact_at_the_ends_and_a_ramp_in_between` (garantizaba la rampa que se elimina) y adaptar `each_region_takes_its_tone_from_its_real_layer_count` y `a_new_base_color_changes_only_the_colors` a la firma nueva.
-- [ ] 3.2 VERDE: `density_colors_into(.., steps: Option<&LayerSteps>, bar)`; eliminar `shown_layers`; reescribir la doc del módulo («Qué es exacto…»: exacto en cada estado plano; cambia al completarse cada pliegue).
-- [ ] 3.3 ROJO [P] en `appearance.rs`: `capas_por_color_con_el_papel_plano_es_una_capa`, `capas_por_color_mezcla_los_dos_colores_en_la_ventana`, `capas_por_color_fuera_de_la_ventana_es_el_color_de_la_leyenda`, `la_explicacion_de_la_densidad_no_dice_aproximacion`.
-- [ ] 3.4 VERDE: `paper_side_colors_into` con `Option<(&LayerSteps, StepBlend)>` y la mezcla en sRGB lineal; textos de `ViewMode::explanation` para «Densidad de capas» (y «Número de capas por color» si hace falta decir lo mismo).
-- [ ] 3.5 ROJO [S] en `appearance_render.rs`: reescribir `layer_density_paints_the_track_paper_in_motion_and_a_new_color_only_recolors` con escalones (barra en 0,5 → cuenta del hito anterior; en el hito → la suya); nuevos `capas_por_color_se_recolorea_al_mover_la_barra` y `la_leyenda_publica_el_maximo_de_los_escalones`.
-- [ ] 3.6 VERDE: `sync_paper_appearance` con la `StepBlend` en la huella de repintado de los dos modos (sustituye a `paper_bar`), `layer_color_max = steps.max()`.
-- [ ] 3.7 ROJO [S] en `layers_job.rs`: `las_capas_estan_listas_solo_con_todos_los_hitos`, `cada_tarea_calcula_un_solo_hito`, `una_tarea_de_otra_huella_no_guarda_escalones`; adaptar los tests de hoy (`world_with` con Miura) a la secuencia.
-- [ ] 3.8 VERDE: `LayersJob` con la secuencia Final → Step(1..n) (design §4.5); `TrackLayers` gana `steps` (`track_layers.rs`).
-- [ ] 3.9 REFACTOR y cierre del lote 3.
+- [x] 3.1 ROJO [P] en `layer_shading.rs`: `la_densidad_entre_hitos_usa_la_cuenta_del_hito_anterior`, `la_densidad_sin_escalones_es_una_capa`; quitar `shown_layers_is_exact_at_the_ends_and_a_ramp_in_between` (garantizaba la rampa que se elimina) y adaptar `each_region_takes_its_tone_from_its_real_layer_count` y `a_new_base_color_changes_only_the_colors` a la firma nueva.
+- [x] 3.2 VERDE: `density_colors_into(.., steps: Option<&LayerSteps>, bar)`; eliminar `shown_layers`; reescribir la doc del módulo («Qué es exacto…»: exacto en cada estado plano; cambia al completarse cada pliegue).
+- [x] 3.3 ROJO [P] en `appearance.rs`: `capas_por_color_con_el_papel_plano_es_una_capa`, `capas_por_color_mezcla_los_dos_colores_en_la_ventana`, `capas_por_color_fuera_de_la_ventana_es_el_color_de_la_leyenda`, `la_explicacion_de_la_densidad_no_dice_aproximacion`.
+- [x] 3.4 VERDE: `paper_side_colors_into` con `Option<(&LayerSteps, StepBlend)>` y la mezcla en sRGB lineal; textos de `ViewMode::explanation` para «Densidad de capas» (y «Número de capas por color» si hace falta decir lo mismo).
+- [x] 3.5 ROJO [S] en `appearance_render.rs`: reescribir `layer_density_paints_the_track_paper_in_motion_and_a_new_color_only_recolors` con escalones (barra en 0,5 → cuenta del hito anterior; en el hito → la suya); nuevos `capas_por_color_se_recolorea_al_mover_la_barra` y `la_leyenda_publica_el_maximo_de_los_escalones`.
+- [x] 3.6 VERDE: `sync_paper_appearance` con la `StepBlend` en la huella de repintado de los dos modos (sustituye a `paper_bar`), `layer_color_max = steps.max()`.
+- [x] 3.7 ROJO [S] en `layers_job.rs`: `las_capas_estan_listas_solo_con_todos_los_hitos`, `cada_tarea_calcula_un_solo_hito`, `una_tarea_de_otra_huella_no_guarda_escalones`; adaptar los tests de hoy (`world_with` con Miura) a la secuencia.
+- [x] 3.8 VERDE: `LayersJob` con la secuencia Final → Step(1..n) (design §4.5); `TrackLayers` gana `steps` (`track_layers.rs`).
+- [x] 3.9 REFACTOR y cierre del lote 3.
 
 ## Lote 4: pistas parciales por etapas (`client`)
 

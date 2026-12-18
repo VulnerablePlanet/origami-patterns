@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use bevy::prelude::{Color, Resource, Vec3};
 use figure_protocol::FigureMesh;
 
+use crate::layer_steps::{LayerSteps, StepBlend};
 use crate::track_view::TrackPose;
 
 /// Color propuesto para el anverso (guía §4.1: paleta propuesta, no un estándar).
@@ -113,12 +114,14 @@ impl ViewMode {
             ViewMode::LayerColor => {
                 "Un color por cada número de capas de papel que hay en la región (hasta ocho \
                  colores distintos; con más, rangos). Es el mismo por el anverso y por el \
-                 reverso. Indica cuántas capas hay, no cuál está encima."
+                 reverso. Indica cuántas capas hay, no cuál está encima. Cada zona cambia de \
+                 color cuando se completa el pliegue que le añade capas."
             }
             ViewMode::LayerDensity => {
                 "Tono por número de capas de papel en cada región (más capas, más oscuro), con el \
-                 color que elijas. Indica cuántas capas hay, no cuál está encima. Exacto con el \
-                 papel plano y con la figura final; mientras se pliega es una aproximación."
+                 color que elijas. Indica cuántas capas hay, no cuál está encima. Es exacto en \
+                 cada estado plano y cada zona cambia al completarse el pliegue que le añade \
+                 capas."
             }
             ViewMode::LayerAlpha => {
                 "Gris que resulta de apilar n capas translúcidas sobre blanco. Indica cuántas \
@@ -493,29 +496,47 @@ pub struct SideBuffers {
 /// (posiciones y normales por vértice, tres seguidos por triángulo). El devanado de cada triángulo
 /// es el de la cara del patrón (antihorario visto desde el anverso), así que no hay `flipped`.
 ///
-/// `layers`: la capa de cada triángulo (en el orden de la malla) y el máximo real, para el modo
-/// «Capas por color»; sin él (o con un triángulo de más) esa cara sale en gris neutro.
+/// `steps`: los escalones de capas de la pista y la mezcla de la barra, para el modo «Número de
+/// capas por color»; sin ellos (o con un triángulo de más) esa cara sale en gris neutro.
 pub fn paper_side_buffers(
     positions: &[[f32; 3]],
     normals: &[[f32; 3]],
     app: &RenderAppearance,
     mode: ViewMode,
-    layers: Option<(&[u32], u32)>,
+    steps: Option<(&LayerSteps, StepBlend)>,
 ) -> SideBuffers {
     let mut out = SideBuffers::default();
-    paper_side_colors_into(
-        &mut out.colors_toward,
-        &mut out.colors_away,
-        normals,
-        app,
-        mode,
-        layers,
-    );
+    paper_side_colors_into(&mut out.colors_toward, &mut out.colors_away, normals, app, mode, steps);
     let n = out.colors_toward.len();
     out.positions = positions[..n.min(positions.len())].to_vec();
     out.normals = normals[..n.min(normals.len())].to_vec();
     out.indices = (0..n as u32).collect();
     out
+}
+
+/// El color de «Número de capas por color» del triángulo `tri` con la mezcla `blend`: el de la
+/// leyenda de la cuenta del escalón de partida y, dentro de la ventana, su mezcla con el del
+/// escalón de llegada en sRGB lineal. Igual por los dos lados.
+fn step_pair_colors(steps: &LayerSteps, blend: StepBlend, tri: usize) -> [[f32; 4]; 2] {
+    let (from, to, weight) = steps.pair(tri, blend);
+    let max = steps.max();
+    let a = vertex_color(layer_color(from, max), 1.0);
+    let color = if weight <= 0.0 || from == to {
+        a
+    } else {
+        let b = vertex_color(layer_color(to, max), 1.0);
+        if weight >= 1.0 {
+            b
+        } else {
+            [
+                a[0] + (b[0] - a[0]) * weight,
+                a[1] + (b[1] - a[1]) * weight,
+                a[2] + (b[2] - a[2]) * weight,
+                1.0,
+            ]
+        }
+    };
+    [color, color]
 }
 
 /// Solo los COLORES de [`paper_side_buffers`], escritos en `toward` y `away` (se vacían y se
@@ -528,7 +549,7 @@ pub fn paper_side_colors_into(
     normals: &[[f32; 3]],
     app: &RenderAppearance,
     mode: ViewMode,
-    layers: Option<(&[u32], u32)>,
+    steps: Option<(&LayerSteps, StepBlend)>,
 ) {
     toward.clear();
     away.clear();
@@ -537,12 +558,13 @@ pub fn paper_side_colors_into(
     let lut = density_lut(app, mode);
     for (tri, n) in normals.chunks_exact(3).enumerate() {
         let normal = Vec3::from(n[0]);
-        let (layer, max) = match layers {
-            Some((per_triangle, max)) => (per_triangle.get(tri).copied().unwrap_or(0), max),
-            None => (if mode == ViewMode::LayerColor { 0 } else { 1 }, 1),
+        let [color_toward, color_away] = match (mode, steps) {
+            (ViewMode::LayerColor, Some((steps, blend))) => step_pair_colors(steps, blend, tri),
+            _ => {
+                let layer = if mode == ViewMode::LayerColor { 0 } else { 1 };
+                colors_of(app, lut.as_ref(), mode, normal, false, layer, 1)
+            }
         };
-        let [color_toward, color_away] =
-            colors_of(app, lut.as_ref(), mode, normal, false, layer, max);
         for _ in 0..3 {
             toward.push(color_toward);
             away.push(color_away);
@@ -1177,13 +1199,90 @@ mod tests {
 
         let pos = vec![[0.0; 3]; 6];
         let normals = vec![Vec3::Y.to_array(); 6];
-        let layers = [2_u32, 4];
-        let b = paper_side_buffers(&pos, &normals, &app, ViewMode::LayerColor, Some((&layers, 4)));
+        let steps =
+            LayerSteps::new(vec![crate::layer_steps::LayerStep { u: 1.0, counts: vec![2, 4] }]);
+        let b = paper_side_buffers(
+            &pos,
+            &normals,
+            &app,
+            ViewMode::LayerColor,
+            Some((&steps, steps.blend(1.0))),
+        );
         assert_eq!(b.colors_toward[0], lin(layer_color(2, 4)));
         assert_eq!(b.colors_toward[3], lin(layer_color(4, 4)));
         assert_eq!(b.colors_toward[0], b.colors_away[0]);
         let none = paper_side_buffers(&pos, &normals, &app, ViewMode::LayerColor, None);
         assert_eq!(none.colors_toward[0], lin(UNKNOWN_LAYER_COLOR), "sin dato: gris, no una capa");
+    }
+
+    fn escalones_1_4() -> LayerSteps {
+        LayerSteps::new(vec![
+            crate::layer_steps::LayerStep { u: 0.0, counts: vec![1] },
+            crate::layer_steps::LayerStep { u: 1.0, counts: vec![4] },
+        ])
+    }
+
+    fn color_con_la_barra_en(steps: &LayerSteps, bar: f64) -> [f32; 4] {
+        let app = RenderAppearance::default();
+        let (mut t, mut a) = (Vec::new(), Vec::new());
+        let normals = vec![Vec3::Y.to_array(); 3];
+        paper_side_colors_into(
+            &mut t,
+            &mut a,
+            &normals,
+            &app,
+            ViewMode::LayerColor,
+            Some((steps, steps.blend(bar))),
+        );
+        assert_eq!(t[0], a[0], "igual por los dos lados");
+        t[0]
+    }
+
+    /// GARANTIZA: con el papel plano «Número de capas por color» enseña el color de 1 capa, no los
+    /// de la figura terminada.
+    #[test]
+    fn capas_por_color_con_el_papel_plano_es_una_capa() {
+        let s = escalones_1_4();
+        assert_eq!(color_con_la_barra_en(&s, 0.0), lin(layer_color(1, 4)));
+        assert_eq!(color_con_la_barra_en(&s, 0.3), lin(layer_color(1, 4)));
+    }
+
+    /// GARANTIZA: dentro de la ventana final del tramo el color es una mezcla de los dos de la
+    /// leyenda (en sRGB lineal) y al llegar al hito es exactamente el del hito.
+    #[test]
+    fn capas_por_color_mezcla_los_dos_colores_en_la_ventana() {
+        let s = escalones_1_4();
+        let (a, b) = (lin(layer_color(1, 4)), lin(layer_color(4, 4)));
+        let w = s.blend(0.95).alpha;
+        assert!(w > 0.0 && w < 1.0);
+        let c = color_con_la_barra_en(&s, 0.95);
+        for k in 0..3 {
+            let want = a[k] + (b[k] - a[k]) * w;
+            assert!((c[k] - want).abs() < 1e-6, "canal {k}");
+        }
+        assert_ne!(c, a);
+        assert_ne!(c, b);
+        assert_eq!(color_con_la_barra_en(&s, 1.0), b, "en el hito, el color exacto");
+    }
+
+    /// GARANTIZA: fuera de la ventana el color es EXACTAMENTE el de la leyenda del escalón.
+    #[test]
+    fn capas_por_color_fuera_de_la_ventana_es_el_color_de_la_leyenda() {
+        let s = escalones_1_4();
+        for bar in [0.1, 0.5, 0.84] {
+            assert_eq!(color_con_la_barra_en(&s, bar), lin(layer_color(1, 4)), "barra {bar}");
+        }
+    }
+
+    /// GARANTIZA: los textos de «Densidad de capas» y «Número de capas por color» ya no hablan de
+    /// aproximación: es exacto en cada estado plano.
+    #[test]
+    fn la_explicacion_de_la_densidad_no_dice_aproximacion() {
+        for mode in [ViewMode::LayerDensity, ViewMode::LayerColor] {
+            let text = mode.explanation();
+            assert!(!text.contains("aproxim"), "{mode:?}: {text}");
+            assert!(text.contains("pliegue"), "{mode:?}: {text}");
+        }
     }
 
     /// GARANTIZA: «Capas por color» está disponible con la pista al mando aunque la barra no esté
