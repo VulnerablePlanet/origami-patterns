@@ -495,12 +495,13 @@ mod measure_layer_work {
             let _ = figure_layer_ranks(&mesh);
             println!("figure_layer_ranks    {:8.2} ms", ms(t));
             let t = Instant::now();
-            let l = track_layers(&track, &pose, &mesh);
+            let mut l = track_layers(&track, &pose, &mesh);
             println!("track_layers (total)  {:8.2} ms  (max {} capas)", ms(t), l.max);
             // El coste de la cuenta de cada hito (cambio `capas-por-pliegue`): el máximo y el total.
             let (mut worst, mut total, mut skipped) = (0.0_f64, 0.0_f64, 0);
             let frames = crate::layer_steps::step_frames(&track);
-            for &(frame, _) in &frames {
+            let mut steps = Vec::with_capacity(frames.len());
+            for &(frame, u) in &frames {
                 let t = Instant::now();
                 let counts = crate::layer_steps::flat_frame_counts(
                     &track,
@@ -512,7 +513,10 @@ mod measure_layer_work {
                 worst = worst.max(took);
                 total += took;
                 skipped += usize::from(counts.is_none());
+                steps.push(counts.map(|counts| crate::layer_steps::LayerStep { u, counts }));
             }
+            // La densidad por fotograma de más abajo se mide con los escalones de verdad.
+            l.steps = crate::layer_steps::LayerSteps::from_optional(steps);
             println!(
                 "flat_frame_counts: {} hitos, maximo {worst:8.2} ms, total {total:8.2} ms, {skipped} sin pasar la guarda",
                 frames.len()
