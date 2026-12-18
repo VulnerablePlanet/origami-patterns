@@ -25,6 +25,7 @@ use crate::appearance::{
 use crate::editor_ui::EditorModeRes;
 use crate::final_figure::FinalFigureRes;
 use crate::layer_shading::{density_colors_into, DensityLut};
+use crate::layer_steps::{LayerSteps, StepBlend};
 use crate::track_systems::TrackCache;
 
 /// Marca de las dos entidades de lado del papel animado.
@@ -124,8 +125,9 @@ pub struct AppearanceStatus {
     /// Lo que se pintó en el papel: modo y ajustes, y (abajo) las posiciones y normales con que se
     /// pintó y los colores resultantes. Son búferes que se REUSAN: recolorear no reserva memoria.
     paper_key: Option<(ViewMode, RenderAppearance)>,
-    /// Bits de la barra con que se pintó la densidad (0 en los demás modos).
-    paper_bar: u64,
+    /// La mezcla de escalones con que se pintó el papel (`None` en los modos sin capas). Dentro
+    /// de un tramo fuera de la ventana no cambia: sin geometría nueva no se recolorea.
+    paper_blend: Option<StepBlend>,
     /// Tabla de color de la densidad y el color base con que se hizo.
     density_lut: Option<([u8; 3], DensityLut)>,
     paper_positions: Vec<[f32; 3]>,
@@ -241,13 +243,11 @@ pub fn sync_paper_appearance(
     // Los datos de capas de la pista, calculados bajo demanda una vez (`layers_job`, en
     // `TrackCache`): solo valen si la pista gobierna y la caché es del patrón de ahora.
     let track_ready = figure.drives && cache.hash == figure.current_hash && cache.layers_done;
-    // El NÚMERO de capas de la región de cada triángulo («Número de capas por color»): es el
-    // mismo por los dos lados del papel.
-    let layers = (mode == ViewMode::LayerColor && track_ready)
-        .then_some((cache.layers.counts.as_slice(), cache.layers.max));
+    // Los escalones de capas de la pista (la cuenta de cada hito) y la mezcla de la barra.
+    let steps = (matches!(mode, ViewMode::LayerColor | ViewMode::LayerDensity) && track_ready)
+        .then_some(&cache.layers.steps);
     let density = mode == ViewMode::LayerDensity;
-    let layer_max =
-        if density { track_ready.then_some(cache.layers.max) } else { layers.map(|(_, max)| max) };
+    let layer_max = steps.map(LayerSteps::max);
     if status.layer_color_max != layer_max {
         status.layer_color_max = layer_max;
     }
@@ -261,14 +261,13 @@ pub fn sync_paper_appearance(
     else {
         return;
     };
-    // La barra solo entra en la huella de la densidad (la política de fotogramas intermedios
-    // depende de ella). Sin copiar nada: solo se compara. Parado, esto es una comparación de
-    // memoria y ya.
-    let bar_bits = if density { figure.bar.to_bits() } else { 0 };
+    // La mezcla de escalones (no la barra) es lo que entra en la huella: parado, o dentro de un
+    // tramo fuera de la ventana, es una comparación de memoria y ya.
+    let blend = steps.map(|s| s.blend(figure.bar));
     let same_geometry = status.paper_key.is_some() && status.paper_positions == *positions;
     if same_geometry
         && status.paper_key.as_ref().is_some_and(|(m, a)| *m == mode && *a == *appearance)
-        && status.paper_bar == bar_bits
+        && status.paper_blend == blend
     {
         return;
     }
@@ -279,13 +278,12 @@ pub fn sync_paper_appearance(
         st.paper_normals.clone_from(normals);
     }
     if density {
-        let counts = if track_ready { cache.layers.counts.as_slice() } else { &[] };
         density_colors_into(
             &mut st.paper_colors_toward,
             &mut st.paper_colors_away,
             &st.paper_normals,
             density_lut(&mut st.density_lut, appearance.layer_base),
-            counts,
+            steps,
             figure.bar,
         );
     } else {
@@ -295,11 +293,11 @@ pub fn sync_paper_appearance(
             &st.paper_normals,
             &appearance,
             mode,
-            layers,
+            steps.zip(blend),
         );
     }
     st.paper_key = Some((mode, appearance.clone()));
-    st.paper_bar = bar_bits;
+    st.paper_blend = blend;
     for (handle, colors) in
         handles.paper.iter().zip([&st.paper_colors_toward, &st.paper_colors_away])
     {
@@ -497,10 +495,16 @@ mod tests {
         figure.drives = true;
         figure.current_hash = Some(7);
         figure.layers = LayerSupport::NeedsBarAtEnd; // a medias: sigue disponible
+        figure.bar = 1.0;
         world.insert_resource(figure);
         world.insert_resource(TrackCache {
             hash: Some(7),
-            layers: TrackLayers { per_triangle: vec![3], counts: vec![4], max: 4 },
+            layers: TrackLayers {
+                per_triangle: vec![3],
+                counts: vec![4],
+                max: 4,
+                steps: steps_1_2_4(),
+            },
             layers_done: true,
             ..Default::default()
         });
@@ -514,8 +518,8 @@ mod tests {
             Some(VertexAttributeValues::Float32x4(v)) => v.first().copied(),
             _ => None,
         };
-        // El color es el del NÚMERO de capas de la región (4), no el de la capa que ocupa (3), y
-        // es el mismo por los dos lados del papel.
+        // Con la barra en la figura, el color es el del NÚMERO de capas de la región (4), no el de
+        // la capa que ocupa (3), y es el mismo por los dos lados del papel.
         assert_eq!(color(&world, 0), Some(vertex_color(layer_color(4, 4), 1.0)));
         assert_eq!(color(&world, 1), color(&world, 0), "simétrico: igual por el reverso");
         assert_eq!(world.resource::<AppearanceStatus>().layer_color_max, Some(4));
@@ -578,8 +582,9 @@ mod tests {
     /// el color base RECOLOREA sin reescribir las posiciones (la geometría no se reconstruye).
     #[test]
     fn layer_density_paints_the_track_paper_in_motion_and_a_new_color_only_recolors() {
+        // Hitos en 0 / 0,4 / 1 con 1, 2 y 4 capas.
         use crate::appearance::LayerSupport;
-        use crate::layer_shading::{density_face_colors, shown_layers, DensityLut};
+        use crate::layer_shading::{density_face_colors, DensityLut};
         use crate::track_layers::TrackLayers;
         let mut world = World::new();
         let mut meshes = Assets::<Mesh>::default();
@@ -612,7 +617,12 @@ mod tests {
         world.insert_resource(figure);
         world.insert_resource(TrackCache {
             hash: Some(7),
-            layers: TrackLayers { per_triangle: vec![3], counts: vec![4], max: 4 },
+            layers: TrackLayers {
+                per_triangle: vec![3],
+                counts: vec![4],
+                max: 4,
+                steps: steps_1_2_4(),
+            },
             layers_done: true,
             ..Default::default()
         });
@@ -632,19 +642,19 @@ mod tests {
             Some(VertexAttributeValues::Float32x3(v)) => v.first().copied(),
             _ => None,
         };
-        let expected = |app: &RenderAppearance, bar: f64| {
-            density_face_colors(&DensityLut::new(app.layer_base), shown_layers(4, bar), Vec3::Y)[0]
+        let expected = |app: &RenderAppearance, layers: f32| {
+            density_face_colors(&DensityLut::new(app.layer_base), layers, Vec3::Y)[0]
         };
 
         world.run_system_once(sync_paper_appearance).unwrap();
         let app = world.resource::<RenderAppearance>().clone();
-        assert_eq!(first_color(&world), Some(expected(&app, 0.5)), "a medias: 2,5 capas");
+        assert_eq!(first_color(&world), Some(expected(&app, 2.0)), "a medias: la cuenta del hito");
         assert_eq!(world.resource::<AppearanceStatus>().layer_color_max, Some(4));
 
         // Mover la barra recolorea (aunque las posiciones fueran las mismas).
         world.resource_mut::<FinalFigureRes>().bar = 0.0;
         world.run_system_once(sync_paper_appearance).unwrap();
-        assert_eq!(first_color(&world), Some(expected(&app, 0.0)), "barra en 0: 1 capa");
+        assert_eq!(first_color(&world), Some(expected(&app, 1.0)), "barra en 0: 1 capa");
 
         // Otro color base: cambian los colores y NO se reescriben las posiciones.
         world.resource_mut::<FinalFigureRes>().bar = 1.0;
@@ -660,7 +670,7 @@ mod tests {
         world.resource_mut::<RenderAppearance>().layer_base = [0xD0, 0x30, 0x30];
         world.run_system_once(sync_paper_appearance).unwrap();
         let app = world.resource::<RenderAppearance>().clone();
-        assert_eq!(first_color(&world), Some(expected(&app, 1.0)));
+        assert_eq!(first_color(&world), Some(expected(&app, 4.0)));
         assert_ne!(first_color(&world), before, "el color cambió");
         assert_eq!(first_position(&world), Some([9.0, 9.0, 9.0]), "la geometría no se toca");
 
@@ -668,6 +678,105 @@ mod tests {
         world.resource_mut::<FinalFigureRes>().displayed = true;
         world.run_system_once(sync_paper_appearance).unwrap();
         assert_eq!(world.resource::<AppearanceStatus>().layer_color_max, None);
+    }
+
+    /// Los escalones de las pruebas: hitos en 0 / 0,4 / 1 con 1, 2 y 4 capas (un triángulo).
+    fn steps_1_2_4() -> crate::layer_steps::LayerSteps {
+        use crate::layer_steps::{LayerStep, LayerSteps};
+        LayerSteps::new(vec![
+            LayerStep { u: 0.0, counts: vec![1] },
+            LayerStep { u: 0.4, counts: vec![2] },
+            LayerStep { u: 1.0, counts: vec![4] },
+        ])
+    }
+
+    /// Un mundo con un triángulo de papel, la pista al mando y los escalones dados.
+    fn paper_world(
+        mode: ViewMode,
+        bar: f64,
+        steps: crate::layer_steps::LayerSteps,
+        max: u32,
+    ) -> (World, [Handle<Mesh>; 2]) {
+        use crate::appearance::LayerSupport;
+        use crate::track_layers::TrackLayers;
+        use crate::track_systems::TrackCache;
+        let mut world = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let mut paper_mesh = empty_mesh();
+        paper_mesh.insert_attribute(
+            Mesh::ATTRIBUTE_POSITION,
+            vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]],
+        );
+        paper_mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, vec![[0.0, 1.0, 0.0]; 3]);
+        let paper = PaperMesh(meshes.add(paper_mesh));
+        let handles = AppearanceMeshes {
+            paper: [meshes.add(empty_mesh()), meshes.add(empty_mesh())],
+            figure: [meshes.add(empty_mesh()), meshes.add(empty_mesh())],
+        };
+        let sides = handles.paper.clone();
+        world.insert_resource(meshes);
+        world.insert_resource(paper);
+        world.insert_resource(handles);
+        world.insert_resource(AppearanceStatus::default());
+        world.insert_resource(crate::editor_ui::EditorModeRes(false));
+        world.insert_resource(RenderAppearance { mode, ..RenderAppearance::default() });
+        let mut figure = FinalFigureRes::default();
+        figure.drives = true;
+        figure.current_hash = Some(7);
+        figure.layers = LayerSupport::NeedsBarAtEnd;
+        figure.bar = bar;
+        world.insert_resource(figure);
+        world.insert_resource(TrackCache {
+            hash: Some(7),
+            layers: TrackLayers { per_triangle: vec![1], counts: vec![4], max, steps },
+            layers_done: true,
+            ..Default::default()
+        });
+        (world, sides)
+    }
+
+    fn first_side_color(world: &World, side: &Handle<Mesh>) -> Option<[f32; 4]> {
+        match world
+            .resource::<Assets<Mesh>>()
+            .get(side)
+            .and_then(|m| m.attribute(Mesh::ATTRIBUTE_COLOR))
+        {
+            Some(VertexAttributeValues::Float32x4(v)) => v.first().copied(),
+            _ => None,
+        }
+    }
+
+    /// GARANTIZA, con el sistema real: «Número de capas por color» sigue la barra por escalones
+    /// (la cuenta del hito anterior entre hitos, la del hito en él) y recolorea al moverla.
+    #[test]
+    fn capas_por_color_se_recolorea_al_mover_la_barra() {
+        use crate::appearance::{layer_color, vertex_color};
+        let (mut world, sides) = paper_world(ViewMode::LayerColor, 0.0, steps_1_2_4(), 4);
+        for (bar, layers) in [(0.0, 1), (0.2, 1), (0.5, 2), (0.4, 2), (1.0, 4), (0.2, 1)] {
+            world.resource_mut::<FinalFigureRes>().bar = bar;
+            world.run_system_once(sync_paper_appearance).unwrap();
+            assert_eq!(
+                first_side_color(&world, &sides[0]),
+                Some(vertex_color(layer_color(layers, 4), 1.0)),
+                "barra {bar}"
+            );
+        }
+    }
+
+    /// GARANTIZA, con el sistema real: la leyenda publica el máximo de los ESCALONES (no el de la
+    /// figura) en los dos modos de capas.
+    #[test]
+    fn la_leyenda_publica_el_maximo_de_los_escalones() {
+        use crate::layer_steps::{LayerStep, LayerSteps};
+        for mode in [ViewMode::LayerColor, ViewMode::LayerDensity] {
+            let steps = LayerSteps::new(vec![
+                LayerStep { u: 0.0, counts: vec![1] },
+                LayerStep { u: 1.0, counts: vec![5] },
+            ]);
+            let (mut world, _) = paper_world(mode, 0.5, steps, 4);
+            world.run_system_once(sync_paper_appearance).unwrap();
+            assert_eq!(world.resource::<AppearanceStatus>().layer_color_max, Some(5), "{mode:?}");
+        }
     }
 
     /// GARANTIZA, con el sistema real: la opacidad llega al material del papel natural y a los dos

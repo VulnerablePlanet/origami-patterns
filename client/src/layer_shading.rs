@@ -11,19 +11,18 @@
 //! saturados: el croma crece con las capas desde un cuarto hasta el del color elegido (con un
 //! tope) y se recorta por tono hasta caber en sRGB, sin cambiar el tono.
 //!
-//! # Qué es exacto y qué es aproximado (política de los fotogramas intermedios)
+//! # Qué es exacto (política por escalones, cambio `capas-por-pliegue`)
 //!
-//! * EXACTO — papel plano (barra al 0 %): todo es 1 capa. Figura final (barra al 100 %): la cuenta
-//!   real por celda del overlay de la figura certificada (`FigureMesh`), que se pinta aparte.
-//! * APROXIMADO (ilustrativo, NO es un cálculo geométrico) — todo lo que hay entre medias: el motor
-//!   solo certifica el apilado en los estados planos; en un fotograma intermedio no hay cuenta
-//!   exacta. Se enseña [`shown_layers`]: de 1 a la cuenta FINAL de la zona, linealmente con la
-//!   barra. Se usa la cuenta del destino (la de la figura final), no una inventada: una zona que
-//!   acabará con 4 capas oscurece hacia el tono de 4 mientras la barra avanza.
+//! Todo lo que se pinta es una cuenta REAL: la del estado plano certificado de cada hito de la
+//! pista ([`crate::layer_steps`]). Entre dos hitos se ve la cuenta del hito ANTERIOR (el pliegue
+//! en curso todavía no ha puesto sus capas) y cada zona cambia al completarse el pliegue que le
+//! añade capas, en una ventana corta al final del tramo. Papel plano (barra al 0 %): 1 capa;
+//! figura final (barra al 100 %): la cuenta real de la figura certificada. Sin escalones, 1 capa.
 
 use bevy::prelude::Vec3;
 
 use crate::appearance::{lambert, light_direction, AMBIENT, DIFFUSE};
+use crate::layer_steps::LayerSteps;
 
 /// Niveles de la paleta: 1, 2, 3, 4 y «5 o más» capas.
 pub const LEVELS: usize = 5;
@@ -163,15 +162,6 @@ impl DensityLut {
     }
 }
 
-/// Capas que se enseñan en una zona que acabará con `final_count` capas, con la barra en `bar`
-/// (`0` = papel plano, `1` = figura final): `1 + (final − 1)·bar`. EXACTA en los extremos (1 y la
-/// cuenta final); entre medias es una APROXIMACIÓN visual, no un cálculo geométrico. Una cuenta
-/// de 0 (sin dato) cuenta como 1, y una barra no finita como 0.
-pub fn shown_layers(final_count: u32, bar: f64) -> f32 {
-    let bar = if bar.is_finite() { bar.clamp(0.0, 1.0) as f32 } else { 0.0 };
-    1.0 + (final_count.max(1) - 1) as f32 * bar
-}
-
 /// Factor de relieve de una cara con la normal dada, en `[1 − RELIEF, 1]`: 1 de cara a la luz.
 pub fn relief(normal: Vec3) -> f32 {
     1.0 - RELIEF * (1.0 - lambert(normal, light_direction(), AMBIENT, DIFFUSE))
@@ -188,22 +178,26 @@ pub fn density_face_colors(lut: &DensityLut, layers: f32, normal: Vec3) -> [[f32
 }
 
 /// Colores del papel de la pista con la barra en `bar`: un color por vértice (tres por triángulo,
-/// en el orden de `normals`) y por lado. `counts` es la cuenta FINAL de capas de cada triángulo;
-/// un triángulo sin dato cuenta como 1. Reusa la capacidad de `toward` y `away`.
+/// en el orden de `normals`) y por lado. `steps` son las cuentas de cada hito de la pista; sin
+/// ellos (o con un triángulo sin dato) cuenta 1 capa. Reusa la capacidad de `toward` y `away`.
 pub fn density_colors_into(
     toward: &mut Vec<[f32; 4]>,
     away: &mut Vec<[f32; 4]>,
     normals: &[[f32; 3]],
     lut: &DensityLut,
-    counts: &[u32],
+    steps: Option<&LayerSteps>,
     bar: f64,
 ) {
     toward.clear();
     away.clear();
     toward.reserve(normals.len());
     away.reserve(normals.len());
+    let blend = steps.map(|s| s.blend(bar));
     for (tri, n) in normals.chunks_exact(3).enumerate() {
-        let layers = shown_layers(counts.get(tri).copied().unwrap_or(1), bar);
+        let layers = match (steps, blend) {
+            (Some(s), Some(b)) => s.shown(tri, b),
+            _ => 1.0,
+        };
         let [t, a] = density_face_colors(lut, layers, Vec3::from(n[0]));
         for _ in 0..3 {
             toward.push(t);
@@ -335,25 +329,47 @@ mod tests {
         assert!(luma(lut.color(2.5)) > luma(lut.color(3.0)));
     }
 
-    /// GARANTIZA (política de fotogramas intermedios): con la barra en 0 todo es 1 capa, sea cual
-    /// sea la cuenta final; con la barra en 1 es la cuenta real; entre medias sube sin saltos y
-    /// monótona. Sin dato o con una barra no finita, no inventa capas.
+    /// Escalones de un triángulo en las `u` dadas con las cuentas dadas.
+    fn steps_of(us: &[f64], counts: &[u32]) -> LayerSteps {
+        LayerSteps::new(
+            us.iter()
+                .zip(counts)
+                .map(|(&u, &c)| crate::layer_steps::LayerStep { u, counts: vec![c] })
+                .collect(),
+        )
+    }
+
+    /// GARANTIZA: entre dos hitos la densidad pinta la cuenta del hito ANTERIOR (no una rampa hacia
+    /// la final) y en el hito, la suya.
     #[test]
-    fn shown_layers_is_exact_at_the_ends_and_a_ramp_in_between() {
-        for n in [1_u32, 2, 3, 4, 5, 9] {
-            assert_eq!(shown_layers(n, 0.0), 1.0, "papel plano: 1 capa");
-            assert_eq!(shown_layers(n, 1.0), n as f32, "figura final: la cuenta real");
-            let mut last = 0.0;
-            for i in 0..=20 {
-                let v = shown_layers(n, f64::from(i) / 20.0);
-                assert!(v >= last && (1.0..=n as f32).contains(&v), "n={n} i={i}: {v}");
-                last = v;
-            }
+    fn la_densidad_entre_hitos_usa_la_cuenta_del_hito_anterior() {
+        let lut = DensityLut::new(DEFAULT_BASE);
+        let steps = steps_of(&[0.0, 0.4, 1.0], &[1, 2, 4]);
+        let normals = vec![light_direction().to_array(); 3];
+        let (mut t, mut a) = (Vec::new(), Vec::new());
+        let color = |bar: f64, t: &mut Vec<[f32; 4]>, a: &mut Vec<[f32; 4]>| {
+            density_colors_into(t, a, &normals, &lut, Some(&steps), bar);
+            t[0]
+        };
+        let expected = |layers: f32| density_face_colors(&lut, layers, light_direction())[0];
+        assert_eq!(color(0.6, &mut t, &mut a), expected(2.0), "tramo 2: se ve el hito de 2 capas");
+        assert_eq!(color(0.2, &mut t, &mut a), expected(1.0));
+        assert_eq!(color(0.4, &mut t, &mut a), expected(2.0), "en el hito, la suya");
+        assert_eq!(color(1.0, &mut t, &mut a), expected(4.0), "la figura final");
+        assert_eq!(color(0.0, &mut t, &mut a), expected(1.0), "papel plano");
+    }
+
+    /// GARANTIZA: sin escalones (sin datos de capas) todo es 1 capa, sea cual sea la barra.
+    #[test]
+    fn la_densidad_sin_escalones_es_una_capa() {
+        let lut = DensityLut::new(DEFAULT_BASE);
+        let normals = vec![light_direction().to_array(); 6];
+        let (mut t, mut a) = (Vec::new(), Vec::new());
+        let one = density_face_colors(&lut, 1.0, light_direction())[0];
+        for bar in [0.0, 0.5, 1.0, f64::NAN] {
+            density_colors_into(&mut t, &mut a, &normals, &lut, None, bar);
+            assert!(t.iter().all(|c| *c == one), "barra {bar}");
         }
-        assert_eq!(shown_layers(3, 0.5), 2.0);
-        assert_eq!(shown_layers(0, 1.0), 1.0, "sin dato cuenta como 1");
-        assert_eq!(shown_layers(4, f64::NAN), 1.0);
-        assert_eq!(shown_layers(4, 7.0), 4.0, "barra fuera de rango se acota");
     }
 
     /// GARANTIZA: el relieve oscurece como mucho el 18 %, nada de cara a la luz y más cuanto más
@@ -378,7 +394,10 @@ mod tests {
         let counts = [1_u32, 2, 3, 4, 5, 6, 9];
         let normals = vec![light_direction().to_array(); 3 * counts.len()];
         let (mut toward, mut away) = (Vec::new(), Vec::new());
-        density_colors_into(&mut toward, &mut away, &normals, &lut, &counts, 1.0);
+        let fin = |c: &[u32]| {
+            LayerSteps::new(vec![crate::layer_steps::LayerStep { u: 1.0, counts: c.to_vec() }])
+        };
+        density_colors_into(&mut toward, &mut away, &normals, &lut, Some(&fin(&counts)), 1.0);
         assert_eq!((toward.len(), away.len()), (21, 21));
         let tone = |t: usize| toward[3 * t];
         for t in 0..4 {
@@ -393,17 +412,13 @@ mod tests {
         // El orden de los triángulos no importa: se invierte y cada cuenta conserva su tono.
         let rev: Vec<u32> = counts.iter().rev().copied().collect();
         let (mut t2, mut a2) = (Vec::new(), Vec::new());
-        density_colors_into(&mut t2, &mut a2, &normals, &lut, &rev, 1.0);
+        density_colors_into(&mut t2, &mut a2, &normals, &lut, Some(&fin(&rev)), 1.0);
         for (i, n) in counts.iter().enumerate() {
             let j = rev.iter().position(|m| m == n).unwrap();
             assert_eq!(t2[3 * j], toward[3 * i]);
         }
-        // Papel plano: todas 1 capa, aunque cada una acabe con una cuenta distinta.
-        density_colors_into(&mut t2, &mut a2, &normals, &lut, &counts, 0.0);
-        assert!(t2.iter().all(|c| *c == t2[0]), "barra en 0: todo 1 capa");
-        assert_eq!(t2[0], toward[0], "y es el tono de 1 capa");
         // Una cuenta que falta cuenta como 1 capa.
-        density_colors_into(&mut t2, &mut a2, &normals, &lut, &[], 1.0);
+        density_colors_into(&mut t2, &mut a2, &normals, &lut, Some(&fin(&[])), 1.0);
         assert_eq!(t2[0], toward[0]);
     }
 
@@ -426,9 +441,25 @@ mod tests {
     fn a_new_base_color_changes_only_the_colors() {
         let normals = vec![Vec3::Y.to_array(); 12];
         let (mut t, mut a) = (Vec::new(), Vec::new());
-        density_colors_into(&mut t, &mut a, &normals, &DensityLut::new(BASES[0].1), &[2; 4], 1.0);
+        let two =
+            LayerSteps::new(vec![crate::layer_steps::LayerStep { u: 1.0, counts: vec![2; 4] }]);
+        density_colors_into(
+            &mut t,
+            &mut a,
+            &normals,
+            &DensityLut::new(BASES[0].1),
+            Some(&two),
+            1.0,
+        );
         let (before, ptr) = (t.clone(), t.as_ptr());
-        density_colors_into(&mut t, &mut a, &normals, &DensityLut::new(BASES[1].1), &[2; 4], 1.0);
+        density_colors_into(
+            &mut t,
+            &mut a,
+            &normals,
+            &DensityLut::new(BASES[1].1),
+            Some(&two),
+            1.0,
+        );
         assert_eq!(t.len(), before.len());
         assert_ne!(t, before, "otro color");
         assert_eq!(t.as_ptr(), ptr, "mismo búfer");

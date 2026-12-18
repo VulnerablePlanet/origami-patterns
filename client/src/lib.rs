@@ -66,6 +66,7 @@ pub mod keyboard;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod launch_args;
 pub mod layer_shading;
+pub mod layer_steps;
 pub mod layers_job;
 pub mod legacy_autosave;
 #[cfg(not(target_arch = "wasm32"))]
