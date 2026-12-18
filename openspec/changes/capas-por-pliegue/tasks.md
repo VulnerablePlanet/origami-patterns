@@ -10,7 +10,7 @@ Etiquetas: [P] puro, [I] integración con patrón real, [S] sistema ECS, [M] man
 
 ## Lote 1: la política por escalones, pura (`client/src/layer_steps.rs`, nuevo)
 
-- [ ] 1.1 ROJO [P] en `layer_steps.rs` (módulo nuevo, registrado en `lib.rs`, con los tipos de design §4.1 y cuerpos `todo!()`):
+- [x] 1.1 ROJO [P] en `layer_steps.rs` (módulo nuevo, registrado en `lib.rs`, con los tipos de design §4.1 y cuerpos `todo!()`):
   - `entre_hitos_se_ve_la_cuenta_del_hito_anterior` (hitos en 0 / 0,4 / 1 con 1, 2, 4 capas; barra en 0,6 → 2);
   - `en_el_hito_se_ve_su_cuenta_exacta` (barra en 0,4 → 2; en 1 → 4; en 0 → 1);
   - `la_cuenta_final_no_se_adelanta` (barrido de 0 a `1 − STEP_FADE·0,6`: nunca más de 2);
@@ -20,8 +20,8 @@ Etiquetas: [P] puro, [I] integración con patrón real, [S] sistema ECS, [M] man
   - `es_funcion_pura_de_la_barra` (hacia atrás y hacia delante, bit a bit);
   - `una_sola_etapa_no_tine_hasta_la_ventana_final` (escalones `[1…]` en 0 y finales en 1; barra en 0,8 → 1 capa);
   - `pair_da_las_dos_cuentas_y_el_peso` y `max_es_el_mayor_de_todos_los_escalones`.
-- [ ] 1.2 VERDE: `blend_at` (smoothstep en la ventana `STEP_FADE` al final del tramo), `LayerSteps::{new, blend, shown, pair, max}`.
-- [ ] 1.3 REFACTOR y cierre del lote 1.
+- [x] 1.2 VERDE: `blend_at` (smoothstep en la ventana `STEP_FADE` al final del tramo), `LayerSteps::{new, blend, shown, pair, max}`.
+- [x] 1.3 REFACTOR y cierre del lote 1.
 
 ## Lote 2: la cuenta exacta de cada hito (`client/src/layer_steps.rs`)
 
