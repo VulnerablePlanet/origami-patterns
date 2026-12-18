@@ -325,7 +325,7 @@ define en estos jobs (D1: la IA no aparece).
    shell --shell powershell` (Windows PowerShell 5.1; `pwsh` no está instalado).
 4. En `C:\GitLab-Runner\config.toml`: `concurrent = 1` y `builds_dir = "C:/gr/b"`
    (ruta corta: `target/` de Bevy roza `MAX_PATH`).
-5. `gitlab-runner.exe install --user ".\sergi" --password …` y `gitlab-runner.exe
+5. `gitlab-runner.exe install --user ".\<usuario>" --password …` y `gitlab-runner.exe
    start`: corre como el usuario para ver `rustup`, `~/.cargo/bin` y las Build Tools
    de MSVC (como `LocalSystem` no las vería).
 6. Settings → Repository → *Protected tags*: `v*`, crear solo Maintainers.

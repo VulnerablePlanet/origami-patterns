@@ -40,7 +40,7 @@ fn fold_file(path: PathBuf) -> Option<CreasePattern> {
 fn corpus_dir() -> PathBuf {
     std::env::var_os("ORIGAMI_FOLD_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\sergi\OneDrive\Pictures\origami\fold-255c3e0"))
+        .unwrap_or_else(|| PathBuf::from("ORIGAMI_FOLD_DIR-sin-definir"))
 }
 
 /// Un segmento del papel: sus dos extremos.

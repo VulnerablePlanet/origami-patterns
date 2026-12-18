@@ -2368,8 +2368,8 @@ mod tests {
     #[ignore = "medida local: lee el FOLD de la grulla del usuario (CRANE_FOLD)"]
     fn crane_through_the_app_path() {
         pool();
-        let path = std::env::var("CRANE_FOLD")
-            .unwrap_or_else(|_| r"C:\Users\sergi\Downloads\crane.fold".to_string());
+        let path =
+            std::env::var("CRANE_FOLD").unwrap_or_else(|_| "CRANE_FOLD-sin-definir".to_string());
         let Ok(json) = std::fs::read_to_string(&path) else {
             eprintln!("sin {path}: se salta la medida");
             return;
@@ -2459,8 +2459,8 @@ mod tests {
     #[ignore = "medida local de minutos: lee el FOLD de la grulla del usuario (CRANE_FOLD)"]
     fn crane_track_per_stage_motion() {
         pool();
-        let path = std::env::var("CRANE_FOLD")
-            .unwrap_or_else(|_| r"C:\Users\sergi\Downloads\crane.fold".to_string());
+        let path =
+            std::env::var("CRANE_FOLD").unwrap_or_else(|_| "CRANE_FOLD-sin-definir".to_string());
         let Ok(json) = std::fs::read_to_string(&path) else {
             eprintln!("sin {path}: se salta la medida");
             return;

@@ -1,9 +1,8 @@
 //! Exporta la figura final a OBJ para VERLA en cualquier visor 3D (Blender, MeshLab, el
 //! visor 3D de Windows): cambio `estado-plano-con-capas`, F2-B.
 //!
-//! Es un test `#[ignore]` de uso LOCAL: lee los FOLD del usuario de `ORIGAMI_FOLD_DIR` (por
-//! defecto `...\Pictures\origami\fold-255c3e0`) y escribe en `ORIGAMI_OBJ_DIR` (por defecto
-//! `...\Pictures\origami\figuras`), FUERA del repositorio. Los OBJ del usuario no entran al
+//! Es un test `#[ignore]` de uso LOCAL: lee los FOLD del usuario de `ORIGAMI_FOLD_DIR` y
+//! escribe en `ORIGAMI_OBJ_DIR` (las dos obligatorias, sin valor por defecto), FUERA del repositorio. Los OBJ del usuario no entran al
 //! repo (decisión #2347-1); el test se niega a escribir dentro del árbol del repositorio.
 //!
 //! # Qué archivos salen (por patrón: `bookman`, `genericman16`, `waterbomb5`)
@@ -28,8 +27,6 @@ use engine::flat_layers::job::{solve_flat_layers, FlatLayers, LayerParams};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-const DEFAULT_FOLD_DIR: &str = r"C:\Users\sergi\OneDrive\Pictures\origami\fold-255c3e0";
-const DEFAULT_OBJ_DIR: &str = r"C:\Users\sergi\OneDrive\Pictures\origami\figuras";
 /// Exageración vertical de la variante `_z20`.
 const Z_EXAGGERATION: f64 = 20.0;
 
@@ -111,12 +108,9 @@ fn el_texto_obj_lleva_un_v_por_nodo_y_un_f_por_triangulo_con_la_z_escalada() {
 #[test]
 #[ignore = "uso local: escribe OBJ FUERA del repo (ORIGAMI_OBJ_DIR) a partir de ORIGAMI_FOLD_DIR"]
 fn exportar_figuras_finales_a_obj() {
-    let fold_dir = std::env::var_os("ORIGAMI_FOLD_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_FOLD_DIR));
-    let obj_dir = std::env::var_os("ORIGAMI_OBJ_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(DEFAULT_OBJ_DIR));
+    let dir =
+        |var: &str| PathBuf::from(std::env::var_os(var).unwrap_or_else(|| panic!("define {var}")));
+    let (fold_dir, obj_dir) = (dir("ORIGAMI_FOLD_DIR"), dir("ORIGAMI_OBJ_DIR"));
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().expect("raiz del repo");
     assert!(!obj_dir.starts_with(repo), "los OBJ del usuario no entran al repositorio");
     std::fs::create_dir_all(&obj_dir).expect("crear la carpeta de figuras");

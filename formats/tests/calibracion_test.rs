@@ -89,7 +89,7 @@ fn corpus() -> Vec<(String, EditorDocument)> {
     }
     let crane = std::env::var_os("CRANE_FOLD")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\sergi\Downloads\crane.fold"));
+        .unwrap_or_else(|| PathBuf::from("CRANE_FOLD-sin-definir"));
     if let Some(b) = leer(&crane) {
         if let Some(d) = documento(&b, "crane.fold") {
             casos.push(("grulla".to_string(), d));
@@ -97,7 +97,7 @@ fn corpus() -> Vec<(String, EditorDocument)> {
     }
     let fold_dir = std::env::var_os("ORIGAMI_FOLD_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\sergi\OneDrive\Pictures\origami\fold-255c3e0"));
+        .unwrap_or_else(|| PathBuf::from("ORIGAMI_FOLD_DIR-sin-definir"));
     for n in ["bookman", "genericman16", "hutao"] {
         let nombre = format!("{n}.fold");
         if let Some(b) = leer(&fold_dir.join(&nombre)) {

@@ -1764,16 +1764,19 @@ mod tests {
         assert_eq!(d.odd_vertices, vec![(2.0, 3.0), (7.0, 7.0)]);
     }
 
-    /// Carpeta de los patrones reales de la comunidad (los baja el usuario; no
+    /// Lee un patron real de la comunidad de `ORIGAMI_IMG_DIR` (los baja el usuario; no
     /// estan en el repositorio, por eso los tests que los usan van `#[ignore]`:
     /// `cargo test -p formats real -- --ignored --nocapture`).
-    const CARPETA_REAL: &str = r"C:\Users\sergi\OneDrive\Pictures\origami";
+    fn lee_real(nombre: &str) -> Vec<u8> {
+        let dir = std::env::var_os("ORIGAMI_IMG_DIR").expect("define ORIGAMI_IMG_DIR");
+        std::fs::read(std::path::PathBuf::from(dir).join(nombre)).expect("el PNG real")
+    }
 
     /// Importa un PNG real y devuelve (v, c del patron PLANARIZADO —las cifras
     /// que da el editor—, cobertura, nudos de grado 2 en
     /// angulo del patron planarizado, avisos de Kawasaki, avisos de Maekawa).
     fn mide_real(nombre: &str) -> (usize, usize, f64, Vec<(f64, f64)>, usize, usize) {
-        let bytes = std::fs::read(format!("{CARPETA_REAL}/{nombre}")).expect("el PNG real");
+        let bytes = lee_real(nombre);
         let t0 = std::time::Instant::now();
         let out = parse_png(&bytes).expect("importa");
         println!("parse_png: {:?}", t0.elapsed());
@@ -1817,7 +1820,7 @@ mod tests {
     /// Antes: v=357, c=476, cobertura 0,966 y cuatro nudos que dejaban el patron
     /// plano en 3D. Depende del archivo del usuario: `#[ignore]`.
     #[test]
-    #[ignore = "usa el PNG real del Bookman en CARPETA_REAL"]
+    #[ignore = "usa el PNG real del Bookman en ORIGAMI_IMG_DIR"]
     fn real_el_bookman_entra_completo_y_sin_nudos_de_grado_2() {
         let (_, c, cobertura, atascados, kawasaki, maekawa) =
             mide_real("6a7217b012d08a4fd799b072_BookmanCreasePattern.png");
@@ -1864,10 +1867,9 @@ mod tests {
     /// falta 12): seis vertices de grado 3 que bloqueaban el plegado. Ahora
     /// ninguno. Depende del archivo del usuario: `#[ignore]`.
     #[test]
-    #[ignore = "usa el PNG real del hutao en CARPETA_REAL"]
+    #[ignore = "usa el PNG real del hutao en ORIGAMI_IMG_DIR"]
     fn real_el_hutao_no_tiene_vertices_que_bloqueen() {
-        let bytes = std::fs::read(format!("{CARPETA_REAL}/63f6f6353b61ea261d6bee40_hutao.png"))
-            .expect("el PNG real");
+        let bytes = lee_real("63f6f6353b61ea261d6bee40_hutao.png");
         let out = parse_png(&bytes).expect("importa");
         let imported = editor_core::import::document_from_crease_pattern_with(
             &out.cp,
@@ -1895,7 +1897,7 @@ mod tests {
     /// El GenericMan16 NO debe cambiar con las pendientes nuevas: v551, c650,
     /// cobertura 1,00.
     #[test]
-    #[ignore = "usa el PNG real del GenericMan16 en CARPETA_REAL"]
+    #[ignore = "usa el PNG real del GenericMan16 en ORIGAMI_IMG_DIR"]
     fn real_el_genericman16_no_cambia() {
         let (v, c, cobertura, _, kawasaki, _) =
             mide_real("6393e21bde2f38ae8719da00_GenericMan16.png");

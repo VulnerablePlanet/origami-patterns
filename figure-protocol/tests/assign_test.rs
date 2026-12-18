@@ -397,10 +397,9 @@ fn el_calculo_a_trozos_da_lo_mismo_que_de_una_vez() {
 
 /// Los FOLD del corpus local (nunca van al repo).
 fn local_fold(name: &str) -> Option<CreasePattern> {
-    let dir =
-        std::env::var_os("ORIGAMI_FOLD_DIR").map(std::path::PathBuf::from).unwrap_or_else(|| {
-            std::path::PathBuf::from(r"C:\Users\sergi\OneDrive\Pictures\origami\fold-255c3e0")
-        });
+    let dir = std::env::var_os("ORIGAMI_FOLD_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("ORIGAMI_FOLD_DIR-sin-definir"));
     let text = std::fs::read_to_string(dir.join(format!("{name}.fold"))).ok()?;
     formats::fold::from_fold(&text).ok().map(|f| f.cp)
 }

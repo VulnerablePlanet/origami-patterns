@@ -15,7 +15,7 @@ use std::path::PathBuf;
 fn load(name: &str) -> Option<CreasePattern> {
     let dir = std::env::var_os("ORIGAMI_FOLD_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\sergi\OneDrive\Pictures\origami\fold-255c3e0"));
+        .unwrap_or_else(|| PathBuf::from("ORIGAMI_FOLD_DIR-sin-definir"));
     let Ok(text) = std::fs::read_to_string(dir.join(format!("{name}.fold"))) else {
         eprintln!("SALTADO: no existe {name}.fold en {}", dir.display());
         return None;

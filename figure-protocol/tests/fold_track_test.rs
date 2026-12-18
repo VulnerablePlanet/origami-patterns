@@ -326,7 +326,7 @@ fn el_waterbomb_5_da_pista_completa() {
 #[ignore = "corpus local: lee los FOLD de ORIGAMI_FOLD_DIR"]
 fn genericman16_y_bookman_se_rinden_dentro_del_presupuesto() {
     let dir = std::env::var("ORIGAMI_FOLD_DIR")
-        .unwrap_or_else(|_| r"C:\Users\sergi\OneDrive\Pictures\origami\fold-255c3e0".to_string());
+        .unwrap_or_else(|_| "ORIGAMI_FOLD_DIR-sin-definir".to_string());
     for name in ["genericman16", "bookman"] {
         let Ok(text) = std::fs::read_to_string(format!("{dir}/{name}.fold")) else {
             eprintln!("SALTADO: no existe {name}.fold en {dir}");
