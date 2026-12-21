@@ -590,13 +590,13 @@ impl Plugin for ClientPlugin {
                         step_frame,
                         undo_redo,
                         editor_ui::editor_undo_redo.run_if(crate::read_only::editor_writable),
-                        cycle_candidates,
-                        select_predefined_shape,
+                        cycle_candidates.run_if(ai_enabled),
+                        select_predefined_shape.run_if(ai_enabled),
                     )
                         .chain(),
                     (
-                        request_inference,
-                        consume_inference_response,
+                        request_inference.run_if(ai_enabled),
+                        consume_inference_response.run_if(ai_enabled),
                         fold_animation_input,
                         // La rueda pliega (4.3) ANTES de `animate_fold`: si
                         // pausa la animación, el manual manda este mismo frame.
@@ -748,6 +748,19 @@ impl Plugin for ClientPlugin {
     }
 }
 
+/// ¿Corren los sistemas de la IA (generar, ciclar candidatos, formas
+/// predefinidas)? Ver [`crate::ui_panel::AI_ENABLED`].
+pub fn ai_enabled() -> bool {
+    crate::ui_panel::AI_ENABLED
+}
+
+/// Candidatos del arranque: el de fábrica (Miura 3×3) y, solo con la IA
+/// habilitada, los 24 del VAE. Con la IA oculta no se validan: nadie los vería.
+fn startup_candidates() -> CandidateSet {
+    let vae = if ai_enabled() { candidates::CANDIDATES_JSONL } else { "" };
+    CandidateSet::with_builtin(fold_model::MIURA_3X3_JSON, vae)
+}
+
 /// Carga y valida los candidatos (2.8), resuelve la trayectoria del activo y
 /// monta escena + cámara + luces. La validación local OBLIGATORIA de cada
 /// candidato ocurre aquí, UNA sola vez — nunca en el bucle de frames.
@@ -758,8 +771,7 @@ fn setup(
 ) {
     // Miura 3×3 como candidato 0 "de fábrica" + los 24 del VAE. TODOS pasan
     // por `validate_crease_pattern`; lo descartado solo se loguea.
-    let candidates =
-        CandidateSet::with_builtin(fold_model::MIURA_3X3_JSON, candidates::CANDIDATES_JSONL);
+    let candidates = startup_candidates();
     info!(
         "candidatos: {} validados, {} descartados ({} malformados, {} inválidos)",
         candidates.len(),
@@ -2794,6 +2806,15 @@ mod built_invalidation_tests {
         world.run_system_once(cycle_candidates).unwrap();
         world.run_system_once(physics_mode_toggle).unwrap();
         assert!(still_reusable(&world), "sin entrada no cambia el 3D");
+    }
+
+    /// GARANTIZA: con la IA oculta, el arranque solo valida el candidato de
+    /// fábrica (Miura 3×3) y no los 24 del VAE.
+    #[test]
+    fn al_arrancar_sin_ia_solo_se_valida_el_candidato_de_fabrica() {
+        assert_eq!(startup_candidates().len(), 1);
+        assert_eq!(startup_candidates().discarded_total(), 0);
+        assert!(!ai_enabled(), "los sistemas de la IA no corren");
     }
 
     /// GARANTIZA: las teclas 1/2 (presets) invalidan la copia.

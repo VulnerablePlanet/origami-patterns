@@ -240,16 +240,23 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
     ButtonSpec { label: "? Ayuda (?)", action: UiAction::ToggleHelp, surface: Surface::Ayuda },
 ];
 
-/// ¿Hay IA en este build? (endpoint de inferencia resuelto). Con `false`
-/// desaparecen el botón `Generate`, su entrada del palette y la línea `G` de
-/// la ayuda (spec `inference-availability`).
+/// La IA (generar candidatos con el VAE del `ai-service`, ciclarlos y las formas
+/// predefinidas) está OCULTA desde el 2026-12-20: su arquitectura se va a
+/// redefinir. Con `false` no se ve el menú IA ni sus atajos en la ayuda, sus
+/// sistemas no corren y el arranque no valida los candidatos del VAE. El código
+/// se conserva: volver a mostrarla es poner `true` aquí.
+pub const AI_ENABLED: bool = false;
+
+/// ¿Hay IA en este build? Hace falta que esté habilitada ([`AI_ENABLED`]) y que
+/// haya endpoint de inferencia resuelto. Con `false` desaparecen el menú IA, sus
+/// entradas del palette y sus filas de la ayuda (spec `inference-availability`).
 pub fn ai_available() -> bool {
-    crate::app::build_inference_endpoint().is_some()
+    AI_ENABLED && crate::app::build_inference_endpoint().is_some()
 }
 
-/// ¿Se muestra esta entrada del catálogo? Solo `Generate` depende de la IA.
+/// ¿Se muestra esta entrada del catálogo? Todo el menú IA depende de la IA.
 fn visible_with(spec: &ButtonSpec, ai: bool) -> bool {
-    ai || spec.action != UiAction::Generate
+    ai || spec.surface != Surface::Ia
 }
 
 /// Entradas del catálogo de una superficie dada, en orden (7.3), con la IA
@@ -290,14 +297,19 @@ pub fn palette_matches_with(query: &str, ai: bool) -> Vec<&'static ButtonSpec> {
         .collect()
 }
 
-/// Filas de la ayuda del build actual (sin la fila `G` si no hay IA).
+/// Filas de la ayuda del build actual (sin la sección «Menú IA» si no hay IA).
 pub fn help_rows() -> Vec<&'static HelpRow> {
     help_rows_with(ai_available())
 }
 
 /// [`help_rows`] con la disponibilidad de IA explícita (pura).
 pub fn help_rows_with(ai: bool) -> Vec<&'static HelpRow> {
-    HELP.iter().filter(|r| ai || !r.is_key("G")).collect()
+    HELP.iter().filter(|r| ai || !is_ai_help_row(r)).collect()
+}
+
+/// ¿Es la sección «Menú IA» de la ayuda o uno de sus atajos?
+fn is_ai_help_row(row: &HelpRow) -> bool {
+    row.is_section("Menú IA") || ["G", "RePag/AvPag", "1 / 2"].iter().any(|k| row.is_key(k))
 }
 
 /// Una fila de la ayuda: un encabezado de sección o un par tecla/descripción.
@@ -314,6 +326,11 @@ impl HelpRow {
     /// `true` si es la fila de ESA tecla.
     pub fn is_key(&self, keys: &str) -> bool {
         matches!(self, HelpRow::Key(k, _) if *k == keys)
+    }
+
+    /// `true` si es el encabezado de ESA sección.
+    pub fn is_section(&self, title: &str) -> bool {
+        matches!(self, HelpRow::Section(t) if *t == title)
     }
 }
 
@@ -608,32 +625,39 @@ mod tests {
     /// devuelve vacío (nunca inventa acciones).
     #[test]
     fn palette_filters_the_catalog() {
-        assert_eq!(palette_matches("").len(), ACTION_CATALOG.len());
+        assert_eq!(palette_matches_with("", true).len(), ACTION_CATALOG.len());
         let sim = palette_matches("SIMULAR");
         assert_eq!(sim.len(), 1);
         assert_eq!(sim[0].action, UiAction::BuildFromSketch);
         assert!(palette_matches("xyzzy").is_empty());
-        let candidato = palette_matches("candidato");
+        let candidato = palette_matches_with("candidato", true);
         assert_eq!(candidato.len(), 2, "anterior y siguiente");
     }
 
-    /// GARANTIZA (4.3): sin IA no queda el botón `Generate` en ninguna
-    /// superficie ni en el palette; con IA el catálogo sigue entero.
+    /// GARANTIZA: sin IA desaparece el menú IA entero (generar, candidatos y
+    /// formas predefinidas) de la barra y del palette; con IA sigue entero.
     #[test]
-    fn sin_ia_el_catalogo_no_ofrece_generar() {
+    fn sin_ia_el_catalogo_no_ofrece_nada_del_menu_ia() {
         let con_ia: Vec<_> = actions_in_with(Surface::Ia, true).map(|s| s.action).collect();
-        let sin_ia: Vec<_> = actions_in_with(Surface::Ia, false).map(|s| s.action).collect();
         assert!(con_ia.contains(&UiAction::Generate));
-        assert!(!sin_ia.contains(&UiAction::Generate), "el botón Generar desaparece");
-        assert_eq!(con_ia.len(), sin_ia.len() + 1, "solo desaparece Generar");
-        assert!(palette_matches_with("generar", true)
-            .iter()
-            .any(|s| s.action == UiAction::Generate));
-        assert!(
-            palette_matches_with("generar", false).iter().all(|s| s.action != UiAction::Generate),
-            "el palette tampoco puede emitir Generate"
-        );
-        assert_eq!(palette_matches_with("", false).len(), ACTION_CATALOG.len() - 1);
+        assert_eq!(con_ia.len(), 5);
+        assert_eq!(actions_in_with(Surface::Ia, false).count(), 0, "el menú IA desaparece");
+        for query in ["generar", "candidato", "domo", "puente"] {
+            let de_ia =
+                |ai| palette_matches_with(query, ai).iter().any(|s| s.surface == Surface::Ia);
+            assert!(de_ia(true), "{query}");
+            assert!(!de_ia(false), "{query}");
+        }
+        assert_eq!(palette_matches_with("", false).len(), ACTION_CATALOG.len() - 5);
+    }
+
+    /// GARANTIZA: la IA está oculta en este build mientras se redefine su
+    /// arquitectura; volver a mostrarla es cambiar `AI_ENABLED`, a propósito.
+    #[test]
+    fn la_ia_esta_oculta_en_este_build() {
+        assert!(!ai_available());
+        assert_eq!(actions_in(Surface::Ia).count(), 0);
+        assert!(help_rows().iter().all(|r| !r.is_section("Menú IA")));
     }
 
     /// GARANTIZA (4.3): la fila `G` de la ayuda solo existe con IA.
@@ -643,7 +667,11 @@ mod tests {
         assert!(fila_g(true));
         assert!(!fila_g(false), "sin IA no se anuncia un atajo que no hace nada");
         assert_eq!(help_rows_with(true).len(), HELP.len());
-        assert_eq!(help_rows_with(false).len(), HELP.len() - 1);
+        let sin_ia = help_rows_with(false);
+        assert_eq!(sin_ia.len(), HELP.len() - 4, "la sección «Menú IA» y sus tres atajos");
+        for keys in ["RePag/AvPag", "1 / 2"] {
+            assert!(sin_ia.iter().all(|r| !r.is_key(keys)), "{keys}");
+        }
     }
 
     /// GARANTIZA (#4): ninguna descripción se repite (Shift+T salía dos veces).
