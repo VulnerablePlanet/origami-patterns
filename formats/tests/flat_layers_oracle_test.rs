@@ -1338,8 +1338,8 @@ fn flat_layers_cyclic_oracle() {
     assert!(checked >= 1, "no se comprobó ningún caso cíclico");
 }
 
-/// El corpus de terceros ya importado (FOLD exportados en `ORIGAMI_FOLD_DIR`, defecto
-/// `C:\Users\sergi\OneDrive\Pictures\origami\fold-255c3e0\`): qué dice F0 + F1 de cada
+/// El corpus de terceros ya importado (FOLD exportados en `ORIGAMI_FOLD_DIR`; sin
+/// ella no hay corpus): qué dice F0 + F1 de cada
 /// patrón. `ORIGAMI_WORK_CAP` (propagaciones por componente; 5_000_000 por defecto) acota la
 /// búsqueda. Solo imprime y comprueba lo que NO depende de la medición: que no haya pánico y
 /// que el resultado sea reproducible; los veredictos van al informe del lote.
@@ -1348,7 +1348,7 @@ fn flat_layers_cyclic_oracle() {
 fn flat_layers_corpus() {
     let dir = std::env::var_os("ORIGAMI_FOLD_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\sergi\OneDrive\Pictures\origami\fold-255c3e0"));
+        .unwrap_or_else(|| PathBuf::from("ORIGAMI_FOLD_DIR-sin-definir"));
     let cap: u64 =
         std::env::var("ORIGAMI_WORK_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(5_000_000);
     let mut seen = 0usize;

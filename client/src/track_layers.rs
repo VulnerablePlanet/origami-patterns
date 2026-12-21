@@ -33,7 +33,7 @@ use crate::track_view::TrackPose;
 use engine::fold_track::FoldTrack;
 
 /// Capa de cada triángulo de la pista y el máximo real.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct TrackLayers {
     /// Capa (1 = la de más abajo de su región) de cada triángulo de la pista; 0 = sin dato.
     pub per_triangle: Vec<u32>,
@@ -43,6 +43,9 @@ pub struct TrackLayers {
     pub counts: Vec<u32>,
     /// El mayor número de capas de una región.
     pub max: u32,
+    /// La cuenta de cada hito de la pista (cambio `capas-por-pliegue`): lo que se pinta con la
+    /// barra. Vacío hasta que el trabajo de fondo ([`crate::layers_job`]) los calcula.
+    pub steps: crate::layer_steps::LayerSteps,
 }
 
 /// Para cada triángulo de la figura: `(posición contando desde la k más baja, capas de su región)`.
@@ -156,7 +159,7 @@ pub fn track_layers(track: &FoldTrack, pose: &TrackPose, mesh: &FigureMesh) -> T
             })
             .unzip()
     };
-    TrackLayers { per_triangle, counts, max }
+    TrackLayers { per_triangle, counts, max, steps: Default::default() }
 }
 
 #[cfg(test)]
@@ -348,7 +351,7 @@ pub(crate) mod tests {
     }
 
     /// La grulla del repo (le faltan los 7 pliegues de la segunda ala) con su figura y su pista.
-    fn crane() -> (FigureMesh, FoldTrack) {
+    pub(crate) fn crane() -> (FigureMesh, FoldTrack) {
         let text = std::fs::read_to_string(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../figure-protocol/tests/fixtures/crane.fold"
@@ -462,7 +465,7 @@ mod measure_layer_work {
             concat!(env!("CARGO_MANIFEST_DIR"), "/../figure-protocol/tests/fixtures/crane.fold")
                 .to_owned();
         let corpus = std::env::var("ORIGAMI_FOLD_DIR")
-            .unwrap_or_else(|_| r"C:\Users\sergi\OneDrive\Pictures\origami\fold-255c3e0".into());
+            .unwrap_or_else(|_| "ORIGAMI_FOLD_DIR-sin-definir".into());
         let gm = format!("{corpus}/genericman16.fold");
         for (name, path) in [("grulla", crane), ("genericman16", gm)] {
             let Some((cp, mesh, track, secs)) = load(&path) else {
@@ -492,8 +495,32 @@ mod measure_layer_work {
             let _ = figure_layer_ranks(&mesh);
             println!("figure_layer_ranks    {:8.2} ms", ms(t));
             let t = Instant::now();
-            let l = track_layers(&track, &pose, &mesh);
+            let mut l = track_layers(&track, &pose, &mesh);
             println!("track_layers (total)  {:8.2} ms  (max {} capas)", ms(t), l.max);
+            // El coste de la cuenta de cada hito (cambio `capas-por-pliegue`): el máximo y el total.
+            let (mut worst, mut total, mut skipped) = (0.0_f64, 0.0_f64, 0);
+            let frames = crate::layer_steps::step_frames(&track);
+            let mut steps = Vec::with_capacity(frames.len());
+            for &(frame, u) in &frames {
+                let t = Instant::now();
+                let counts = crate::layer_steps::flat_frame_counts(
+                    &track,
+                    frame,
+                    mesh.thickness,
+                    mesh.stats.max_stack,
+                );
+                let took = ms(t);
+                worst = worst.max(took);
+                total += took;
+                skipped += usize::from(counts.is_none());
+                steps.push(counts.map(|counts| crate::layer_steps::LayerStep { u, counts }));
+            }
+            // La densidad por fotograma de más abajo se mide con los escalones de verdad.
+            l.steps = crate::layer_steps::LayerSteps::from_optional(steps);
+            println!(
+                "flat_frame_counts: {} hitos, maximo {worst:8.2} ms, total {total:8.2} ms, {skipped} sin pasar la guarda",
+                frames.len()
+            );
             let t = Instant::now();
             let _ = crate::track_systems::TrackCache::build(1, &track, Some(&cp), Some(&mesh));
             println!("TrackCache::build (ya sin capas) {:8.2} ms", ms(t));
@@ -561,7 +588,7 @@ mod measure_layer_work {
                     &mut b,
                     &normals,
                     &lut,
-                    &l.counts,
+                    Some(&l.steps),
                     f64::from(i) / f64::from(n),
                 );
             }

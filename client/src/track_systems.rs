@@ -361,7 +361,15 @@ pub fn sync_track_view(
     // modo básico entretanto: la barra nunca espera por ellos.
     let pending = appearance.mode.needs_track_layers()
         && !(cache.hash == figure.current_hash && cache.layers_done);
-    let layers = layer_support(drives && figure.complete_track().is_some(), figure.bar, pending);
+    // La pista con escalones: la completa o una parcial por etapas (cada hito da una cuenta).
+    let mut layers = layer_support(drives && figure.layered_track().is_some(), figure.bar, pending);
+    // «Capas por transparencia» solo sabe pintar la figura certificada, que exige pista completa.
+    if appearance.mode.needs_figure()
+        && !appearance.mode.needs_track_layers()
+        && figure.complete_track().is_none()
+    {
+        layers = crate::appearance::LayerSupport::NeedsCompleteFold;
+    }
     if figure.layers != layers {
         figure.layers = layers;
     }

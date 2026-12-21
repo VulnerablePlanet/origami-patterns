@@ -253,7 +253,7 @@ fn el_miura_mal_asignado_no_da_figura() {
 fn flat_figure_corpus() {
     let dir = std::env::var_os("ORIGAMI_FOLD_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Users\sergi\OneDrive\Pictures\origami\fold-255c3e0"));
+        .unwrap_or_else(|| PathBuf::from("ORIGAMI_FOLD_DIR-sin-definir"));
     let mut seen = 0;
     for name in ["bookman", "genericman16", "hutao", "dragon_drop_cp"] {
         let Ok(text) = std::fs::read_to_string(dir.join(format!("{name}.fold"))) else {

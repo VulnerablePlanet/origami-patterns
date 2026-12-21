@@ -7,8 +7,8 @@
 //! # Corpus
 //!
 //! * De TERCEROS (Bookman, GenericMan16, hutao, dragon de Lang): FOLD exportados
-//!   FUERA del repo en `ORIGAMI_FOLD_DIR` (defecto
-//!   `C:\Users\sergi\OneDrive\Pictures\origami\fold\`) con un sidecar
+//!   FUERA del repo en `ORIGAMI_FOLD_DIR` (sin ella no hay
+//!   corpus) con un sidecar
 //!   `*.meta.json` (commit del import 6cf167a, vertices bloqueantes, avisos).
 //!   Nunca entran al repo (I5): si faltan, se SALTAN con mensaje y no hay fallo.
 //! * GENERADOS por `editor-core`: waterbomb, Miura, acordeon box pleating y
@@ -765,7 +765,7 @@ fn render_row(row: &Row) -> String {
 fn fold_dir() -> PathBuf {
     std::env::var("ORIGAMI_FOLD_DIR")
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(r"C:\Users\sergi\OneDrive\Pictures\origami\fold"))
+        .unwrap_or_else(|_| PathBuf::from("ORIGAMI_FOLD_DIR-sin-definir"))
 }
 
 /// Los FOLD de terceros del directorio: (nombre, cp, sidecar), en orden de

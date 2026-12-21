@@ -2070,10 +2070,10 @@ endstream
     /// El PDF REAL de Lang, medido de extremo a extremo (planarizado y todo). Es
     /// `#[ignore]` porque el fichero es del usuario y no vive en el repo.
     #[test]
-    #[ignore = "necesita dragon_drop_cp.pdf en OneDrive del usuario"]
+    #[ignore = "necesita dragon_drop_cp.pdf en ORIGAMI_IMG_DIR"]
     fn el_dragon_de_lang_queda_con_pocos_vertices_bloqueantes() {
-        let ruta =
-            std::path::Path::new("C:/Users/sergi/OneDrive/Pictures/origami/dragon_drop_cp.pdf");
+        let dir = std::env::var_os("ORIGAMI_IMG_DIR").expect("define ORIGAMI_IMG_DIR");
+        let ruta = std::path::PathBuf::from(dir).join("dragon_drop_cp.pdf");
         let bytes = std::fs::read(ruta).expect("el PDF del dragon");
         let out = parse_pdf(&bytes).expect("importa");
         let imp = editor_core::import::document_from_crease_pattern_with(

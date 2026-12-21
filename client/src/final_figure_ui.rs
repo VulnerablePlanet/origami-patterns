@@ -33,6 +33,16 @@ use crate::ui_panel::UiAction;
 /// Cuántos sitios se listan en el panel (el resto se resume: todos van marcados en el patrón).
 const MAX_LISTED: usize = 6;
 
+/// Nota bajo el color de «Densidad de capas»: qué es exacto y cuándo cambia el tono.
+const DENSITY_NOTE: &str = "Exacto en cada estado plano: el papel sin plegar (1 capa), cada \
+     pliegue completado y la figura final. Mientras se pliega, cada zona conserva el tono del \
+     último pliegue completado y cambia al final de cada etapa.";
+
+/// Nota bajo la leyenda de «Número de capas por color».
+const LAYER_COLOR_NOTE: &str = "Color = número de capas de la zona en el último pliegue \
+     completado, igual por el anverso y por el reverso: cambia al completarse cada pliegue. No \
+     dice cuál capa está encima.";
+
 /// Nombre llano de cada fase del cálculo.
 pub fn phase_label(phase: PhaseTag) -> &'static str {
     match phase {
@@ -511,12 +521,7 @@ fn appearance_section(
                         });
                     }
                 });
-                ui.weak(
-                    "Exacto: papel plano (1 capa) y figura final (cuenta real de cada zona). \
-                     Mientras se pliega es una APROXIMACIÓN visual: cada zona oscurece de 1 capa \
-                     a su cuenta final con la barra; el motor solo certifica el apilado en los \
-                     estados planos.",
-                );
+                ui.weak(DENSITY_NOTE);
             }
             ViewMode::LayerColor | ViewMode::Natural => {}
         }
@@ -561,11 +566,7 @@ fn appearance_section(
                 });
             }
             if mode == ViewMode::LayerColor {
-                ui.weak(
-                    "Color = número de capas de la zona al final del plegado, igual por el \
-                     anverso y por el reverso: durante el plegado cada zona conserva el color \
-                     que tendrá al final. No dice cuál capa está encima.",
-                );
+                ui.weak(LAYER_COLOR_NOTE);
             } else if mode.needs_figure() {
                 ui.weak("El color indica cuántas capas hay, no cuál está encima.");
             }
@@ -799,6 +800,17 @@ pub fn figure_focus_on_enter(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Las notas de los modos de capas describen lo que se ve: los colores entran pliegue a
+    /// pliegue (cambio `capas-por-pliegue`), no hacia la cuenta final ni desde el principio.
+    #[test]
+    fn las_notas_de_capas_dicen_que_el_color_entra_pliegue_a_pliegue() {
+        for note in [DENSITY_NOTE, LAYER_COLOR_NOTE] {
+            assert!(!note.to_lowercase().contains("aproximaci"), "{note}");
+            assert!(!note.contains("que tendrá al final"), "{note}");
+            assert!(note.contains("pliegue completado"), "{note}");
+        }
+    }
 
     /// GARANTIZA el aviso de coste: solo cuando se descartó el afinado por caro Y no
     /// gobierna la pista (con la pista al mando no hay plegado sin afinar que
