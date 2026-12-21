@@ -62,5 +62,5 @@ Etiquetas: [P] puro, [I] integración con patrón real, [S] sistema ECS, [M] man
 ## Lote 5: revisión y cierre
 
 - [x] 5.1 [M] Escritorio: Miura (una etapa), waterbomb 4 o grulla (por etapas), un patrón con tramos aproximados (5x5 o Bookman) y una parcial; barra adelante y atrás en «Sombrear por capas» y «Número de capas por color». Afinar `STEP_FADE` si la ventana se ve larga o brusca (anotar el valor en `design.md` §5). HECHO con el visto bueno general del usuario; la parcial no consta como vista (ver `verify-report.md`).
-- [ ] 5.2 [M] Web (wasm): la grulla con «Sombrear por capas»; sin tirones al calcular los escalones; mismos colores que en escritorio.
+- [x] 5.2 [M] Web (wasm): la grulla con «Sombrear por capas»; sin tirones al calcular los escalones; mismos colores que en escritorio. HECHO el 2026-12-20 en el navegador de pruebas, sobre staging `3fef44a` (ver `verify-report.md`).
 - [x] 5.3 `verify-report.md` con las cifras medidas, los triángulos partidos vistos en la grulla y la decisión sobre `STEP_FADE`.
