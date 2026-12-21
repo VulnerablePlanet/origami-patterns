@@ -2,7 +2,7 @@
 
 **Cambio**: capas-por-pliegue · **Rama**: `feat/capas-por-pliegue` · **Fecha**: 2026-12-17
 
-**Veredicto**: APTO CON AVISOS. Queda sin hacer la revisión manual en la web (5.2).
+**Veredicto**: APTO. La revisión en la web (5.2) se hizo el 2026-12-20 y destapó dos textos desfasados, ya corregidos.
 
 ## Pruebas
 
@@ -36,12 +36,17 @@ Suite completa de `client` al cerrar el lote 4 (perfil ci): 1 910 pasan, 0 falla
 | Grulla | 1 692 | 10 | 3,95 ms | 28,4 ms | 0,031 ms |
 | GenericMan16 | 2 520 | 5 | 5,92 ms | 20,9 ms | 0,049 ms |
 
-Ningún hito pasa de 16 ms ni falla la guarda de planitud. El coste en wasm NO se ha medido.
+Ningún hito pasa de 16 ms ni falla la guarda de planitud. En wasm no hay cifra por hito; en la revisión 5.2 no se notó ningún tirón.
 
 ## Revisión manual
 
 - **5.1 Escritorio**: el usuario probó el ejecutable de la rama (`4a7496f`) y le dio el visto bueno general. No detalló el resultado patrón a patrón, así que la pista parcial no consta como vista.
-- **5.2 Web**: pendiente.
+- **5.2 Web** (2026-12-20, navegador de pruebas, `trunk build --release` de staging `3fef44a`, la grulla del repositorio):
+  - La pista se calculó en menos de un minuto y las capas no frenaron la barra.
+  - Barra al 0 %: un solo tono. A mitad del colapso de la base (8 %): un solo tono, sin capas adelantadas. En el hito de la etapa 2 (25 %): varios tonos.
+  - A mitad de la etapa 4 (41 %), llegando por la izquierda y por la derecha: capturas IDÉNTICAS bit a bit (misma suma SHA-256).
+  - «Número de capas por color» con el papel plano: un solo color.
+  - **Fallo encontrado**: dos notas del panel seguían describiendo lo anterior («APROXIMACIÓN visual… hacia su cuenta final» y «cada zona conserva el color que tendrá al final»). Corregido en `client/src/final_figure_ui.rs` con la prueba `las_notas_de_capas_dicen_que_el_color_entra_pliegue_a_pliegue`, que falló primero por ese texto.
 - **`STEP_FADE`**: se queda en 0,15; el usuario no pidió cambiarlo.
 
 ## Límites conocidos
