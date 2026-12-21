@@ -636,19 +636,22 @@ fn top_bar(
             ui.separator();
             toolbar(ui, editor_mode, editor_feedback, cancellable, writer);
             // IA (7.3) al FINAL de la barra: es asistencia opcional, no el flujo
-            // principal — el orden del header refleja la prioridad de uso.
-            ui.separator();
-            // IA (7.3): generación y presets, fuera del papel. "Generar"
-            // deshabilitado por el mismo predicado que la tecla `G`.
-            ui.menu_button("IA", |ui| {
-                for spec in ui_panel::actions_in(Surface::Ia) {
-                    let enabled = spec.action != UiAction::Generate || generate_enabled;
-                    if ui.add_enabled(enabled, egui::Button::new(spec.label)).clicked() {
-                        writer.write(UiActionMsg(spec.action));
-                        ui.close();
+            // principal — el orden del header refleja la prioridad de uso. Sin IA
+            // (oculta, ver `ui_panel::AI_ENABLED`) el menú no se pinta.
+            if ui_panel::actions_in(Surface::Ia).next().is_some() {
+                ui.separator();
+                // IA (7.3): generación y presets, fuera del papel. "Generar"
+                // deshabilitado por el mismo predicado que la tecla `G`.
+                ui.menu_button("IA", |ui| {
+                    for spec in ui_panel::actions_in(Surface::Ia) {
+                        let enabled = spec.action != UiAction::Generate || generate_enabled;
+                        if ui.add_enabled(enabled, egui::Button::new(spec.label)).clicked() {
+                            writer.write(UiActionMsg(spec.action));
+                            ui.close();
+                        }
                     }
-                }
-            });
+                });
+            }
         });
     });
 }
