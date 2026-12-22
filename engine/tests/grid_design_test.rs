@@ -105,11 +105,12 @@ fn a_closed_ring_of_tips_cannot_be_separated() {
     let folding = Folding::new(&tree, &Placement { grid: 4, tips: ring.to_vec() }).unwrap();
     let result = layers::solve(&tree, &folding, 10_000, &mut || true);
     assert!(matches!(result, Err((LayerFailure::Impossible, _))), "{result:?}");
-    // En ese mismo papel caben si una va al centro y el borde queda abierto por un sitio.
+    // En ese mismo papel caben con otro reparto: alguna hacia dentro, y el anillo se abre.
     let d = design(star);
     let inside = |p: &Point2<f64>| p.x > 0.0 && p.x < 1.0 && p.y > 0.0 && p.y < 1.0;
     assert_eq!(d.grid, 4);
-    assert_eq!(d.tips.iter().filter(|(_, p)| inside(p)).count(), 1, "{:?}", d.tips);
+    certify(&d).unwrap();
+    assert!(d.tips.iter().any(|(_, p)| inside(p)), "{:?}", d.tips);
 }
 
 /// El certificado rechaza un orden estropeado, también cuando lo único malo es que las puntas
