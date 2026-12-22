@@ -646,7 +646,7 @@ fn top_bar(
             // En solo lectura el menú Insertar se ve apagado (T17.1).
             ui.add_enabled_ui(writable, |ui| crate::generators_ui::insert_menu(ui, generator));
             if let Some(agents) = agents {
-                let label = if agents.running { "Agentes ●" } else { "Agentes" };
+                let label = if agents.running { "Agentes: activo" } else { "Agentes" };
                 if ui.button(label).clicked() {
                     agents.open = !agents.open;
                 }

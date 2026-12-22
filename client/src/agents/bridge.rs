@@ -145,6 +145,11 @@ impl Editor<'_> {
         self.selection.0.retain_existing(|id| next.element(id).is_some());
         self.document.0 = next;
         self.feedback.0 = BuildFeedback::Idle;
+        // El 3D enseña el patrón que se construyó, no este: sin volver al editor el usuario no
+        // vería el cambio. Repetir el mensaje en un fotograma es inocuo: el editor lo lee una vez.
+        if !self.mode.0 {
+            self.actions.write(UiActionMsg(UiAction::ToggleEditor));
+        }
     }
 
     fn snapshot(&self) -> Snapshot {
@@ -315,6 +320,22 @@ mod tests {
     fn sent(app: &mut App) -> Vec<UiAction> {
         let mut messages = app.world_mut().resource_mut::<Messages<UiActionMsg>>();
         messages.drain().map(|m| m.0).collect()
+    }
+
+    /// GARANTIZA que un cambio hecho con el 3D delante se VE: se vuelve al editor. Una lectura no
+    /// mueve la vista.
+    #[test]
+    fn escribir_desde_el_3d_vuelve_al_editor() {
+        let mut app = app();
+        app.insert_resource(EditorModeRes(false));
+        ask(&mut app, Request::Read).unwrap();
+        assert!(sent(&mut app).is_empty());
+        let open = doc(&app);
+        let next = with_fold(open.clone(), 0.5);
+        assert_eq!(commit(&mut app, open, next.clone()), None);
+        assert_eq!(sent(&mut app), [UiAction::ToggleEditor]);
+        ask(&mut app, Request::Undo { base: Box::new(next) }).unwrap();
+        assert_eq!(sent(&mut app), [UiAction::ToggleEditor]);
     }
 
     /// GARANTIZA que simular desde la vista 3D vuelve antes al editor, y que mientras tanto el
