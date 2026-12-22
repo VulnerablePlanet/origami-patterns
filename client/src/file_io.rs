@@ -23,13 +23,14 @@ use bevy_egui::{egui, EguiContexts};
 use crate::app::ViewTransitionRes;
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{
-    enter_pattern_editor, EditorDocumentRes, EditorFeedbackRes, EditorHistoryRes,
+    enter_editor_at, enter_pattern_editor, EditorDocumentRes, EditorFeedbackRes, EditorHistoryRes,
     EditorRejectionRes, EditorSelectionRes, EditorStageRes, EditorViewRes, RejectionInfo,
 };
 use crate::editor_view::EditorView;
 use crate::history::{History, DEFAULT_CAPACITY};
 use crate::import_alert::{ImportAlert, ImportAlertRes, ImportFailure};
 use editor_core::document::EditorDocument;
+use editor_core::stage::DesignStage;
 use formats::style::ExportProfile;
 
 /// Clave/nombre del autoguardado en cada plataforma.
@@ -140,7 +141,7 @@ pub struct NewProjectConfirmRes(pub bool);
 /// autoguardado y la recuperación ([`EditorDocument::is_empty`]): un documento
 /// vacío no pierde nada, así que se empieza sin preguntar.
 pub fn needs_new_project_confirmation(doc: &EditorDocument) -> bool {
-    !doc.is_empty()
+    !doc.is_blank()
 }
 
 /// Serializa el proyecto actual (documento + vista) como `.origami`.
@@ -154,6 +155,7 @@ fn project_json(document: &EditorDocumentRes, view: &EditorViewRes) -> String {
 }
 
 /// Cambia a un documento en blanco y lo avisa en la barra de estado.
+#[allow(clippy::too_many_arguments)]
 fn start_blank_project(
     document: &mut EditorDocumentRes,
     history: &mut EditorHistoryRes,
@@ -161,8 +163,12 @@ fn start_blank_project(
     view: &mut EditorViewRes,
     feedback: &mut EditorFeedbackRes,
     status: &mut FileStatusRes,
+    stage: &mut EditorStageRes,
+    transition: &mut ViewTransitionRes,
 ) {
     adopt_document(EditorDocument::default(), None, document, history, selection, view, feedback);
+    // Un proyecto nuevo empieza por la forma, igual que los del gestor de proyectos.
+    enter_editor_at(DesignStage::Tree, stage, transition);
     status.0 = Some("proyecto nuevo".to_string());
 }
 
@@ -518,6 +524,8 @@ pub fn handle_file_actions(
                     &mut view,
                     &mut feedback,
                     &mut status,
+                    &mut stage,
+                    &mut transition,
                 );
             }
         }
@@ -532,6 +540,8 @@ pub fn handle_file_actions(
                 &mut view,
                 &mut feedback,
                 &mut status,
+                &mut stage,
+                &mut transition,
             );
         }
         FileAction::NewProjectExportThenStart if confirm.0 => {
@@ -546,6 +556,8 @@ pub fn handle_file_actions(
                         &mut view,
                         &mut feedback,
                         &mut status,
+                        &mut stage,
+                        &mut transition,
                     );
                 }
                 // Cerró el selector sin guardar: NO se descarta, el diálogo sigue.
@@ -1620,7 +1632,7 @@ pub fn check_recovery_in_memory_mode(mut done: Local<bool>, mut recovery: ResMut
     }
     if let Some(json) = platform::autosave_read() {
         let is_meaningful =
-            formats::project::load_project(&json).map(|f| !f.document.is_empty()).unwrap_or(false);
+            formats::project::load_project(&json).map(|f| !f.document.is_blank()).unwrap_or(false);
         if is_meaningful {
             recovery.0 = Some(json);
         }

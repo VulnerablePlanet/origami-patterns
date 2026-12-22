@@ -262,7 +262,9 @@ pub fn handle_generator(
         GeneratorKind::Waterbomb => generators::waterbomb(p.wb_cells, p.wb_cell),
     };
     match result {
-        Ok(doc) => {
+        Ok(mut doc) => {
+            // Cambian los pliegues, no la figura: el árbol del proyecto se queda.
+            doc.set_tree(document.0.tree().clone());
             crate::file_io::adopt_document(
                 doc,
                 None,

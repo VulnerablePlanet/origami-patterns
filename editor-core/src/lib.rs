@@ -44,4 +44,6 @@ pub mod proposals;
 pub mod selection;
 pub mod snapping;
 pub mod stage;
+pub mod tree_ops;
 pub mod tree_sketch;
+pub mod tree_templates;

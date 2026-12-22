@@ -83,7 +83,6 @@ use editor_core::document::{
 use editor_core::selection::Selection2D;
 use editor_core::snapping::{self, SnapConfig, SnapKind};
 use editor_core::stage::{DesignStage, StageFlow};
-use editor_core::tree_sketch;
 use engine::planar::{PlanarError, SegmentAssignment};
 use engine::validate::{StageStatus, ValidationReport};
 
@@ -290,33 +289,6 @@ fn tool_clears_selection(new: EditorTool) -> bool {
     matches!(new, EditorTool::Draw | EditorTool::Axiom)
 }
 
-/// Radio de PICK de un nodo del árbol, en fracción del lado del papel: el mismo
-/// criterio proporcional que el resto del editor, para que el agarre no cambie
-/// de tamaño aparente al cambiar el tamaño de la hoja.
-const TREE_NODE_PICK_RATIO: f64 = 0.03;
-/// Radio con que se PINTA un nodo, algo menor que el de agarre.
-const TREE_NODE_DRAW_RATIO: f32 = 0.018;
-/// Puntas (grado 1): son las que se convierten en solapas del modelo.
-const TREE_LEAF_COLOR: Color = Color::srgb(0.35, 0.85, 0.45);
-/// Nodos interiores: uniones, no puntas.
-const TREE_INNER_COLOR: Color = Color::srgb(0.95, 0.75, 0.25);
-/// Hueso del muñeco.
-const TREE_BONE_COLOR: Color = Color::srgb(0.55, 0.75, 0.95);
-/// Nodo seleccionado (del que crecerá la siguiente punta).
-const TREE_SELECTED_COLOR: Color = Color::srgb(1.0, 1.0, 1.0);
-
-/// Estado de la herramienta de ÁRBOL en la ECS. El boceto y todas sus reglas
-/// son PUROS ([`editor_core::tree_sketch`]); aquí solo vive lo que es de la
-/// interacción: qué nodo está seleccionado, cuál se está arrastrando y el
-/// último motivo de rechazo para enseñarlo.
-#[derive(Resource, Default)]
-pub struct EditorTreeRes {
-    pub sketch: tree_sketch::TreeSketch,
-    pub selected: Option<usize>,
-    pub dragging: Option<usize>,
-    pub last_error: Option<String>,
-}
-
 /// Estado de la herramienta de AXIOMAS (6.6): el `AxiomTool` puro en curso
 /// (`None` = ninguno elegido aún) y el estado del último intento, para el
 /// panel. La geometría y la máquina de estados son puras
@@ -468,7 +440,16 @@ fn leave_editor_for_viewer(
 /// (importar, abrir proyecto). Si se estaba en el visor 3D, lanza la transición
 /// hacia 2D; si ya se estaba en 2D, la deja quieta (no hay viaje que hacer).
 pub(crate) fn enter_pattern_editor(stage: &mut EditorStageRes, transition: &mut ViewTransitionRes) {
-    stage.0.go(DesignStage::Pattern);
+    enter_editor_at(DesignStage::Pattern, stage, transition);
+}
+
+/// Lo mismo, a la pestaña que se pida (un proyecto nuevo empieza por el árbol).
+pub(crate) fn enter_editor_at(
+    to: DesignStage,
+    stage: &mut EditorStageRes,
+    transition: &mut ViewTransitionRes,
+) {
+    stage.0.go(to);
     if transition.0.target() == ViewMode::ThreeD {
         transition.0.toggle();
     }
@@ -521,7 +502,6 @@ fn reuse_built_parts(
 #[derive(bevy::ecs::system::SystemParam)]
 pub struct EditorToolPanels<'w> {
     pub axiom: ResMut<'w, EditorAxiomToolRes>,
-    pub tree: ResMut<'w, EditorTreeRes>,
     pub constraints: ResMut<'w, EditorConstraintStateRes>,
     pub grid_view: ResMut<'w, EditorGridViewRes>,
     /// «Ver marcas».
@@ -1122,7 +1102,8 @@ pub fn edit_current_pattern(
     }
     let divisions = document.0.grid_divisions();
     match editor_core::import::document_from_crease_pattern(cp, divisions) {
-        Ok(imported) => {
+        Ok(mut imported) => {
+            imported.set_tree(document.0.tree().clone());
             crate::file_io::adopt_document(
                 imported,
                 None,
@@ -1352,15 +1333,14 @@ fn physics_warning(report: &ValidationReport, reason: PhysicsReason) -> Option<S
 /// dibujo trabajan sobre pliegues y chocan contra Kawasaki y Maekawa; esta pide
 /// una FORMA y deja que el motor derive un patrón que pliega por construcción.
 ///
-/// El resultado se adopta como documento por el MISMO camino que un generador o
-/// un archivo importado (`file_io::adopt_document`), así que entra al historial
-/// y se puede deshacer: un diseño no es un modo aparte, es un documento más.
+/// El resultado entra al historial como UN cambio más: conserva el árbol del que
+/// sale, y `Ctrl+Z` devuelve los pliegues que hubiera antes. Así se puede volver al
+/// árbol, retocarlo y generar otra vez sin miedo a perder nada.
 #[allow(clippy::too_many_arguments)]
 pub fn editor_design_from_tree(
     mut actions: MessageReader<UiActionMsg>,
     keys: Res<ButtonInput<KeyCode>>,
     mode: Res<EditorModeRes>,
-    tree: Res<EditorTreeRes>,
     mut document: ResMut<EditorDocumentRes>,
     mut history: ResMut<EditorHistoryRes>,
     mut selection: ResMut<EditorSelectionRes>,
@@ -1375,17 +1355,16 @@ pub fn editor_design_from_tree(
         return;
     }
     let paper = document.0.paper_size();
-    match editor_core::generators::tree_design_from_sketch(&tree.sketch, paper) {
-        Ok(doc) => {
-            crate::file_io::adopt_document(
-                doc,
-                None,
-                &mut document,
-                &mut history,
-                &mut selection,
-                &mut view,
-                &mut feedback,
-            );
+    match editor_core::generators::tree_design_from_sketch(document.0.tree(), paper) {
+        Ok(mut doc) => {
+            crate::file_io::ensure_usable_grid(&mut doc);
+            doc.set_tree(document.0.tree().clone());
+            view.0 = view_after_history(view.0, document.0.paper_extent(), doc.paper_extent());
+            document.0 = doc;
+            history.0.push_if_changed(document.0.clone());
+            selection.0.clear();
+            selection.0.set_hover(None);
+            feedback.0 = BuildFeedback::Idle;
             // Y se SALE de la fase árbol, por el mismo motivo que un generador:
             // traer un patrón al editor es ir a ajustarlo. Sin esto el patrón
             // recién nacido aparecía atenuado y sin ratón —la fase árbol quita
@@ -1402,16 +1381,23 @@ pub fn editor_design_from_tree(
     }
 }
 
-/// Cambios de FASE por atajo (`T` / `P`) o por click en la barra (8.10).
+/// Cambios de PESTAÑA por atajo (`T` / `P`) o por clic en la barra (8.10).
 ///
-/// La fase 3 (visor) NO se atiende aquí: ir al 3D es «Simular en 3D», que
-/// valida, decide rígido o física y puede RECHAZAR. Tratarla como un cambio de
-/// pestaña más prometería un viaje que a veces no ocurre.
+/// El visor NO se atiende aquí: a él se va con `E` ([`editor_toggle`]) o con «Simular en
+/// 3D», que valida y puede RECHAZAR. Desde el visor los clics sí traen de vuelta, por el
+/// mismo camino que `E`; los atajos no, para no saltar a 2D por una tecla suelta.
+#[allow(clippy::too_many_arguments)]
 pub fn editor_stage_input(
     mut actions: MessageReader<UiActionMsg>,
     keys: Res<ButtonInput<KeyCode>>,
     mode: Res<EditorModeRes>,
+    gesture_3d: Res<crate::app::GestureRes>,
+    orbit: Res<OrbitRes>,
     mut stage: ResMut<EditorStageRes>,
+    mut transition: ResMut<ViewTransitionRes>,
+    mut saved: ResMut<SavedOrbitRes>,
+    mut draw_gesture: ResMut<EditorGestureRes>,
+    mut select_gesture: ResMut<EditorSelectGestureRes>,
 ) {
     let mut requested = None;
     for msg in actions.read() {
@@ -1421,15 +1407,10 @@ pub fn editor_stage_input(
             _ => {}
         }
     }
-    if !mode.0 {
-        // Desde el visor solo se vuelve por `E`/`Ctrl+E`, que ya saben a qué
-        // fase devolverte. Un atajo de fase aquí saltaría a 2D por sorpresa.
-        return;
-    }
     let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-    if !ctrl && !shift {
-        // `Shift+T` es GENERAR el patrón, no cambiar de fase (ver
+    if mode.0 && !ctrl && !shift {
+        // `Shift+T` es GENERAR el patrón, no cambiar de pestaña (ver
         // `editor_design_from_tree`); por eso la guarda de shift.
         if keys.just_pressed(KeyCode::KeyT) {
             requested = Some(DesignStage::Tree);
@@ -1438,9 +1419,20 @@ pub fn editor_stage_input(
             requested = Some(DesignStage::Pattern);
         }
     }
-    if let Some(to) = requested {
-        stage.0.go(to);
+    let Some(to) = requested.filter(|&to| to != stage.0.current()) else { return };
+    if !mode.0 {
+        if !matches!(gesture_3d.0, crate::app::ActiveGesture::None) {
+            return;
+        }
+        // La cámara 3D se guarda una vez por excursión, como en `editor_toggle`.
+        if saved.0.is_none() {
+            saved.0 = Some(orbit.0);
+        }
     }
+    // Un trazo a medias no espera en la otra pestaña.
+    draw_gesture.0 = None;
+    select_gesture.0 = None;
+    enter_editor_at(to, &mut stage, &mut transition);
 }
 
 /// Color del PAPEL en el lienzo 2D. Es contra esto contra lo que se atenúa un
@@ -1498,98 +1490,6 @@ pub(crate) fn dim_toward_paper(color: Color, factor: f32) -> Color {
     Color::srgb(mix(c.red, paper.red), mix(c.green, paper.green), mix(c.blue, paper.blue))
 }
 
-/// El editor habla en tuplas `(f64, f64)` y el motor en `Point2<f64>`. La
-/// conversión vive AQUÍ, en la frontera, y en un solo sitio: el boceto usa el
-/// vocabulario del motor porque es a `engine::tree` a quien alimenta.
-fn to_sketch_point(p: (f64, f64)) -> nalgebra::Point2<f64> {
-    nalgebra::Point2::new(p.0, p.1)
-}
-
-/// Traduce el ratón a operaciones sobre el BOCETO DE ÁRBOL (8.10).
-///
-/// El gesto está pensado para dibujar un muñeco de un tirón, sin modos: click
-/// en vacío CRECE una punta desde el nodo seleccionado (o crea el primero),
-/// click sobre un nodo lo selecciona, arrastrar lo mueve, `Supr` lo borra. Las
-/// REGLAS (ciclos, duplicados, qué se puede borrar) no están aquí: viven en
-/// `tree_sketch` y se testean sin abrir la app.
-#[allow(clippy::too_many_arguments)]
-pub fn editor_tree_input(
-    transition: Res<ViewTransitionRes>,
-    buttons: Res<ButtonInput<MouseButton>>,
-    keys: Res<ButtonInput<KeyCode>>,
-    ui_hover: Res<ui::UiHoverRes>,
-    window: Single<&Window, With<PrimaryWindow>>,
-    camera: Single<(&Camera, &GlobalTransform)>,
-    document: Res<EditorDocumentRes>,
-    mut tree: ResMut<EditorTreeRes>,
-    stage: Res<EditorStageRes>,
-) {
-    // El paneo con Espacio reclama el LMB (ver `editor_draw_input`).
-    if input_map::editor_pan_modifier(keys.pressed(KeyCode::Space)) {
-        return;
-    }
-    if !stage.0.current().tree_is_interactive() || !transition.0.is_settled_2d() {
-        tree.dragging = None;
-        return;
-    }
-    let (camera, camera_transform) = *camera;
-    let cursor = cursor_paper_point(&window, camera, camera_transform).map(to_sketch_point);
-    let radius = document.0.paper_size() * TREE_NODE_PICK_RATIO;
-
-    if keys.just_pressed(KeyCode::Delete) || keys.just_pressed(KeyCode::Backspace) {
-        if let Some(i) = tree.selected {
-            match tree.sketch.remove_node(i) {
-                Ok(()) => {
-                    tree.selected = None;
-                    tree.last_error = None;
-                }
-                Err(err) => tree.last_error = Some(err.to_string()),
-            }
-        }
-        return;
-    }
-    if keys.just_pressed(KeyCode::Escape) {
-        tree.selected = None;
-        return;
-    }
-
-    // ARRASTRE: mientras el botón siga pulsado, el nodo agarrado sigue al ratón.
-    if let (Some(i), Some(p)) = (tree.dragging, cursor) {
-        if buttons.pressed(MouseButton::Left) {
-            let _ = tree.sketch.move_node(i, p);
-            return;
-        }
-        tree.dragging = None;
-    }
-    if !buttons.just_pressed(MouseButton::Left) || ui_hover.0 {
-        return;
-    }
-    let Some(p) = cursor else {
-        return;
-    };
-    tree.last_error = None;
-    match tree.sketch.nearest_node(p, radius) {
-        // Sobre un nodo: seleccionarlo y quedar listo para arrastrar. Un click
-        // sin mover lo deja seleccionado, que es de donde crecerá la siguiente
-        // punta — el mismo gesto sirve para las dos cosas.
-        Some(i) => {
-            tree.selected = Some(i);
-            tree.dragging = Some(i);
-        }
-        // En vacío: crecer desde el seleccionado, o sembrar el primer nodo.
-        None => match tree.selected {
-            Some(from) => match tree.sketch.grow_from(from, p) {
-                Ok(new) => tree.selected = Some(new),
-                Err(err) => tree.last_error = Some(err.to_string()),
-            },
-            None => {
-                let i = tree.sketch.add_node(p);
-                tree.selected = Some(i);
-            }
-        },
-    }
-}
-
 /// Configuración de snapping de la herramienta de dibujo: el motor COMPLETO
 /// de `editor_core::snapping` (rejilla con familias + extremos + medios +
 /// intersecciones + guías + ángulos de 22.5°), con el radio de captura de
@@ -1632,7 +1532,9 @@ pub fn editor_tool_switch(
     mut context_menu: ResMut<EditorContextMenuRes>,
     mut axiom: ResMut<EditorAxiomToolRes>,
     mut selection: ResMut<EditorSelectionRes>,
+    stage: Res<EditorStageRes>,
 ) {
+    let on_pattern = stage.0.current().pattern_is_interactive();
     let mut requested: Option<EditorTool> = None;
     for msg in actions.read() {
         match msg.0 {
@@ -1657,7 +1559,7 @@ pub fn editor_tool_switch(
         if keys.just_pressed(KeyCode::KeyD) {
             requested = Some(EditorTool::Draw);
         }
-        if keys.just_pressed(KeyCode::KeyA) {
+        if on_pattern && keys.just_pressed(KeyCode::KeyA) {
             requested = Some(EditorTool::Axiom);
         }
         if keys.just_pressed(KeyCode::KeyH) {
@@ -1673,7 +1575,10 @@ pub fn editor_tool_switch(
         // Elegir pluma es DECIR QUE QUIERES DIBUJAR con ella, así que además
         // activa la herramienta Dibujar: pulsar X y arrastrar corta, sin pasos
         // intermedios que memorizar.
-        let pen_key = if keys.just_pressed(KeyCode::KeyM) {
+        // En la pestaña del árbol no hay pluma: `M` refleja una rama.
+        let pen_key = if !on_pattern {
+            None
+        } else if keys.just_pressed(KeyCode::KeyM) {
             Some(SegmentAssignment::Mountain)
         } else if keys.just_pressed(KeyCode::KeyV) {
             Some(SegmentAssignment::Valley)
@@ -2760,7 +2665,6 @@ pub fn draw_editor(
     select_gesture: Res<EditorSelectGestureRes>,
     tool: Res<EditorToolRes>,
     axiom: Res<EditorAxiomToolRes>,
-    tree: Res<EditorTreeRes>,
     keys: Res<ButtonInput<KeyCode>>,
     mut gizmos: Gizmos,
     stage: Res<EditorStageRes>,
@@ -2988,41 +2892,6 @@ pub fn draw_editor(
                     SNAP_INDICATOR_COLOR,
                 );
             }
-        }
-    }
-    // BOCETO DE ÁRBOL (8.10). Se pinta SIEMPRE que haya boceto, no solo con la
-    // herramienta activa: es la descripción de la forma que se está diseñando, y
-    // esconderla al cambiar de herramienta haría creer que se ha perdido.
-    // El árbol se pinta SIEMPRE que haya boceto, atenuado fuera de su fase: es
-    // la descripción de la forma que se está diseñando, y esconderla al pasar a
-    // ajustar pliegues haría creer que se ha perdido.
-    let tree_alpha = stage.0.current().tree_alpha();
-    if !tree.sketch.is_empty() && tree_alpha > 0.0 {
-        let node_radius = document.0.paper_size() as f32 * TREE_NODE_DRAW_RATIO;
-        for e in tree.sketch.edges() {
-            let a = tree.sketch.nodes()[e.a];
-            let b = tree.sketch.nodes()[e.b];
-            gizmos.line(
-                editor::paper_point_to_render((a.x, a.y)),
-                editor::paper_point_to_render((b.x, b.y)),
-                dim_toward_paper(TREE_BONE_COLOR, tree_alpha),
-            );
-        }
-        for (i, n) in tree.sketch.nodes().iter().enumerate() {
-            // El COLOR dice el papel de cada nodo sin leer nada: verde = punta
-            // (grado 1, se convertirá en solapa), ámbar = unión interior.
-            let color = if tree.selected == Some(i) {
-                TREE_SELECTED_COLOR
-            } else if tree.sketch.degree(i) <= 1 {
-                TREE_LEAF_COLOR
-            } else {
-                TREE_INNER_COLOR
-            };
-            gizmos.sphere(
-                editor::paper_point_to_render((n.x, n.y)),
-                node_radius,
-                dim_toward_paper(color, tree_alpha),
-            );
         }
     }
     // Picks en curso de la herramienta de axiomas (6.6): puntos como esferas,
@@ -3811,6 +3680,7 @@ mod tool_switch_tests {
     fn world(tool: EditorTool) -> World {
         let mut world = World::new();
         world.insert_resource(ButtonInput::<KeyCode>::default());
+        world.init_resource::<EditorStageRes>();
         world.init_resource::<Messages<UiActionMsg>>();
         world.insert_resource(EditorModeRes(true));
         world.insert_resource(EditorToolRes(tool));
@@ -3829,6 +3699,19 @@ mod tool_switch_tests {
     fn press(world: &mut World, key: KeyCode) {
         world.resource_mut::<ButtonInput<KeyCode>>().press(key);
         world.run_system_once(editor_tool_switch).unwrap();
+    }
+
+    /// En la pestaña del árbol `M` refleja una rama: no puede cambiar la pluma ni la herramienta.
+    #[test]
+    fn en_el_arbol_las_teclas_de_pluma_no_hacen_nada() {
+        let mut world = world(EditorTool::Select);
+        world.resource_mut::<EditorStageRes>().0.go(DesignStage::Tree);
+        let pen = world.resource::<EditorPenRes>().0;
+        for key in [KeyCode::KeyM, KeyCode::KeyV, KeyCode::KeyX, KeyCode::KeyA] {
+            press(&mut world, key);
+        }
+        assert_eq!(world.resource::<EditorPenRes>().0, pen);
+        assert_eq!(world.resource::<EditorToolRes>().0, EditorTool::Select);
     }
 
     fn vacia(world: &World) -> bool {

@@ -34,6 +34,7 @@ use crate::track_stages::{
     tick_x, ApproxSpan, PenSpan, StageMark,
 };
 use crate::ui_panel::{self, HelpOverlay, Surface, UiAction};
+use editor_core::stage::DesignStage;
 use engine::planar::SegmentAssignment;
 
 /// Fondo del botón "Construir 3D" cuando el último intento fue RECHAZADO
@@ -106,6 +107,7 @@ pub fn workspace_ui(
     inference: Res<InferenceStateRes>,
     editor_feedback: Res<EditorFeedbackRes>,
     editor_mode: Res<EditorModeRes>,
+    stage: Res<crate::editor_ui::EditorStageRes>,
     pen: Res<EditorPenRes>,
     cursor: Res<EditorCursorRes>,
     file_status: Res<crate::file_io::FileStatusRes>,
@@ -135,7 +137,7 @@ pub fn workspace_ui(
     top_bar(
         ctx,
         &inference,
-        &editor_mode,
+        stage.0.current(),
         &editor_feedback,
         cancellable,
         &mut file_action,
@@ -144,7 +146,8 @@ pub fn workspace_ui(
         &mut writer,
     );
     fold_bar(ctx, &editor_mode, &mut bar, &mut diagnosis, &mut writer);
-    if status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen, &cursor, &file_status) {
+    if status_bar(ctx, &inference, &editor_feedback, stage.0.current(), &pen, &cursor, &file_status)
+    {
         writer.write(UiActionMsg(UiAction::CancelBuild));
     }
     help_window(ctx, &mut overlay.0);
@@ -576,7 +579,7 @@ pub fn file_entry_enabled(action: crate::file_io::FileAction, writable: bool) ->
 fn top_bar(
     ctx: &egui::Context,
     inference: &InferenceStateRes,
-    editor_mode: &EditorModeRes,
+    stage: DesignStage,
     editor_feedback: &EditorFeedbackRes,
     cancellable: bool,
     file_action: &mut crate::file_io::FileActionRes,
@@ -634,7 +637,7 @@ fn top_bar(
             // En solo lectura el menú Insertar se ve apagado (T17.1).
             ui.add_enabled_ui(writable, |ui| crate::generators_ui::insert_menu(ui, generator));
             ui.separator();
-            toolbar(ui, editor_mode, editor_feedback, cancellable, writer);
+            toolbar(ui, stage, editor_feedback, cancellable, writer);
             // IA (7.3) al FINAL de la barra: es asistencia opcional, no el flujo
             // principal — el orden del header refleja la prioridad de uso. Sin IA
             // (oculta, ver `ui_panel::AI_ENABLED`) el menú no se pinta.
@@ -664,15 +667,14 @@ fn top_bar(
 /// `cancellable`: hay algo que «Cancelar» detendría (ver `build_task::cancel_target`).
 fn toolbar(
     ui: &mut egui::Ui,
-    editor_mode: &EditorModeRes,
+    stage: DesignStage,
     editor_feedback: &EditorFeedbackRes,
     cancellable: bool,
     writer: &mut MessageWriter<UiActionMsg>,
 ) {
-    let editing = editor_mode.0;
     let computing = cancellable;
     for spec in ui_panel::actions_in(Surface::Toolbar) {
-        let (visible, active) = toolbar_entry(spec.action, editing, computing);
+        let (visible, active) = toolbar_entry(spec.action, stage, computing);
         if !visible {
             continue;
         }
@@ -685,28 +687,37 @@ fn toolbar(
         } else {
             ui.selectable_label(active, spec.label).clicked()
         };
-        if clicked {
+        // Volver a pulsar la pestaña en la que ya se está no hace nada (`ToggleEditor` alterna).
+        if clicked && !active {
             writer.write(UiActionMsg(spec.action));
+        }
+        if spec.action == UiAction::ToggleEditor {
+            ui.separator();
         }
     }
 }
 
-/// Si una acción de la barra se pinta y si está activa, según la vista (`editing`) y si hay un
+/// Si una acción de la barra se pinta y si está activa, según la pestaña (`stage`) y si hay un
 /// cálculo que «Cancelar» detendría (`computing`: la construcción o, en 3D, lo que el 3D calcula).
 /// Pura, para poder probarla sin egui.
-fn toolbar_entry(action: UiAction, editing: bool, computing: bool) -> (bool, bool) {
+fn toolbar_entry(action: UiAction, stage: DesignStage, computing: bool) -> (bool, bool) {
+    // Plegar es cosa del patrón: en el árbol todavía no hay pliegues.
+    let editing = stage == DesignStage::Pattern;
+    let viewing = stage == DesignStage::Viewer;
     match action {
-        UiAction::ToggleEditor => (true, editing),
+        UiAction::StageTree => (true, stage == DesignStage::Tree),
+        UiAction::StagePattern => (true, editing),
+        UiAction::ToggleEditor => (true, viewing),
         UiAction::BuildFromSketch => (editing, false),
         // Plegado por física: alternativa al rígido, solo en el editor.
         UiAction::FoldPhysics => (editing, false),
         // «Cancelar» solo existe mientras se calcula, en cualquiera de las dos vistas.
         UiAction::CancelBuild => (computing, false),
         // Editar el patrón visible: solo tiene sentido EN 3D.
-        UiAction::EditCurrentPattern => (!editing, false),
-        UiAction::ToggleFoldPlayback => (!editing, false),
+        UiAction::EditCurrentPattern => (viewing, false),
+        UiAction::ToggleFoldPlayback => (viewing, false),
         // Simular física: solo en 3D, como el plegado (8.7).
-        UiAction::SimulatePhysics => (!editing, false),
+        UiAction::SimulatePhysics => (viewing, false),
         _ => (true, false),
     }
 }
@@ -718,7 +729,7 @@ fn status_bar(
     ctx: &egui::Context,
     inference: &InferenceStateRes,
     editor_feedback: &EditorFeedbackRes,
-    editor_mode: &EditorModeRes,
+    stage: DesignStage,
     pen: &EditorPenRes,
     cursor: &EditorCursorRes,
     file_status: &crate::file_io::FileStatusRes,
@@ -726,14 +737,18 @@ fn status_bar(
     let mut cancel_clicked = false;
     egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
         ui.horizontal(|ui| {
-            ui.label(if editor_mode.0 { "Editor 2D" } else { "Visor 3D" });
+            ui.label(match stage {
+                DesignStage::Tree => "Árbol",
+                DesignStage::Pattern => "Editor 2D",
+                DesignStage::Viewer => "Visor 3D",
+            });
             if let Some(msg) = &file_status.0 {
                 ui.separator();
                 // Un resumen largo se recorta al ancho que queda (no desborda la ventana) y
                 // el texto completo sale al pasar el raton.
                 ui.add(egui::Label::new(msg.as_str()).truncate()).on_hover_text(msg.as_str());
             }
-            if editor_mode.0 {
+            if stage == DesignStage::Pattern {
                 // Lectura en vivo del cursor (6.4): la regla más útil.
                 if let Some((x, y)) = cursor.0 {
                     ui.separator();
@@ -780,7 +795,7 @@ fn status_bar(
                     ui.label("Calculando el plegado…");
                     // Misma accion y misma regla de visibilidad que el boton de la barra de
                     // herramientas (`toolbar_entry`): solo existe mientras se calcula.
-                    if toolbar_entry(UiAction::CancelBuild, editor_mode.0, true).0
+                    if toolbar_entry(UiAction::CancelBuild, stage, true).0
                         && ui.button("Cancelar").clicked()
                     {
                         cancel_clicked = true;
@@ -940,15 +955,30 @@ mod feedback_note_tests {
     /// cualquiera de las dos vistas; y el resto de la barra no cambia por calcular.
     #[test]
     fn the_cancel_button_exists_only_while_computing() {
-        for editing in [true, false] {
-            assert!(!toolbar_entry(UiAction::CancelBuild, editing, false).0, "en reposo no se ve");
-            assert!(toolbar_entry(UiAction::CancelBuild, editing, true).0, "calculando se ve");
+        for stage in DesignStage::ORDER {
+            assert!(!toolbar_entry(UiAction::CancelBuild, stage, false).0, "en reposo no se ve");
+            assert!(toolbar_entry(UiAction::CancelBuild, stage, true).0, "calculando se ve");
         }
         // Lo demás sigue como estaba.
-        assert_eq!(toolbar_entry(UiAction::BuildFromSketch, true, true), (true, false));
-        assert_eq!(toolbar_entry(UiAction::BuildFromSketch, false, false), (false, false));
-        assert_eq!(toolbar_entry(UiAction::ToggleEditor, true, false), (true, true));
-        assert_eq!(toolbar_entry(UiAction::EditCurrentPattern, false, true), (true, false));
+        let (pattern, viewer) = (DesignStage::Pattern, DesignStage::Viewer);
+        assert_eq!(toolbar_entry(UiAction::BuildFromSketch, pattern, true), (true, false));
+        assert_eq!(toolbar_entry(UiAction::BuildFromSketch, viewer, false), (false, false));
+        assert_eq!(toolbar_entry(UiAction::EditCurrentPattern, viewer, true), (true, false));
+    }
+
+    /// GARANTIZA: las tres pestañas se ven siempre y solo una está activa; en el árbol no se
+    /// ofrece plegar, porque aún no hay pliegues.
+    #[test]
+    fn the_three_tabs_are_always_there_and_exactly_one_is_active() {
+        let tabs = [UiAction::StageTree, UiAction::StagePattern, UiAction::ToggleEditor];
+        for (k, stage) in DesignStage::ORDER.into_iter().enumerate() {
+            let seen = tabs.map(|t| toolbar_entry(t, stage, false));
+            assert!(seen.iter().all(|s| s.0), "{stage:?}");
+            assert_eq!(seen.map(|s| s.1), [k == 0, k == 1, k == 2], "{stage:?}");
+        }
+        for action in [UiAction::BuildFromSketch, UiAction::FoldPhysics] {
+            assert!(!toolbar_entry(action, DesignStage::Tree, false).0);
+        }
     }
 
     /// Sin texto que mostrar no se reserva fila: ni calculando, ni en reposo.
@@ -1107,7 +1137,7 @@ mod status_bar_tests {
                 ctx,
                 &InferenceStateRes::default(),
                 &EditorFeedbackRes::default(),
-                &EditorModeRes(true),
+                DesignStage::Pattern,
                 &EditorPenRes(SegmentAssignment::Mountain),
                 &EditorCursorRes(None),
                 &estado,
@@ -1152,7 +1182,7 @@ mod status_bar_tests {
                 ctx,
                 &InferenceStateRes::default(),
                 &EditorFeedbackRes(feedback.clone()),
-                &EditorModeRes(true),
+                DesignStage::Pattern,
                 &EditorPenRes(SegmentAssignment::Mountain),
                 &EditorCursorRes(None),
                 &FileStatusRes(None),
@@ -1178,8 +1208,12 @@ mod status_bar_tests {
                 shapes = fotograma_con(&ctx, feedback.clone(), f64::from(i) * 0.05, vec![]).0;
             }
             let visible = texto_en(&shapes, "Cancelar").is_some();
-            let regla =
-                toolbar_entry(UiAction::CancelBuild, true, feedback == BuildFeedback::Computing).0;
+            let regla = toolbar_entry(
+                UiAction::CancelBuild,
+                DesignStage::Pattern,
+                feedback == BuildFeedback::Computing,
+            )
+            .0;
             assert_eq!(visible, regla, "{feedback:?}");
         }
         let ctx = egui::Context::default();
