@@ -2032,6 +2032,13 @@ pub(crate) fn adopt_opened(world: &mut World, opened: PendingOpen) {
     *world.resource_mut::<ProjectSessionRes>() =
         ProjectSessionRes::begin(id, writable, fingerprint, document.clone(), adopted_view)
             .named(name);
+    // Sin pliegues todavía, lo primero es la FORMA: se empieza por la pestaña del árbol.
+    if document.is_empty() {
+        world
+            .resource_mut::<crate::editor_ui::EditorStageRes>()
+            .0
+            .go(editor_core::stage::DesignStage::Tree);
+    }
     world.resource_mut::<EditorDocumentRes>().0 = document;
     world.resource_mut::<FileStatusRes>().0 = message;
 }
@@ -2384,6 +2391,7 @@ mod tests {
         world.init_resource::<FileStatusRes>();
         world.init_resource::<ProjectSessionRes>();
         world.init_resource::<SavedOrbitRes>();
+        world.init_resource::<crate::editor_ui::EditorStageRes>();
         world.init_resource::<ViewTransitionRes>();
         adopt_opened(&mut world, nuevo);
         let session = world.resource::<ProjectSessionRes>();

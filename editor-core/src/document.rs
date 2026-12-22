@@ -32,6 +32,7 @@
 //!    parte del estado clonado, así que undo/redo mantiene la estabilidad.
 
 use crate::constraints::Constraint;
+use crate::tree_sketch::TreeSketch;
 use engine::assignment::role::CreaseRole;
 use engine::cp::CreasePattern;
 use engine::planar::{planarize, planarize_with_border, PlanarError, Segment, SegmentAssignment};
@@ -416,6 +417,12 @@ pub struct EditorDocument {
     /// editado a mano.
     #[serde(default)]
     grid_off: bool,
+    /// El ÁRBOL del que sale el patrón (`tree_sketch`). Vive en el documento para que se
+    /// guarde, se autoguarde y se deshaga con él. En SUS unidades, no en las del papel.
+    /// Vacío no se escribe: un proyecto sin árbol produce el mismo archivo que antes. No
+    /// entra en [`EditorDocument::validation_hash`]: no cambia los pliegues.
+    #[serde(default, skip_serializing_if = "TreeSketch::is_empty")]
+    tree: TreeSketch,
     next_id: u64,
 }
 
@@ -606,6 +613,7 @@ impl EditorDocument {
             constraints: Vec::new(),
             grid_families: GridFamilies::default(),
             grid_off: false,
+            tree: TreeSketch::new(),
             next_id: 1,
         })
     }
@@ -845,6 +853,24 @@ impl EditorDocument {
 
     pub fn is_empty(&self) -> bool {
         self.elements.is_empty()
+    }
+
+    /// Sin trazos NI árbol: no hay trabajo que perder. [`Self::is_empty`] solo mira los
+    /// trazos, que es lo que importa para plegar.
+    pub fn is_blank(&self) -> bool {
+        self.elements.is_empty() && self.tree.is_empty()
+    }
+
+    pub fn tree(&self) -> &TreeSketch {
+        &self.tree
+    }
+
+    pub fn tree_mut(&mut self) -> &mut TreeSketch {
+        &mut self.tree
+    }
+
+    pub fn set_tree(&mut self, tree: TreeSketch) {
+        self.tree = tree;
     }
 
     pub fn len(&self) -> usize {
@@ -2908,5 +2934,19 @@ mod tests {
         let mut vacio = doc();
         assert_eq!(vacio.invertible_folds(), 0);
         assert_eq!(vacio.invert_all(), Ok(0));
+    }
+
+    /// GARANTIZA: el árbol viaja con el documento, un proyecto sin árbol se guarda igual que
+    /// antes, y un árbol no cambia la huella de los pliegues.
+    #[test]
+    fn the_tree_is_saved_with_the_document_without_touching_the_creases() {
+        let plain = EditorDocument::default();
+        assert!(!serde_json::to_string(&plain).unwrap().contains("\"tree\""));
+        let mut doc = plain.clone();
+        doc.set_tree(crate::tree_templates::TreeTemplate::Star(4).build());
+        assert_eq!(doc.validation_hash(), plain.validation_hash());
+        assert!(doc.is_empty() && !doc.is_blank(), "sin trazos, pero con trabajo dentro");
+        let json = serde_json::to_string(&doc).unwrap();
+        assert_eq!(serde_json::from_str::<EditorDocument>(&json).unwrap(), doc);
     }
 }

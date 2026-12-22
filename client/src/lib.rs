@@ -102,6 +102,7 @@ pub mod track_layers;
 pub mod track_stages;
 pub mod track_systems;
 pub mod track_view;
+pub mod tree_view;
 pub mod ui;
 pub mod ui_panel;
 #[cfg(not(target_arch = "wasm32"))]

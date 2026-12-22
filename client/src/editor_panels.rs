@@ -17,7 +17,7 @@ use crate::editor_ui::{
     AxiomOutput, EditorAxiomToolRes, EditorClipboardRes, EditorConstraintStateRes,
     EditorContextMenuRes, EditorDocumentRes, EditorFeedbackRes, EditorFocusRes, EditorGridViewRes,
     EditorHistoryRes, EditorModeRes, EditorPenRes, EditorRejectionRes, EditorSelectionRes,
-    EditorStageRes, EditorTool, EditorToolPanels, EditorToolRes, EditorTreeRes,
+    EditorStageRes, EditorTool, EditorToolPanels, EditorToolRes,
 };
 use crate::ui::UiActionMsg;
 use crate::ui_panel::UiAction;
@@ -28,8 +28,6 @@ use editor_core::document::{
     GridSpec, GuideAxis, Paper,
 };
 use editor_core::selection::Selection2D;
-use editor_core::stage::DesignStage;
-use editor_core::tree_sketch;
 use engine::planar::SegmentAssignment;
 
 /// Operación pendiente sobre capas (recolectada durante el pintado para no
@@ -121,7 +119,8 @@ pub fn editor_panels(
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
-    if !mode.0 {
+    // La pestaña del árbol tiene su propio panel (`tree_view`).
+    if !mode.0 || !stage.0.current().pattern_is_interactive() {
         context_menu.0 = None;
         return Ok(());
     }
@@ -129,22 +128,10 @@ pub fn editor_panels(
 
     editor_side_panel(ctx, |ui| {
         ui.add_space(4.0);
-        let current = stage.0.current();
-        // UNA fila para todo: las tres herramientas de pliegue y el ARBOL.
-        // Hubo una barra de fases aparte y se retiró: el modelo por fases es
-        // correcto y se queda por dentro (es lo que atenúa y lo que decide qué
-        // panel se ve), pero gastaba una franja de pantalla para enseñar una
-        // secuencia que el usuario ya tiene clara. Modelo por dentro, un solo
-        // editor por fuera.
         ui.horizontal_wrapped(|ui| {
             let mut tool_button =
                 |ui: &mut egui::Ui, which: EditorTool, label: &str, act: UiAction| {
-                    let active = current == DesignStage::Pattern && tool.0 == which;
-                    if ui.selectable_label(active, label).clicked() {
-                        // Elegir una herramienta de pliegue SIGNIFICA querer ajustar
-                        // el patrón, así que también sale de la fase árbol. Sin esto
-                        // el click no hacía nada visible y parecía roto.
-                        writer.write(UiActionMsg(UiAction::StagePattern));
+                    if ui.selectable_label(tool.0 == which, label).clicked() {
                         writer.write(UiActionMsg(act));
                     }
                 };
@@ -152,44 +139,14 @@ pub fn editor_panels(
             tool_button(ui, EditorTool::Draw, "Dibujar (D)", UiAction::ToolDraw);
             tool_button(ui, EditorTool::Axiom, "Axiomas (A)", UiAction::ToolAxiom);
             tool_button(ui, EditorTool::Hand, "Mano (H)", UiAction::ToolHand);
-            ui.separator();
-            if ui
-                .selectable_label(current == DesignStage::Tree, "Arbol (T)")
-                .on_hover_text(current_hint(DesignStage::Tree))
-                .clicked()
-            {
-                writer.write(UiActionMsg(UiAction::StageTree));
-            }
         });
         ui.separator();
 
         // Solo lectura (T17.1): el resto del panel se ve pero no se puede tocar. La
-        // herramienta y la fase de arriba siguen vivas (mirar no cambia el documento).
+        // herramienta de arriba sigue viva (mirar no cambia el documento).
         if !session.allows_edits() {
             ui.disable();
         }
-        // FASE ÁRBOL (8.10): el panel es SUYO entero. Lo que se quería arreglar
-        // es exactamente esto — el árbol vivía apretado entre la pluma y las
-        // capas, que no pintan nada mientras describes la forma del modelo.
-        if current == DesignStage::Tree {
-            if tree_panel(ui, &mut panels.tree, document.0.paper_size()) {
-                writer.write(UiActionMsg(UiAction::DesignFromTree));
-            }
-            ui.add_space(6.0);
-            ui.separator();
-            let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0, &mut panels.view.0);
-            mutated |= paper_mutated;
-            if paper_reset {
-                forget_the_old_drawing(
-                    &mut rejection.0,
-                    &mut feedback.0,
-                    &mut focus.0,
-                    &mut panels.view.0,
-                );
-            }
-            return;
-        }
-
         // Pluma. Elegir pluma —por BOTÓN o por tecla M/V/X— significa querer
         // DIBUJAR con ella, así que además activa la herramienta Dibujar. Sin
         // esto, cambiar de pluma con la herramienta Seleccionar activa no hacía
@@ -1187,80 +1144,6 @@ fn assignment_label(a: SegmentAssignment) -> &'static str {
         SegmentAssignment::Cut => "Corte",
         SegmentAssignment::Unfolded => "Sin plegar",
     }
-}
-
-/// Panel de la herramienta de ÁRBOL. Devuelve `true` si se pide DISEÑAR.
-///
-/// El semáforo no lo decide este panel: lo decide `TreeSketch::status`, que es
-/// puro y está testeado contra el motor. Aquí solo se pinta. Duplicar la regla
-/// «cuándo se puede generar» en la UI es exactamente cómo se acaba con un botón
-/// habilitado que revienta al pulsarlo.
-fn tree_panel(ui: &mut egui::Ui, tree: &mut EditorTreeRes, paper: f64) -> bool {
-    ui.label("Arbol (muñeco de palos)");
-    ui.weak(
-        "Click en vacio: nueva punta desde el nodo blanco. Click en un nodo: seleccionarlo. Arrastrar: moverlo. Supr: borrarlo.",
-    );
-    ui.add_space(4.0);
-
-    let status = tree.sketch.status();
-    let (color, text) = match &status {
-        tree_sketch::SketchStatus::Empty => (
-            egui::Color32::GRAY,
-            "Dibuja al menos dos nodos: uno por cada punta del modelo.".to_string(),
-        ),
-        tree_sketch::SketchStatus::Incomplete { unconnected } => (
-            egui::Color32::from_rgb(230, 170, 60),
-            format!("{unconnected} nodo(s) sueltos: unelos al resto del muñeco."),
-        ),
-        tree_sketch::SketchStatus::Ready { leaves } => (
-            egui::Color32::from_rgb(90, 200, 110),
-            format!("Listo: {leaves} puntas. Cada punta sera una solapa del modelo."),
-        ),
-        tree_sketch::SketchStatus::Invalid { reason } => {
-            (egui::Color32::from_rgb(230, 90, 80), reason.clone())
-        }
-    };
-    ui.colored_label(color, text);
-
-    if let Some(err) = &tree.last_error {
-        ui.colored_label(egui::Color32::from_rgb(230, 90, 80), err);
-    }
-
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label(format!("Nodos: {}", tree.sketch.nodes().len()));
-        ui.label(format!("Huesos: {}", tree.sketch.edges().len()));
-    });
-    ui.weak(format!("Papel actual: {paper:.2} (se usa tal cual para el empaquetado)"));
-
-    ui.add_space(6.0);
-    // La frontera REAL, medida y fijada en tests. El semaforo de arriba dice si
-    // el ARBOL es valido; esto dice si el motor sabra convertirlo, que es otra
-    // pregunta y hoy la respuesta es «casi nunca». Callarlo seria vender humo.
-    ui.colored_label(
-        egui::Color32::from_rgb(230, 170, 60),
-        "El diseño automatico esta INCOMPLETO: hoy solo convierte la estrella de 4 puntas. Los demas arboles fallan con motivo.",
-    );
-    ui.add_space(4.0);
-    let generate = ui
-        .add_enabled(status.is_ready(), egui::Button::new("Generar patron"))
-        .on_hover_text(
-            "Empaqueta las puntas en el papel y rellena con la molecula universal. La escala que encuentra es una COTA INFERIOR del optimo: el empaquetado optimo es NP-duro.",
-        )
-        .clicked();
-
-    if ui.button("Borrar arbol").clicked() {
-        tree.sketch = tree_sketch::TreeSketch::new();
-        tree.selected = None;
-        tree.last_error = None;
-    }
-    generate
-}
-
-/// Pista de una fase, para el tooltip del botón. La fase sigue existiendo en el
-/// modelo aunque ya no tenga barra propia.
-fn current_hint(s: DesignStage) -> &'static str {
-    s.hint()
 }
 
 #[cfg(test)]

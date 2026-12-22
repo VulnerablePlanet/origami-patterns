@@ -161,16 +161,19 @@ pub enum Surface {
 /// no cubre flechas (◀/▶) ni acentos, y un glifo ausente se pinta como hueco.
 /// El orden es el de pintado dentro de cada superficie.
 pub const ACTION_CATALOG: &[ButtonSpec] = &[
-    // Historial PRIMERO (extremo izquierdo de la barra): deshacer es la red de
+    // Las PESTAÑAS primero, en el orden del trabajo: forma, pliegues, plegado.
+    ButtonSpec { label: "Arbol (T)", action: UiAction::StageTree, surface: Surface::Toolbar },
+    ButtonSpec {
+        label: "Patron 2D (P)",
+        action: UiAction::StagePattern,
+        surface: Surface::Toolbar,
+    },
+    ButtonSpec { label: "Vista 3D (E)", action: UiAction::ToggleEditor, surface: Surface::Toolbar },
+    // Historial a continuación, siempre a la vista: deshacer es la red de
     // seguridad del dibujo, y tenerla a la vista invita a experimentar.
     ButtonSpec { label: "Deshacer (Ctrl+Z)", action: UiAction::Undo, surface: Surface::Toolbar },
     ButtonSpec { label: "Rehacer (Ctrl+Y)", action: UiAction::Redo, surface: Surface::Toolbar },
     // Barra compacta: el flujo principal del editor, siempre a la mano.
-    ButtonSpec {
-        label: "Editor 2D/3D (E)",
-        action: UiAction::ToggleEditor,
-        surface: Surface::Toolbar,
-    },
     ButtonSpec {
         label: "Seleccionar (S)",
         action: UiAction::ToolSelect,
@@ -179,12 +182,6 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
     ButtonSpec { label: "Dibujar (D)", action: UiAction::ToolDraw, surface: Surface::EditorPanel },
     ButtonSpec { label: "Axiomas (A)", action: UiAction::ToolAxiom, surface: Surface::EditorPanel },
     ButtonSpec { label: "Mano (H)", action: UiAction::ToolHand, surface: Surface::EditorPanel },
-    ButtonSpec { label: "Arbol (T)", action: UiAction::StageTree, surface: Surface::EditorPanel },
-    ButtonSpec {
-        label: "Patron (P)",
-        action: UiAction::StagePattern,
-        surface: Surface::EditorPanel,
-    },
     ButtonSpec {
         label: "Generar patron (Shift+T)",
         action: UiAction::DesignFromTree,
@@ -340,16 +337,10 @@ impl HelpRow {
 /// fuente proporcional de egui, que sí los trae.
 pub const HELP: &[HelpRow] = &[
     HelpRow::Section("Editor 2D"),
-    HelpRow::Key("E", "Modo editor 2D: diseñar el patrón de pliegues"),
+    HelpRow::Key("E", "Cambia entre la vista 3D y la pestaña de edición en la que estabas"),
     HelpRow::Key("D / S / A", "Herramienta: Dibujar / Seleccionar / Axiomas"),
-    HelpRow::Key(
-        "T",
-        concat!(
-            "ÁRBOL: describes la FORMA con un muñeco de palos y el motor DERIVA el patrón. ",
-            "Una punta = una solapa. El patrón queda atenuado y no roba el ratón mientras tanto."
-        ),
-    ),
-    HelpRow::Key("P", "Vuelve a los pliegues (lo mismo que elegir una herramienta o una pluma)"),
+    HelpRow::Key("T", "Pestaña ÁRBOL: para diseñar la FORMA con un muñeco de palos. Una punta = una solapa."),
+    HelpRow::Key("P", "Pestaña PATRÓN 2D: los pliegues sobre el papel"),
     HelpRow::Key("H", "Herramienta MANO: el botón izquierdo mueve el papel desde cualquier sitio"),
     HelpRow::Key(
         "Espacio+BIzq",
@@ -416,8 +407,21 @@ pub const HELP: &[HelpRow] = &[
         ),
     ),
     HelpRow::Section("Fase árbol"),
-    HelpRow::Key("Click", "En vacío: nueva punta desde el nodo blanco. Sobre un nodo: seleccionarlo."),
-    HelpRow::Key("Supr", "Borra el nodo seleccionado (solo puntas: borrar una unión partiría el muñeco)"),
+    HelpRow::Key(
+        "D · arrastrar",
+        "Desde un nodo saca una punta (soltar sobre otro nodo los une). Alt: sin ajuste",
+    ),
+    HelpRow::Key(
+        "D · clic",
+        "En vacío: punta desde el nodo elegido. Sobre un hueso: añade una articulación",
+    ),
+    HelpRow::Key("S · arrastrar", "Mueve un nodo o una rama. En vacío: rectángulo de selección"),
+    HelpRow::Key("Doble clic", "Elige la rama entera. Con Shift y clic se eligen varios nodos"),
+    HelpRow::Key("Ctrl+D en el árbol", "Duplica la rama elegida en el primer hueco libre"),
+    HelpRow::Key("M / Shift+M", "Refleja la rama a los lados / arriba y abajo"),
+    HelpRow::Key("Ctrl+C / Ctrl+V", "Copia una rama y la pega en otro nodo"),
+    HelpRow::Key("Supr en el árbol", "Borra lo elegido sin dejar trozos sueltos"),
+    HelpRow::Key("Botón derecho", "Todas las operaciones de la rama: repetir en círculo, dividir..."),
     HelpRow::Key(
         "Shift+T",
         concat!(

@@ -473,7 +473,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorDocumentRes>()
             .init_resource::<editor_ui::EditorToolRes>()
             .init_resource::<editor_ui::EditorAxiomToolRes>()
-            .init_resource::<editor_ui::EditorTreeRes>()
+            .init_resource::<crate::tree_view::EditorTreeRes>()
             .init_resource::<editor_ui::EditorStageRes>()
             .init_resource::<editor_ui::EditorConstraintStateRes>()
             .init_resource::<editor_ui::EditorGridViewRes>()
@@ -546,6 +546,7 @@ impl Plugin for ClientPlugin {
                 (
                     ui::workspace_ui,
                     editor_panels::editor_panels,
+                    crate::tree_view::tree_view_ui,
                     file_io::file_windows,
                     file_io::poll_picked_file,
                     // El diálogo de alerta va ANTES de publicar el hover: su fondo
@@ -605,17 +606,26 @@ impl Plugin for ClientPlugin {
                         interaction_input,
                         // La vista y las GUÍAS van antes que las herramientas:
                         // el gesto de guía reclama el LMB (6.4).
-                        editor_ui::editor_view_input,
-                        editor_ui::editor_guide_input.run_if(crate::read_only::editor_writable),
-                        editor_ui::editor_draw_input.run_if(crate::read_only::editor_writable),
-                        editor_ui::editor_select_input.run_if(crate::read_only::editor_writable),
-                        editor_ui::editor_axiom_input.run_if(crate::read_only::editor_writable),
+                        // Solo en la pestaña del patrón: en la del árbol el ratón
+                        // y el teclado son de `tree_view`.
+                        (
+                            editor_ui::editor_view_input,
+                            (
+                                editor_ui::editor_guide_input,
+                                editor_ui::editor_draw_input,
+                                editor_ui::editor_select_input,
+                                editor_ui::editor_axiom_input,
+                            )
+                                .chain()
+                                .run_if(crate::read_only::editor_writable),
+                        )
+                            .chain()
+                            .run_if(crate::tree_view::in_pattern_stage),
                         // FASE ÁRBOL agrupada: el tuple llegaba a 21 sistemas y
                         // Bevy admite 20. Agrupar por SIGNIFICADO —lo que es del
                         // árbol, junto— en vez de partir por donde cayó el corte.
                         (
                             editor_ui::editor_stage_input,
-                            editor_ui::editor_tree_input.run_if(crate::read_only::editor_writable),
                             editor_ui::editor_design_from_tree
                                 .run_if(crate::read_only::editor_writable),
                         )
@@ -623,11 +633,11 @@ impl Plugin for ClientPlugin {
                         // Lanzar y recoger la construcción 3D, en ese orden.
                         (
                             editor_ui::editor_cancel_build,
-                            editor_ui::editor_build,
+                            editor_ui::editor_build.run_if(crate::tree_view::in_pattern_stage),
                             editor_ui::editor_build_finish,
                         )
                             .chain(),
-                        editor_ui::editor_fold_physics,
+                        editor_ui::editor_fold_physics.run_if(crate::tree_view::in_pattern_stage),
                         editor_ui::edit_current_pattern.run_if(crate::read_only::editor_writable),
                         // Arranca/detiene la simulación física del modelo 3D (8.7).
                         physics_mode_toggle,
@@ -688,7 +698,7 @@ impl Plugin for ClientPlugin {
                         // «Calcular montes y valles»: avanza a trozos y aplica (deshacible).
                         crate::mv_assign_ui::drive_mv_assign
                             .run_if(crate::read_only::editor_writable),
-                        editor_ui::draw_editor,
+                        editor_ui::draw_editor.run_if(crate::tree_view::in_pattern_stage),
                         ui::toggle_help,
                         // El cursor refleja el estado YA resuelto de este frame.
                         drag_cursor,
