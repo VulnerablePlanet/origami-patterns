@@ -1327,60 +1327,6 @@ fn physics_warning(report: &ValidationReport, reason: PhysicsReason) -> Option<S
     }
 }
 
-/// Cruza el PUENTE: del muñeco de palos al crease pattern (8.10).
-///
-/// Aquí está el cambio de nivel que le faltaba al editor. Las herramientas de
-/// dibujo trabajan sobre pliegues y chocan contra Kawasaki y Maekawa; esta pide
-/// una FORMA y deja que el motor derive un patrón que pliega por construcción.
-///
-/// El resultado entra al historial como UN cambio más: conserva el árbol del que
-/// sale, y `Ctrl+Z` devuelve los pliegues que hubiera antes. Así se puede volver al
-/// árbol, retocarlo y generar otra vez sin miedo a perder nada.
-#[allow(clippy::too_many_arguments)]
-pub fn editor_design_from_tree(
-    mut actions: MessageReader<UiActionMsg>,
-    keys: Res<ButtonInput<KeyCode>>,
-    mode: Res<EditorModeRes>,
-    mut document: ResMut<EditorDocumentRes>,
-    mut history: ResMut<EditorHistoryRes>,
-    mut selection: ResMut<EditorSelectionRes>,
-    mut view: ResMut<EditorViewRes>,
-    mut feedback: ResMut<EditorFeedbackRes>,
-    mut stage: ResMut<EditorStageRes>,
-) {
-    let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
-    let by_key = shift && keys.just_pressed(KeyCode::KeyT);
-    let requested = actions.read().any(|m| m.0 == UiAction::DesignFromTree) || by_key;
-    if !requested || !mode.0 {
-        return;
-    }
-    let paper = document.0.paper_size();
-    match editor_core::generators::tree_design_from_sketch(document.0.tree(), paper) {
-        Ok(mut doc) => {
-            crate::file_io::ensure_usable_grid(&mut doc);
-            doc.set_tree(document.0.tree().clone());
-            view.0 = view_after_history(view.0, document.0.paper_extent(), doc.paper_extent());
-            document.0 = doc;
-            history.0.push_if_changed(document.0.clone());
-            selection.0.clear();
-            selection.0.set_hover(None);
-            feedback.0 = BuildFeedback::Idle;
-            // Y se SALE de la fase árbol, por el mismo motivo que un generador:
-            // traer un patrón al editor es ir a ajustarlo. Sin esto el patrón
-            // recién nacido aparecía atenuado y sin ratón —la fase árbol quita
-            // el ratón a lo que atenúa— y parecía que no hubiera pasado nada.
-            // Los dos caminos que producen un patrón deben terminar igual.
-            stage.0.go(DesignStage::Pattern);
-        }
-        // El diseño puede fallar por motivos REALES y declarados —el
-        // empaquetado no cabe, un polígono activo no es convexo—, no por un
-        // fallo del programa. Se enseña el motivo tal cual lo nombra el motor.
-        Err(err) => {
-            feedback.0 = BuildFeedback::Rejected(format!("No se pudo diseñar: {err}"));
-        }
-    }
-}
-
 /// Cambios de PESTAÑA por atajo (`T` / `P`) o por clic en la barra (8.10).
 ///
 /// El visor NO se atiende aquí: a él se va con `E` ([`editor_toggle`]) o con «Simular en
@@ -1411,7 +1357,7 @@ pub fn editor_stage_input(
     let shift = keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight);
     if mode.0 && !ctrl && !shift {
         // `Shift+T` es GENERAR el patrón, no cambiar de pestaña (ver
-        // `editor_design_from_tree`); por eso la guarda de shift.
+        // `tree_design::start_tree_design`); por eso la guarda de shift.
         if keys.just_pressed(KeyCode::KeyT) {
             requested = Some(DesignStage::Tree);
         }

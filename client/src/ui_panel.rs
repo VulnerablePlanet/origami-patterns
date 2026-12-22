@@ -67,9 +67,8 @@ pub enum UiAction {
     /// Ir a la FASE PATRÓN (tecla `P`): ajustar los pliegues con la pluma, los
     /// cortes, los axiomas y las capas.
     StagePattern,
-    /// DISEÑAR el patrón a partir del boceto de árbol (8.10). Es la acción que
-    /// cruza el puente: del muñeco de palos al crease pattern, por el camino
-    /// completo de Lang (empaquetado → polígonos activos → molécula universal).
+    /// DISEÑAR el patrón a partir del árbol dibujado (`tree_design`): del muñeco de palos al
+    /// patrón, en segundo plano.
     DesignFromTree,
     /// (RE)INICIA la física del papel sobre el patrón que se está viendo (tecla
     /// `F5`): lo deja plano y listo para plegar con la rueda. No alterna: apagarla

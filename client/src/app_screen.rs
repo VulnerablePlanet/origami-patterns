@@ -44,6 +44,7 @@ use crate::mv_assign_ui::MvAssignRes;
 use crate::project_session::ProjectSessionRes;
 use crate::project_store::{poll_store_replies, StoreReplyMsg};
 use crate::projects_ui::{adopt_opened, PendingOpenRes};
+use crate::tree_design::TreeDesignRes;
 use crate::tree_view::EditorTreeRes;
 use crate::ui::UiHoverRes;
 
@@ -141,6 +142,7 @@ macro_rules! for_each_session_resource {
             EditorToolRes,
             EditorAxiomToolRes,
             EditorTreeRes,
+            TreeDesignRes,
             EditorStageRes,
             EditorConstraintStateRes,
             EditorGridViewRes,

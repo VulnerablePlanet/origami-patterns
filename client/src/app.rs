@@ -474,6 +474,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorToolRes>()
             .init_resource::<editor_ui::EditorAxiomToolRes>()
             .init_resource::<crate::tree_view::EditorTreeRes>()
+            .init_resource::<crate::tree_design::TreeDesignRes>()
             .init_resource::<editor_ui::EditorStageRes>()
             .init_resource::<editor_ui::EditorConstraintStateRes>()
             .init_resource::<editor_ui::EditorGridViewRes>()
@@ -626,7 +627,11 @@ impl Plugin for ClientPlugin {
                         // árbol, junto— en vez de partir por donde cayó el corte.
                         (
                             editor_ui::editor_stage_input,
-                            editor_ui::editor_design_from_tree
+                            (
+                                crate::tree_design::start_tree_design,
+                                crate::tree_design::finish_tree_design,
+                            )
+                                .chain()
                                 .run_if(crate::read_only::editor_writable),
                         )
                             .chain(),

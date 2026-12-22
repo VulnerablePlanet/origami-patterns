@@ -99,62 +99,122 @@ pub struct GridDesign {
     pub layers: Layers,
 }
 
-/// Diseña el patrón de `tree` en un papel cuadrado de lado `paper`.
-///
-/// `keep_going` se consulta a menudo; si devuelve `false`, sale [`GridDesignError::Cancelled`].
+/// El diseño como trabajo REANUDABLE: cada [`GridDesigner::step`] prueba una colocación, de
+/// milisegundos a unas décimas de segundo. Lo usa quien no puede bloquear su hilo.
+#[derive(Debug, Clone)]
+pub struct GridDesigner {
+    tree: GridTree,
+    paper: f64,
+    options: GridDesignOptions,
+    /// La rejilla más pequeña de cada estilo; se busca en el primer paso.
+    smallest: Option<[i32; 2]>,
+    tried: usize,
+    conflicts: u64,
+    last: LayerFailure,
+}
+
+impl GridDesigner {
+    pub fn new(
+        tree: &Tree,
+        paper: f64,
+        options: GridDesignOptions,
+    ) -> Result<GridDesigner, GridDesignError> {
+        if !paper.is_finite() || paper <= 0.0 {
+            return Err(GridDesignError::InvalidPaper(paper));
+        }
+        Ok(GridDesigner {
+            tree: GridTree::new(tree),
+            paper,
+            options,
+            smallest: None,
+            tried: 0,
+            conflicts: 0,
+            last: LayerFailure::Budget,
+        })
+    }
+
+    /// Un paso. `None` = hay que seguir. `keep_going` se consulta a menudo; si devuelve `false`,
+    /// sale [`GridDesignError::Cancelled`].
+    pub fn step(
+        &mut self,
+        keep_going: &mut dyn FnMut() -> bool,
+    ) -> Option<Result<GridDesign, GridDesignError>> {
+        self.advance(keep_going).transpose()
+    }
+
+    fn advance(
+        &mut self,
+        keep_going: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<GridDesign>, GridDesignError> {
+        let seed = self.options.seed;
+        let [compact, border] = match self.smallest {
+            Some(s) => s,
+            None => {
+                let mut find =
+                    |style| place(&self.tree, style, 0, seed, keep_going).map(|p| p.grid);
+                *self.smallest.insert([find(Style::Compact)?, find(Style::Border)?])
+            }
+        };
+        let k = self.tried;
+        if k >= self.options.placements.max(1) {
+            return Err(GridDesignError::NoLayers { tried: k, last: self.last });
+        }
+        // Vueltas de `ROUND` colocaciones; en cada una se cede una unidad más de papel.
+        let (style, grid) =
+            if k % ROUND < COMPACT { (Style::Compact, compact) } else { (Style::Border, border) };
+        let grid = grid + (k / ROUND) as i32;
+        let placement = place(&self.tree, style, grid, seed.wrapping_add(k as u64), keep_going)?;
+        let folding = Folding::new(&self.tree, &placement).map_err(GridDesignError::Internal)?;
+        let result = layers::solve(&self.tree, &folding, self.options.conflicts, keep_going);
+        self.tried += 1;
+        let layers = match result {
+            Ok((layers, spent)) => {
+                self.conflicts += spent;
+                layers
+            }
+            Err((LayerFailure::Cancelled, _)) => return Err(GridDesignError::Cancelled),
+            Err((why, spent)) => {
+                self.conflicts += spent;
+                self.last = why;
+                return Ok(None);
+            }
+        };
+        layers.check(&self.tree, &folding).map_err(GridDesignError::Internal)?;
+        let pattern = pattern(&folding, &layers, self.paper)?;
+        let unit = self.paper / f64::from(placement.grid);
+        let tips = self
+            .tree
+            .leaves
+            .iter()
+            .zip(&placement.tips)
+            .map(|(&n, &[x, y])| (n, Point2::new(f64::from(x), f64::from(y)) * unit))
+            .collect();
+        Ok(Some(GridDesign {
+            pattern,
+            grid: placement.grid,
+            tips,
+            length_error: self.tree.length_error,
+            tried: self.tried,
+            conflicts: self.conflicts,
+            folding,
+            layers,
+        }))
+    }
+}
+
+/// Diseña el patrón de `tree` en un papel cuadrado de lado `paper`, de una vez.
 pub fn design_on_grid(
     tree: &Tree,
     paper: f64,
     options: &GridDesignOptions,
     keep_going: &mut dyn FnMut() -> bool,
 ) -> Result<GridDesign, GridDesignError> {
-    if !paper.is_finite() || paper <= 0.0 {
-        return Err(GridDesignError::InvalidPaper(paper));
-    }
-    let grid_tree = GridTree::new(tree);
-    let mut conflicts = 0;
-    let mut last = LayerFailure::Budget;
-    let mut smallest =
-        |style| place(&grid_tree, style, 0, options.seed, keep_going).map(|p| p.grid);
-    let (compact, border) = (smallest(Style::Compact)?, smallest(Style::Border)?);
-    for k in 0..options.placements.max(1) {
-        let seed = options.seed.wrapping_add(k as u64);
-        // Vueltas de `ROUND` colocaciones; en cada una se cede una unidad más de papel.
-        let (style, grid) =
-            if k % ROUND < COMPACT { (Style::Compact, compact) } else { (Style::Border, border) };
-        let placement = place(&grid_tree, style, grid + (k / ROUND) as i32, seed, keep_going)?;
-        let folding = Folding::new(&grid_tree, &placement).map_err(GridDesignError::Internal)?;
-        match layers::solve(&grid_tree, &folding, options.conflicts, keep_going) {
-            Ok((layers, spent)) => {
-                conflicts += spent;
-                layers.check(&grid_tree, &folding).map_err(GridDesignError::Internal)?;
-                let pattern = pattern(&folding, &layers, paper)?;
-                let unit = paper / f64::from(placement.grid);
-                let tips = grid_tree
-                    .leaves
-                    .iter()
-                    .zip(&placement.tips)
-                    .map(|(&n, &[x, y])| (n, Point2::new(f64::from(x), f64::from(y)) * unit))
-                    .collect();
-                return Ok(GridDesign {
-                    pattern,
-                    grid: placement.grid,
-                    tips,
-                    length_error: grid_tree.length_error,
-                    tried: k + 1,
-                    conflicts,
-                    folding,
-                    layers,
-                });
-            }
-            Err((LayerFailure::Cancelled, _)) => return Err(GridDesignError::Cancelled),
-            Err((why, spent)) => {
-                conflicts += spent;
-                last = why;
-            }
+    let mut designer = GridDesigner::new(tree, paper, *options)?;
+    loop {
+        if let Some(result) = designer.step(keep_going) {
+            return result;
         }
     }
-    Err(GridDesignError::NoLayers { tried: options.placements.max(1), last })
 }
 
 /// El patrón con sus montes y valles, comprobado.

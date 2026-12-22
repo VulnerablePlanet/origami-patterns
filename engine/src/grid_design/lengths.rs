@@ -4,8 +4,13 @@ use crate::tree::{NodeId, Tree};
 
 /// Error relativo de longitud que se acepta al redondear (criterio 6 de la propuesta).
 pub const MAX_LENGTH_ERROR: f64 = 0.05;
+/// Unidades de punta a punta a partir de las cuales deja de merecer la pena: cada unidad más son
+/// más pliegues, y con longitudes dibujadas a ojo salían papeles de 700 caras que nadie dobla.
+const COMFORTABLE_SPAN: f64 = 24.0;
+/// Error que se acepta para no pasar de [`COMFORTABLE_SPAN`].
+const MAX_COARSE_ERROR: f64 = 0.25;
 /// En cuántas unidades se parte como mucho el hueso más corto para cumplirlo.
-const MAX_SUBDIVISION: u32 = 20;
+const MAX_SUBDIVISION: f64 = 20.0;
 
 /// El árbol con longitudes enteras, visto desde su centro.
 #[derive(Debug, Clone, PartialEq)]
@@ -74,23 +79,47 @@ impl GridTree {
     }
 }
 
-/// Longitudes enteras (mínimo 1) y el error que cuesta: el número MENOR de unidades con el que
-/// ningún hueso se aparta más de [`MAX_LENGTH_ERROR`]; si no lo hay, el mejor de los probados.
+/// Longitudes enteras (mínimo 1) y el error que cuesta: la unidad más GRUESA con la que ningún
+/// hueso se aparta más de [`MAX_LENGTH_ERROR`]. Cuanto más gruesa, menos pliegues. Si para eso hay
+/// que pasar de [`COMFORTABLE_SPAN`], la que menos error dé sin pasar.
 fn whole_lengths(tree: &Tree) -> (Vec<i32>, f64) {
-    let shortest = tree.edges().iter().map(|e| e.length).fold(f64::INFINITY, f64::min);
+    let lengths: Vec<f64> = tree.edges().iter().map(|e| e.length).collect();
+    let shortest = lengths.iter().copied().fold(f64::INFINITY, f64::min);
+    // Al engrosar la unidad, la condición deja de cumplirse justo cuando un hueso de `w`
+    // unidades llega al error máximo: solo hay que probar esas.
+    let finest = shortest / MAX_SUBDIVISION;
+    let mut units = vec![finest];
+    for &l in &lengths {
+        let most = l * (1.0 + MAX_LENGTH_ERROR);
+        let mut w = 1.0;
+        while most / w > finest && w < 1e4 {
+            units.push(most / w);
+            w += 1.0;
+        }
+    }
+    units.sort_unstable_by(|a, b| b.total_cmp(a));
     let mut best: Option<(Vec<i32>, f64)> = None;
-    for k in 1..=MAX_SUBDIVISION {
-        let unit = shortest / f64::from(k);
-        let whole: Vec<i32> =
-            tree.edges().iter().map(|e| (e.length / unit).round().clamp(1.0, 1e6) as i32).collect();
-        let error = tree
-            .edges()
+    let tips = tree.leaves();
+    let span = tips
+        .iter()
+        .flat_map(|&a| tips.iter().filter_map(move |&b| tree.path_length(a, b).ok()))
+        .fold(0.0, f64::max);
+    for unit in units {
+        if span / unit > COMFORTABLE_SPAN && best.as_ref().is_some_and(|b| b.1 <= MAX_COARSE_ERROR)
+        {
+            break;
+        }
+        let whole: Vec<f64> = lengths.iter().map(|l| (l / unit).round().clamp(1.0, 1e6)).collect();
+        // Con esos enteros, la escala que reparte el error por igual entre el que más se alarga
+        // y el que más se acorta.
+        let (low, high) = whole
             .iter()
-            .zip(&whole)
-            .map(|(e, &w)| (f64::from(w) * unit / e.length - 1.0).abs())
-            .fold(0.0, f64::max);
+            .zip(&lengths)
+            .map(|(w, l)| w / l)
+            .fold((f64::INFINITY, 0.0_f64), |(a, b), r| (a.min(r), b.max(r)));
+        let error = (high - low) / (high + low);
         if best.as_ref().is_none_or(|b| error < b.1 - 1e-12) {
-            best = Some((whole, error));
+            best = Some((whole.iter().map(|&w| w as i32).collect(), error));
         }
         if best.as_ref().is_some_and(|b| b.1 <= MAX_LENGTH_ERROR) {
             break;
@@ -115,9 +144,22 @@ mod tests {
         let g = GridTree::new(&tree(4, &[(0, 1, 0.2), (0, 2, 0.3), (0, 3, 0.2)]));
         assert_eq!(g.between[0][1], 5);
         assert!(g.length_error < 1e-9);
+        // Un 3 % de diferencia no merece otra rejilla: se reparte entre los dos y se dice.
         let g = GridTree::new(&tree(4, &[(0, 1, 1.0), (0, 2, 1.03), (0, 3, 1.0)]));
         assert_eq!(g.between[0][1], 2);
-        assert!((g.length_error - 0.03 / 1.03).abs() < 1e-9, "{}", g.length_error);
+        assert!((g.length_error - 0.03 / 2.03).abs() < 1e-9, "{}", g.length_error);
+    }
+
+    /// Longitudes a ojo: antes que una rejilla enorme, una aproximación, y se dice cuánto.
+    #[test]
+    fn lengths_drawn_by_eye_do_not_blow_up_the_grid() {
+        let g = GridTree::new(&tree(
+            6,
+            &[(0, 1, 3.13), (0, 2, 1.37), (0, 3, 2.71), (0, 4, 1.93), (0, 5, 3.61)],
+        ));
+        let span = g.between.iter().flatten().max().unwrap();
+        assert!(*span <= 25, "{span} unidades");
+        assert!(g.length_error > 0.0 && g.length_error <= MAX_COARSE_ERROR, "{}", g.length_error);
     }
 
     #[test]

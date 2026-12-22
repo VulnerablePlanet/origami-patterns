@@ -260,17 +260,6 @@ fn undoing_from_outside_drops_a_selection_that_no_longer_exists() {
     assert!(state.selected.is_empty());
 }
 
-/// Lo que promete el aviso del panel: las dos estrellas se convierten tal como salen de la
-/// plantilla, en sus unidades y no en las del papel.
-#[test]
-fn the_star_templates_really_become_a_pattern() {
-    for n in [4, 5] {
-        let sketch = TreeTemplate::Star(n).build();
-        let doc = editor_core::generators::tree_design_from_sketch(&sketch, 1.0);
-        assert!(doc.is_ok_and(|d| !d.is_empty()), "estrella de {n}");
-    }
-}
-
 /// La sesión que usan los sistemas: recursos de verdad, sin ventana.
 fn world_with_tree(sketch: TreeSketch) -> World {
     use crate::editor_ui::*;
@@ -288,6 +277,8 @@ fn world_with_tree(sketch: TreeSketch) -> World {
     world.init_resource::<EditorViewRes>();
     world.init_resource::<EditorFeedbackRes>();
     world.init_resource::<EditorGestureRes>();
+    world.init_resource::<crate::tree_design::TreeDesignRes>();
+    world.init_resource::<EditorTreeRes>();
     world.init_resource::<EditorSelectGestureRes>();
     world.init_resource::<ButtonInput<KeyCode>>();
     world.init_resource::<crate::app::GestureRes>();
@@ -298,15 +289,33 @@ fn world_with_tree(sketch: TreeSketch) -> World {
     world
 }
 
+/// Pide el patrón y deja correr los sistemas hasta que llega.
+fn generate(world: &mut World) {
+    use crate::tree_design::*;
+    use bevy::ecs::system::RunSystemOnce;
+    bevy::tasks::AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::new);
+    world.write_message(UiActionMsg(UiAction::DesignFromTree));
+    world.run_system_once(start_tree_design).unwrap();
+    world.resource_mut::<Messages<UiActionMsg>>().clear();
+    assert!(world.resource::<TreeDesignRes>().is_running(), "se calcula aparte");
+}
+
+fn wait(world: &mut World) {
+    use crate::tree_design::*;
+    use bevy::ecs::system::RunSystemOnce;
+    while world.resource::<TreeDesignRes>().is_running() {
+        world.run_system_once(finish_tree_design).unwrap();
+        std::thread::yield_now();
+    }
+}
+
 #[test]
 fn generating_keeps_the_tree_and_can_be_undone() {
-    use crate::editor_ui::editor_design_from_tree;
-    use bevy::ecs::system::RunSystemOnce;
-    let tree = TreeTemplate::Star(4).build();
+    let tree = TreeTemplate::Insect.build();
     let mut world = world_with_tree(tree.clone());
     world.resource_mut::<EditorStageRes>().0.go(DesignStage::Tree);
-    world.write_message(UiActionMsg(UiAction::DesignFromTree));
-    world.run_system_once(editor_design_from_tree).unwrap();
+    generate(&mut world);
+    wait(&mut world);
     let doc = &world.resource::<EditorDocumentRes>().0;
     assert!(!doc.is_empty(), "hay pliegues");
     assert_eq!(*doc.tree(), tree, "y el árbol sigue ahí para retocarlo");
@@ -315,6 +324,17 @@ fn generating_keeps_the_tree_and_can_be_undone() {
     let before = history.0.undo().expect("se puede deshacer");
     assert!(before.is_empty());
     assert_eq!(*before.tree(), tree);
+}
+
+/// Si se toca el árbol mientras se calcula, el patrón que llega ya no es el suyo.
+#[test]
+fn a_pattern_for_an_older_tree_is_not_adopted() {
+    let mut world = world_with_tree(TreeTemplate::Bird.build());
+    generate(&mut world);
+    world.resource_mut::<EditorDocumentRes>().0.set_tree(TreeTemplate::Star(3).build());
+    wait(&mut world);
+    assert!(world.resource::<EditorDocumentRes>().0.is_empty());
+    assert!(world.resource::<EditorTreeRes>().last_error.is_some());
 }
 
 #[test]

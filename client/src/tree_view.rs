@@ -129,6 +129,8 @@ enum Gesture {
 pub struct EditorTreeRes {
     pub selected: Vec<usize>,
     pub last_error: Option<String>,
+    /// Se está calculando el patrón (`tree_design`).
+    pub designing: bool,
     gesture: Option<Gesture>,
     /// Lo que se dibuja a un lado aparece también al otro.
     pub symmetry: bool,
@@ -147,6 +149,7 @@ impl Default for EditorTreeRes {
         EditorTreeRes {
             selected: Vec::new(),
             last_error: None,
+            designing: false,
             gesture: None,
             symmetry: false,
             snap: true,
@@ -456,6 +459,7 @@ pub fn tree_view_ui(
     mut document: ResMut<EditorDocumentRes>,
     mut history: ResMut<EditorHistoryRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
+    design: Res<crate::tree_design::TreeDesignRes>,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     if stage.0.current() != DesignStage::Tree {
@@ -465,6 +469,7 @@ pub fn tree_view_ui(
     let writable = session.allows_edits();
     let mut sketch = document.0.tree().clone();
     state.sync_with(&sketch);
+    state.designing = design.is_running();
 
     let mut picked_tool = tool.0;
     let actions = show(ctx, &mut sketch, &mut state, &mut picked_tool, writable);
@@ -797,6 +802,17 @@ fn status_section(
         ui.colored_label(ERROR_COLOR, error);
     }
     ui.add_space(4.0);
+    if state.designing {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label("Calculando el patrón…");
+            if ui.button("Cancelar").clicked() {
+                actions.push(UiAction::CancelBuild);
+            }
+        });
+        ui.weak("Con muchas puntas puede tardar unos segundos.");
+        return;
+    }
     let generate = egui::Button::new(egui::RichText::new("Generar patrón 2D").strong());
     if ui
         .add_enabled(status.is_ready(), generate)
@@ -805,9 +821,7 @@ fn status_section(
     {
         actions.push(UiAction::DesignFromTree);
     }
-    ui.weak(
-        "Por ahora solo se convierten con seguridad las estrellas de 4 y 5 puntas. Tu árbol se guarda con el proyecto.",
-    );
+    ui.weak("Tu árbol se guarda con el proyecto: puedes volver, cambiarlo y generar otra vez.");
 }
 
 /// Un número sin decimales de sobra.
