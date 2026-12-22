@@ -35,3 +35,45 @@ Pendientes de la fase 4: 6 (los bancos solo tienen longitudes enteras, así que 
 - **Puntas interiores.** Quien quiera una punta en el centro del papel, rodeada de otras, no la obtendrá separable por este camino.
 - **Movimiento.** Ninguno de los 19 patrones comprobados pasa la etapa RÍGIDA de `validate`: 0 grados de libertad. Los del camino actual tampoco pasan, aunque conservan entre 3 y 12. El editor los plegará por física, de forma aproximada. El criterio 5 se ha medido, por tanto, sobre las etapas de plegado plano, no sobre la rígida.
 - **No se ha plegado ninguno en papel ni se ha visto en la aplicación.**
+
+# Después: papel, longitudes a ojo y conexión al editor
+
+Mismo día, con las ramas unidas. El banco B se volvió a medir una vez terminado el ajuste, que se hizo solo con el A.
+
+## Papel (criterio 7)
+
+| | Antes | Ahora | Objetivo |
+|---|---|---|---|
+| Banco A | mediana 13,0 %, peor 34,9 % | mediana 8,7 %, peor 29,3 % | 6 % y 20 % |
+| Banco B, hasta 10 puntas | mediana 13,4 %, peor 29,9 % | mediana 11,1 %, peor 29,3 % | 6 % y 20 % |
+| Banco B, 11 a 16 puntas | mediana 18,3 %, peor 36,1 % | mediana 16,8 %, peor 36,1 % | |
+
+Mejoró dejando que algunas puntas del borde entren en el papel. **Sigue sin cumplir**, y buscar más ya no ayuda (medido hasta 40 veces más intentos). Lo que queda viene de:
+
+- **La rejilla.** Sin exigir puntas separables, la colocación más pequeña encontrada pierde ya un 3,4 % de mediana y un 29 % en el peor caso. En una estrella de 5 el 29 % es geometría pura: en diagonal, la distancia de rejilla vale menos que la real. Solo lo recuperarían los estiramientos de Pitágoras, fuera del alcance.
+- **El tamaño entero.** Una unidad más de lado cuesta un 8 % de mediana.
+- **Separar las puntas.** El resto, sobre todo con más de 10.
+
+Por tanto, el objetivo «peor ≤ 20 %» no es alcanzable con rejilla recta.
+
+Tiempos con la búsqueda más larga: hasta 10 puntas, mediana 0,11 s y p95 4,1 s (B); de 11 a 16, 4,4 s y 8,6 s. Siguen siendo 269 de 269 con el certificado independiente.
+
+## Longitudes a ojo (criterio 6)
+
+Los bancos solo tenían longitudes enteras. Con longitudes al azar entre 1 y 4, exigir un 5 % de error daba rejillas de 50×50 y 700 caras, y 15 de los 69 árboles no acababan en 25 s. Ahora el 5 % se exige mientras el árbol no pase de 24 unidades de punta a punta; más allá se toma la aproximación con menos error. Resultado: 69 de 69, error mediano del 6,5 %, peor del 16 %, y el editor dice cuánto. Con «Ajustar a medidas exactas», activado de fábrica, las ramas dibujadas salen enteras y el error es cero.
+
+## Editor
+
+«Generar patrón 2D» usa este camino para cualquier árbol, en segundo plano y con «Cancelar»; en la web, un paso por fotograma. Las seis plantillas dan un documento que pliega plano, con longitudes exactas y los vértices sobre la rejilla. El diálogo «Diseñar por empaquetado» sigue con los círculos. Falta la prueba a mano en la aplicación y conectar la herramienta MCP, que está en otra rama.
+
+## Plegado 3D
+
+`figure-protocol/tests/grid_design_track_test.rs`, cinco patrones:
+
+| | Figura con capas | Animación | Cálculo de la animación |
+|---|---|---|---|
+| Estrella 4, estrella 5, pájaro | sí, al instante | completa, aproximada | 6 a 26 s |
+| Insecto | sí, 0,8 s | completa, aproximada; casi todo el movimiento atraviesa papel | 173 s |
+| Cuadrúpedo | sí, al instante | **solo el tramo final (del 75 % al 100 %)** | 77 s |
+
+La figura final es fiable; el movimiento, no. Es el problema que ya trata el cambio `menos-etapas-aproximadas`.

@@ -19,9 +19,12 @@
 - [ ] Decidir si aún hace falta construir el orden de capas en vez de buscarlo
 
 ## Fase 4: simetría, papel y longitudes no enteras
-- [ ] Criterio 7: papel perdido
+- [x] Criterio 7: papel perdido, de 13 % a 8,7 % (A); el objetivo no es alcanzable con rejilla recta
+- [ ] Revisar ese objetivo con el usuario
 - [ ] Criterio 11: simetría
-- [ ] Criterio 6: medirlo con longitudes no enteras (los bancos solo tienen enteras)
+- [x] Criterio 6: longitudes a ojo aproximadas y error a la vista
 
 ## Fase 5: editor y MCP
-- [ ] Conectar el camino nuevo y probarlo en la aplicación real
+- [x] Conectar la pestaña Árbol, en segundo plano y cancelable
+- [ ] Probarlo a mano en la aplicación real
+- [ ] Herramienta MCP `design_from_tree` (rama `feat/servidor-mcp-agentes`)

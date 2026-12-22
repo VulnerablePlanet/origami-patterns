@@ -17,6 +17,7 @@ use engine::kawasaki::kawasaki_check;
 use engine::maekawa::maekawa_check;
 use engine::packing::{packing_search, SearchOptions, SquarePaper};
 use engine::tree::{Tree, TreeEdge};
+use nalgebra::Point2;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -95,7 +96,7 @@ fn the_named_trees_give_a_certified_pattern() {
 }
 
 /// Ocho puntas en anillo cerrado alrededor de un hueco: demostrado que alguna queda atrapada.
-/// Es la razón de que existan las colocaciones por el borde, que sí lo resuelven.
+/// Es la razón de que existan las colocaciones por el borde, que dejan el anillo abierto.
 #[test]
 fn a_closed_ring_of_tips_cannot_be_separated() {
     let star = &bench_a()[4];
@@ -104,7 +105,11 @@ fn a_closed_ring_of_tips_cannot_be_separated() {
     let folding = Folding::new(&tree, &Placement { grid: 4, tips: ring.to_vec() }).unwrap();
     let result = layers::solve(&tree, &folding, 10_000, &mut || true);
     assert!(matches!(result, Err((LayerFailure::Impossible, _))), "{result:?}");
-    assert!(design(star).grid > 4);
+    // En ese mismo papel caben si una va al centro y el borde queda abierto por un sitio.
+    let d = design(star);
+    let inside = |p: &Point2<f64>| p.x > 0.0 && p.x < 1.0 && p.y > 0.0 && p.y < 1.0;
+    assert_eq!(d.grid, 4);
+    assert_eq!(d.tips.iter().filter(|(_, p)| inside(p)).count(), 1, "{:?}", d.tips);
 }
 
 /// El certificado rechaza un orden estropeado, también cuando lo único malo es que las puntas
@@ -173,7 +178,7 @@ fn the_pattern_is_the_same_on_every_platform() {
             hash = (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
         }
     }
-    assert_eq!(hash, 0x4d24_7e0e_384b_078e, "{hash:#x}");
+    assert_eq!(hash, 0xa0bd_9d43_34c9_e83f, "{hash:#x}");
 }
 
 fn percentile(sorted: &[Duration], p: usize) -> Duration {

@@ -7,8 +7,12 @@
 
 use super::{GridDesignError, GridTree};
 
-/// Órdenes que se prueban en cada tamaño de rejilla antes de pasar al siguiente.
-const TRIES: usize = 60;
+/// Repartos que se prueban en cada tamaño de rejilla antes de pasar al siguiente. Los del borde
+/// son mucho más baratos.
+const COMPACT_TRIES: usize = 60;
+const BORDER_TRIES: usize = 2_000;
+/// Cuánto puede entrar en el papel, en unidades, una punta del borde.
+const MAX_INSET: usize = 5;
 /// Lado máximo, en unidades. Por encima, el patrón no es plegable por una persona y el coste
 /// de las capas se dispara.
 pub const MAX_GRID: i32 = 200;
@@ -49,7 +53,8 @@ pub enum Style {
     /// no se pueden separar (ver [`super::layers`]).
     Compact,
     /// Por el borde del papel, en el orden en que las encuentra quien camina alrededor del
-    /// árbol: así las de cada rama quedan seguidas y el anillo no se cierra.
+    /// árbol: así las de cada rama quedan seguidas y el anillo no se cierra. En la mitad de los
+    /// repartos alguna entra un poco en el papel, que es lo que más papel ahorra.
     Border,
 }
 
@@ -62,9 +67,13 @@ pub fn place(
     keep_going: &mut dyn FnMut() -> bool,
 ) -> Result<Placement, GridDesignError> {
     let mut random = Random::new(seed);
+    let tries = match style {
+        Style::Compact => COMPACT_TRIES,
+        Style::Border => BORDER_TRIES,
+    };
     let smallest = tree.between.iter().flatten().copied().max().unwrap_or(1);
     for grid in smallest.max(from)..=MAX_GRID {
-        for _ in 0..TRIES {
+        for _ in 0..tries {
             if !keep_going() {
                 return Err(GridDesignError::Cancelled);
             }
@@ -121,7 +130,7 @@ fn compact(tree: &GridTree, grid: i32, random: &mut Random) -> Option<Vec<[i32; 
 }
 
 /// Coloca las puntas a lo largo del borde del papel en el orden en que las encuentra quien
-/// camina alrededor del árbol, cada una en cuanto cabe.
+/// camina alrededor del árbol, cada una en cuanto cabe; a veces, metida hacia dentro.
 fn around(tree: &GridTree, grid: i32, random: &mut Random) -> Option<Vec<[i32; 2]>> {
     let nodes = tree.parent.len();
     let mut children = vec![Vec::new(); nodes];
@@ -157,6 +166,7 @@ fn around(tree: &GridTree, grid: i32, random: &mut Random) -> Option<Vec<[i32; 2
             _ => [0, grid - along],
         }
     };
+    let inward = random.below(2) == 0;
     let mut tips = vec![[0; 2]; k];
     let mut s = 0;
     for (m, &i) in order.iter().enumerate() {
@@ -169,7 +179,15 @@ fn around(tree: &GridTree, grid: i32, random: &mut Random) -> Option<Vec<[i32; 2
                 return None;
             }
         }
-        tips[i] = at((start + s) % round);
+        let mut p = at((start + s) % round);
+        if inward && random.below(3) == 0 {
+            let inset = (1 + random.below(MAX_INSET) as i32).min(grid / 2);
+            let q = p.map(|c| c.clamp(inset, grid - inset));
+            if order[..m].iter().all(|&j| chebyshev(q, tips[j]) >= tree.between[i][j]) {
+                p = q;
+            }
+        }
+        tips[i] = p;
     }
     Some(tips)
 }

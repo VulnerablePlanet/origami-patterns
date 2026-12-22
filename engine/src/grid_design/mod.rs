@@ -35,15 +35,20 @@ pub use layers::{LayerFailure, Layers};
 pub use lengths::GridTree;
 pub use placement::{place, Placement, Style};
 
-/// Colocaciones por vuelta, y cuántas de ellas son compactas.
-const ROUND: usize = 32;
-const COMPACT: usize = 6;
+/// Colocaciones por vuelta: muchas con pocas puntas, donde cada una son milisegundos, y menos
+/// cuantas más haya. Buscar más ahorra papel; pasado este punto, medido, ya casi nada.
+fn round(tips: usize) -> usize {
+    (400 * 8 * 8 * 8 / tips.pow(3).max(1)).clamp(32, 400)
+}
+
+/// Una de cada tantas colocaciones es compacta.
+const COMPACT_EVERY: usize = 8;
 
 /// Cuánto se insiste.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GridDesignOptions {
-    /// Colocaciones distintas que se prueban como mucho.
-    pub placements: usize,
+    /// Unidades de papel que se ceden como mucho sobre la rejilla más pequeña.
+    pub extra_grid: usize,
     /// Conflictos del solucionador de capas por colocación. Cuenta trabajo, no tiempo: el
     /// resultado no depende de la máquina.
     pub conflicts: u64,
@@ -52,7 +57,7 @@ pub struct GridDesignOptions {
 
 impl Default for GridDesignOptions {
     fn default() -> Self {
-        GridDesignOptions { placements: 640, conflicts: 4_000, seed: 1 }
+        GridDesignOptions { extra_grid: 20, conflicts: 4_000, seed: 1 }
     }
 }
 
@@ -156,13 +161,16 @@ impl GridDesigner {
             }
         };
         let k = self.tried;
-        if k >= self.options.placements.max(1) {
+        if k >= (self.options.extra_grid + 1) * round(self.tree.leaves.len()) {
             return Err(GridDesignError::NoLayers { tried: k, last: self.last });
         }
-        // Vueltas de `ROUND` colocaciones; en cada una se cede una unidad más de papel.
-        let (style, grid) =
-            if k % ROUND < COMPACT { (Style::Compact, compact) } else { (Style::Border, border) };
-        let grid = grid + (k / ROUND) as i32;
+        // Por vueltas; en cada una se cede una unidad más de papel.
+        let (style, grid) = if k.is_multiple_of(COMPACT_EVERY) {
+            (Style::Compact, compact)
+        } else {
+            (Style::Border, border)
+        };
+        let grid = grid + (k / round(self.tree.leaves.len())) as i32;
         let placement = place(&self.tree, style, grid, seed.wrapping_add(k as u64), keep_going)?;
         let folding = Folding::new(&self.tree, &placement).map_err(GridDesignError::Internal)?;
         let result = layers::solve(&self.tree, &folding, self.options.conflicts, keep_going);
