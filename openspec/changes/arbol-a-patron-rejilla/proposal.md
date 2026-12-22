@@ -1,7 +1,7 @@
 # Propuesta: del árbol al patrón 2D por plegado en rejilla
 
 **Cambio**: arbol-a-patron-rejilla
-**Estado**: PROPUESTA, pendiente de aprobación. No hay código de producción.
+**Estado**: APROBADA el 2026-12-22. Fases 0 a 2 hechas: ver `resultados-fases-0-2.md`.
 **Respaldo**: `investigacion.md` (literatura, mediciones y lo que no se pudo comprobar); `prototipo.rs.txt` (código desechable que produjo las cifras).
 
 ## Problema
