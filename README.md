@@ -37,6 +37,8 @@ antes pasar por las restricciones matemáticas duras del motor.
 | `editor-core/`  | Núcleo PURO del editor CAD (Fase 6): documento con capas/grupos/guías/referencias, selección 2D, snapping, importador CP→documento, **axiomas de Huzita-Justin**, **restricciones paramétricas** y **generadores** (Miura/acordeón/TreeMaker/waterbomb). Sin Bevy — testeable headless. |
 | `formats/`      | I/O del editor (Fase 6.5): FOLD 1.2, SVG y proyecto `.origami` como string ↔ tipos, puro. |
 | `client/`       | Visor 3D interactivo + **editor profesional 2D** (Bevy 0.18 + bevy_egui) → compila también a WASM. La validación física corre localmente vía `engine`. Ver [`client/README.md`](client/README.md). |
+| `agent-tools/`  | Contrato para **agentes externos**: operaciones, esquemas JSON y consultas sobre el documento. Puro. |
+| `mcp-server/`   | Servidor MCP local (`rmcp`, `127.0.0.1` + token) que expone `agent-tools`. Solo escritorio. |
 | `ai-service/`   | VAE en Candle (CPU): entrenamiento offline + endpoint HTTP de inferencia (`serve`). |
 | `data/`         | Gramática generativa Miura-ori 1-GDL + generador de dataset sintético validado contra `engine`. |
 | `persistence/`  | Persistencia PostgreSQL best-effort de las sesiones de generación del VAE. |
@@ -246,6 +248,24 @@ Si no hay red o la respuesta no es válida, no se avisa de nada. La web no lo
 incluye. La descarga verificada y la autoactualización firmada (etapas 2 y 3) están
 solo documentadas en el ADR-0014.
 
+### Usar el editor desde Claude Code, Codex o Antigravity
+
+El editor de escritorio puede ser un **servidor MCP** local: la herramienta que ya uses lee y
+edita el proyecto abierto, y ves cada cambio en el lienzo (ADR-0017).
+
+1. Abre un proyecto y pulsa **«Agentes»** en la barra. Marca «Permitir agentes en este equipo»
+   (viene apagado).
+2. Pulsa «Copiar» junto a tu herramienta y pega el texto donde indica. Solo hace falta una vez.
+3. Pídele, por ejemplo: «dibuja un Miura de 3×3 y compruébalo» o «calcula montes y valles».
+
+Cada llamada es UN Ctrl+Z. El agente puede leer (`get_document`), dibujar y editar
+(`edit_document`), generar (`generate_pattern`, `design_from_tree`), asignar montes y valles
+(`assign_folds`), comprobar (`validate`), deshacer (`history`) y simular (`simulate_3d`). No
+puede abrir archivos ni otros proyectos.
+
+El texto copiado lleva una clave: no lo compartas ni lo subas a un repositorio. «Cambiar la
+clave» desconecta a todos. La configuración está en `agents.json`, junto a `config.json`.
+
 ### «Generar con IA» en el escritorio
 
 Un build **release** de escritorio sin `ORIGAMI_INFERENCE_ENDPOINT` (variable de
@@ -390,6 +410,7 @@ ORIGAMI_INFERENCE_ENDPOINT=/infer trunk build --release
 - `docs/grammar-three-units.md` — la gramática generativa Miura-ori 1-GDL.
 - `docs/analytic-degree4.md` — la relación analítica del vértice de grado 4.
 - `docs/adr/0001-maekawa-scope.md` — alcance de la comprobación de Maekawa.
+- `docs/adr/0017-agentes-externos-por-mcp.md` — agentes externos por MCP.
 
 ## Estado
 

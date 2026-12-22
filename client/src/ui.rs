@@ -98,6 +98,15 @@ pub struct FoldBarParams<'w> {
     anim: ResMut<'w, crate::app::FoldAnimationRes>,
 }
 
+/// La ventana «Agentes» (solo escritorio): el recurso existe si el servidor MCP está instalado, y
+/// sin él la barra no ofrece el botón. Vive aquí, y no en `agents`, porque la barra también compila
+/// a la web.
+#[derive(Resource, Default)]
+pub struct AgentsWindowRes {
+    pub open: bool,
+    pub running: bool,
+}
+
 /// Pinta el workspace completo (menú, panel de acciones, barra de estado,
 /// ayuda) y publica [`UiHoverRes`]. Corre en `EguiPrimaryContextPass`.
 #[allow(clippy::too_many_arguments)]
@@ -116,6 +125,7 @@ pub fn workspace_ui(
     mut file_action: ResMut<crate::file_io::FileActionRes>,
     mut generator: ResMut<crate::generators_ui::EditorGeneratorRes>,
     mut project: crate::project_session::ProjectHeaderParams,
+    mut agents: Option<ResMut<AgentsWindowRes>>,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -141,6 +151,7 @@ pub fn workspace_ui(
         &mut file_action,
         &mut generator,
         &mut project,
+        agents.as_deref_mut(),
         &mut writer,
     );
     fold_bar(ctx, &editor_mode, &mut bar, &mut diagnosis, &mut writer);
@@ -582,6 +593,7 @@ fn top_bar(
     file_action: &mut crate::file_io::FileActionRes,
     generator: &mut crate::generators_ui::EditorGeneratorRes,
     project: &mut crate::project_session::ProjectHeaderParams,
+    agents: Option<&mut AgentsWindowRes>,
     writer: &mut MessageWriter<UiActionMsg>,
 ) {
     use crate::file_io::FileAction;
@@ -633,6 +645,12 @@ fn top_bar(
             // Insertar (6.8): generadores paramétricos.
             // En solo lectura el menú Insertar se ve apagado (T17.1).
             ui.add_enabled_ui(writable, |ui| crate::generators_ui::insert_menu(ui, generator));
+            if let Some(agents) = agents {
+                let label = if agents.running { "Agentes ●" } else { "Agentes" };
+                if ui.button(label).clicked() {
+                    agents.open = !agents.open;
+                }
+            }
             ui.separator();
             toolbar(ui, editor_mode, editor_feedback, cancellable, writer);
             // IA (7.3) al FINAL de la barra: es asistencia opcional, no el flujo

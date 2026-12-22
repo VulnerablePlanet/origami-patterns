@@ -1,0 +1,26 @@
+[package]
+name = "mcp-server"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Servidor MCP local del editor de escritorio (ADR-0017): expone `agent-tools` por Streamable HTTP en 127.0.0.1 con token. Solo nativo: un navegador no puede escuchar en un puerto."
+
+[dependencies]
+agent-tools = { path = "../agent-tools" }
+editor-core = { path = "../editor-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+schemars = "1"
+# SDK oficial de MCP en Rust. Sin las features por defecto que no se usan (`chrono`,
+# `skill-digest`).
+rmcp = { version = "3.17", default-features = false, features = ["base64", "macros", "server", "transport-streamable-http-server"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
+
+[dev-dependencies]
+engine = { path = "../engine" }
+# Peticiones HTTP crudas: los tests comprueban lo que viaja por el cable, no el cliente de rmcp.
+ureq = "3.3"

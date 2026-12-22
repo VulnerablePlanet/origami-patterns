@@ -51,6 +51,10 @@ fn app() -> App {
         .init_asset::<Image>()
         .init_asset::<bevy::gizmos::GizmoAsset>();
     app.add_plugins(ClientPlugin);
+    // Se añade en `main` y no en `ClientPlugin`: aquí también, o un conflicto de orden solo se
+    // vería al arrancar. Sin carpeta de ajustes: apagado, no abre ningún puerto.
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_plugins(client::agents::AgentsPlugin::with_config_dir(None));
 
     app.init_resource::<Probes>()
         .add_systems(

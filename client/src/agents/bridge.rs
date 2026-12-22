@@ -1,0 +1,342 @@
+//! Lo que pide un agente, atendido en el hilo de la ventana.
+//!
+//! Aquí NO se calcula nada: se copia el documento, se compara con el que leyó el agente y se
+//! sustituye. Las reglas son las del propio editor: una escritura = UNA entrada de deshacer, nada
+//! en solo lectura, y nunca en mitad de un gesto del usuario.
+
+use agent_tools::{ErrorCode, ToolError};
+use bevy::ecs::system::SystemParam;
+use bevy::prelude::*;
+use mcp_server::{BuildState, Commit, Request, Session, Snapshot, View};
+
+use super::AgentsRes;
+use crate::app_screen::{AppScreen, AppScreenRes};
+use crate::editor::BuildFeedback;
+use crate::editor_ui::{
+    view_after_history, EditorDocumentRes, EditorFeedbackRes, EditorGestureRes,
+    EditorGuideGestureRes, EditorHistoryRes, EditorModeRes, EditorSelectGestureRes,
+    EditorSelectionRes, EditorViewRes,
+};
+use crate::project_session::ProjectSessionRes;
+use crate::ui::UiActionMsg;
+use crate::ui_panel::UiAction;
+use editor_core::document::EditorDocument;
+
+/// Peticiones por fotograma: una ráfaga no debe congelar la ventana.
+const PER_FRAME: usize = 16;
+
+/// «Simular en 3D» pedido por un agente. Va por el MISMO mensaje que el botón, que solo se oye
+/// en el editor 2D: desde la vista 3D hay que volver antes, y eso tarda un fotograma.
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SimulationRequestRes {
+    #[default]
+    None,
+    /// Esperando a estar en el editor 2D.
+    Wanted,
+    /// Mensaje enviado en este fotograma; el editor aún no lo ha leído.
+    Sent,
+}
+
+#[derive(SystemParam)]
+pub struct Editor<'w> {
+    screen: Res<'w, AppScreenRes>,
+    session: Res<'w, ProjectSessionRes>,
+    mode: Res<'w, EditorModeRes>,
+    document: ResMut<'w, EditorDocumentRes>,
+    history: ResMut<'w, EditorHistoryRes>,
+    selection: ResMut<'w, EditorSelectionRes>,
+    view: ResMut<'w, EditorViewRes>,
+    feedback: ResMut<'w, EditorFeedbackRes>,
+    draw: Res<'w, EditorGestureRes>,
+    select: Res<'w, EditorSelectGestureRes>,
+    guide: Res<'w, EditorGuideGestureRes>,
+    simulation: ResMut<'w, SimulationRequestRes>,
+    actions: MessageWriter<'w, UiActionMsg>,
+}
+
+pub fn serve_agents(agents: Res<AgentsRes>, mut editor: Editor) {
+    editor.drive_simulation();
+    let Some(running) = &agents.running else { return };
+    // Con un gesto a medias el documento está a medio cambiar: la cola espera a que suelte (el
+    // servidor tiene su plazo y sabe decir que no respondió).
+    if editor.in_gesture() {
+        return;
+    }
+    let Ok(jobs) = running.jobs.lock() else { return };
+    for _ in 0..PER_FRAME {
+        let Some(job) = jobs.next() else { break };
+        job.answer(|request| editor.serve(request));
+    }
+}
+
+impl Editor<'_> {
+    fn in_editor(&self) -> bool {
+        matches!(self.screen.screen(), AppScreen::Editor(_)) && !self.screen.has_pending()
+    }
+
+    fn in_gesture(&self) -> bool {
+        self.in_editor()
+            && (self.draw.0.is_some() || self.select.0.is_some() || self.guide.0.is_some())
+    }
+
+    fn serve(&mut self, request: Request) -> Result<Snapshot, ToolError> {
+        if !self.in_editor() {
+            return Err(ToolError::new(
+                ErrorCode::NoProject,
+                "no hay ningún proyecto abierto: pide al usuario que abra o cree uno",
+            ));
+        }
+        match request {
+            Request::Read => {}
+            Request::Commit(commit) => {
+                let Commit { base, next } = *commit;
+                self.writable(&base)?;
+                self.show(next);
+                self.history.0.push_if_changed(self.document.0.clone());
+            }
+            Request::Undo { base } => {
+                self.writable(&base)?;
+                let previous = self.history.0.undo().cloned();
+                self.show(previous.ok_or_else(|| ToolError::invalid("no hay nada que deshacer"))?);
+            }
+            Request::Redo { base } => {
+                self.writable(&base)?;
+                let next = self.history.0.redo().cloned();
+                self.show(next.ok_or_else(|| ToolError::invalid("no hay nada que rehacer"))?);
+            }
+            Request::Simulate { base } => {
+                self.unchanged(&base)?;
+                *self.simulation = SimulationRequestRes::Wanted;
+                self.send_simulation();
+            }
+        }
+        Ok(self.snapshot())
+    }
+
+    fn unchanged(&self, base: &EditorDocument) -> Result<(), ToolError> {
+        if self.document.0 == *base {
+            return Ok(());
+        }
+        Err(ToolError::conflict(&agent_tools::view::revision(&self.document.0)))
+    }
+
+    /// Se puede escribir sobre `base`. De paso cierra la edición del usuario que aún no estuviera
+    /// en el historial (un campo del inspector a medias), para que no se funda con la del agente.
+    fn writable(&mut self, base: &EditorDocument) -> Result<(), ToolError> {
+        if !self.session.allows_edits() {
+            return Err(ToolError::new(
+                ErrorCode::ReadOnly,
+                "el proyecto está abierto en solo lectura",
+            ));
+        }
+        // La despedida ya guardó su copia: lo que se escribiera ahora podría no llegar al disco.
+        if self.session.leaving().is_some() {
+            return Err(ToolError::new(ErrorCode::Busy, "el usuario está cerrando el proyecto"));
+        }
+        self.unchanged(base)?;
+        self.history.0.push_if_changed(self.document.0.clone());
+        Ok(())
+    }
+
+    /// Pone `next` en el lienzo, como hacen Ctrl+Z y el inspector.
+    fn show(&mut self, next: EditorDocument) {
+        self.view.0 =
+            view_after_history(self.view.0, self.document.0.paper_extent(), next.paper_extent());
+        self.selection.0.retain_existing(|id| next.element(id).is_some());
+        self.document.0 = next;
+        self.feedback.0 = BuildFeedback::Idle;
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            document: self.document.0.clone(),
+            session: Session {
+                project: self.session.name().to_string(),
+                read_only: !self.session.allows_edits(),
+                can_undo: self.history.0.can_undo(),
+                can_redo: self.history.0.can_redo(),
+                view: if self.mode.0 { View::Flat } else { View::Folded },
+                simulation: self.simulation_state(),
+            },
+        }
+    }
+
+    fn simulation_state(&self) -> BuildState {
+        if *self.simulation != SimulationRequestRes::None {
+            return BuildState::Computing;
+        }
+        match &self.feedback.0 {
+            BuildFeedback::Idle | BuildFeedback::EditNote(_) => BuildState::Idle,
+            BuildFeedback::Computing => BuildState::Computing,
+            BuildFeedback::Built => BuildState::Built,
+            BuildFeedback::Warning(why) => BuildState::Warning(why.clone()),
+            BuildFeedback::Rejected(why) => BuildState::Rejected(why.clone()),
+            BuildFeedback::NeedsAssignment => BuildState::NeedsAssignment,
+        }
+    }
+
+    fn drive_simulation(&mut self) {
+        match *self.simulation {
+            SimulationRequestRes::None => {}
+            // El editor ya leyó el mensaje en el fotograma anterior.
+            SimulationRequestRes::Sent => *self.simulation = SimulationRequestRes::None,
+            SimulationRequestRes::Wanted if !self.in_editor() => {
+                *self.simulation = SimulationRequestRes::None;
+            }
+            SimulationRequestRes::Wanted => self.send_simulation(),
+        }
+    }
+
+    fn send_simulation(&mut self) {
+        if self.mode.0 {
+            self.actions.write(UiActionMsg(UiAction::BuildFromSketch));
+            *self.simulation = SimulationRequestRes::Sent;
+        } else {
+            self.actions.write(UiActionMsg(UiAction::ToggleEditor));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::app_screen::Transition;
+    use bevy::ecs::system::RunSystemOnce;
+    use editor_core::document::EditorDocument;
+    use engine::planar::SegmentAssignment;
+    use project_store::{Fingerprint, IdSource, RandomIdsForTests};
+
+    fn app() -> App {
+        let mut app = crate::app_screen::tests::app();
+        app.insert_resource(EditorModeRes(true))
+            .init_resource::<SimulationRequestRes>()
+            .add_message::<UiActionMsg>();
+        app
+    }
+
+    fn ask(app: &mut App, request: Request) -> Result<Snapshot, ToolError> {
+        let mut request = Some(request);
+        app.world_mut()
+            .run_system_once(move |mut e: Editor| e.serve(request.take().unwrap()))
+            .unwrap()
+    }
+
+    fn doc(app: &App) -> EditorDocument {
+        app.world().resource::<EditorDocumentRes>().0.clone()
+    }
+
+    fn with_fold(mut doc: EditorDocument, x: f64) -> EditorDocument {
+        doc.add_crease((x, 0.0), (x, 1.0), SegmentAssignment::Valley).unwrap().unwrap();
+        doc
+    }
+
+    fn commit(app: &mut App, base: EditorDocument, next: EditorDocument) -> Option<ErrorCode> {
+        ask(app, Request::Commit(Box::new(Commit { base, next }))).err().map(|e| e.code)
+    }
+
+    /// GARANTIZA que lo de un agente es UNA entrada de deshacer, y que generar un patrón entero
+    /// (otro papel) también se deshace, con la vista reencuadrada.
+    #[test]
+    fn una_escritura_es_una_entrada_de_deshacer() {
+        let mut app = app();
+        let start = doc(&app);
+        assert_eq!(commit(&mut app, start.clone(), with_fold(start.clone(), 0.5)), None);
+        let drawn = doc(&app);
+        app.world_mut().resource_mut::<EditorViewRes>().0 =
+            Some(crate::editor_view::EditorView::reset(drawn.paper_extent()));
+        let sheet = EditorDocument::new(7.0, 8).unwrap();
+        assert_eq!(commit(&mut app, drawn.clone(), sheet.clone()), None);
+        assert!(app.world().resource::<EditorViewRes>().0.is_none(), "se reencuadra");
+
+        let undone = ask(&mut app, Request::Undo { base: Box::new(sheet) }).unwrap();
+        assert_eq!(undone.document, drawn);
+        assert!(undone.session.can_redo);
+        let undone = ask(&mut app, Request::Undo { base: Box::new(drawn) }).unwrap();
+        assert_eq!(undone.document, start);
+        let err = ask(&mut app, Request::Undo { base: Box::new(start) }).unwrap_err();
+        assert_eq!(err.code, ErrorCode::InvalidInput);
+    }
+
+    /// GARANTIZA que el agente no pisa lo que el usuario dibujó mientras tanto.
+    #[test]
+    fn si_el_usuario_edito_entre_medias_hay_conflicto() {
+        let mut app = app();
+        let read = doc(&app);
+        let users = with_fold(read.clone(), 0.25);
+        app.world_mut().resource_mut::<EditorDocumentRes>().0 = users.clone();
+        let late = with_fold(read.clone(), 0.75);
+        assert_eq!(commit(&mut app, read, late), Some(ErrorCode::Conflict));
+        assert_eq!(doc(&app), users);
+        // Y una edición del usuario aún sin cerrar no se funde con la del agente.
+        assert_eq!(commit(&mut app, users.clone(), with_fold(users.clone(), 0.75)), None);
+        let base = Box::new(doc(&app));
+        assert_eq!(ask(&mut app, Request::Undo { base }).unwrap().document, users);
+    }
+
+    /// GARANTIZA que en solo lectura se lee pero no se escribe.
+    #[test]
+    fn en_solo_lectura_se_lee_y_no_se_escribe() {
+        let mut app = app();
+        let open = doc(&app);
+        let id = RandomIdsForTests::new(1).new_id();
+        let print = Fingerprint::of(b"x");
+        app.insert_resource(ProjectSessionRes::begin(id, false, print, open.clone(), None));
+        assert!(ask(&mut app, Request::Read).unwrap().session.read_only);
+        let next = with_fold(open.clone(), 0.5);
+        assert_eq!(commit(&mut app, open.clone(), next), Some(ErrorCode::ReadOnly));
+        assert_eq!(doc(&app), open);
+    }
+
+    /// GARANTIZA que mientras se guarda para salir no entra una escritura que se perdería.
+    #[test]
+    fn mientras_se_cierra_el_proyecto_no_se_escribe() {
+        let mut app = app();
+        let open = doc(&app);
+        let id = RandomIdsForTests::new(1).new_id();
+        let print = Fingerprint::of(b"x");
+        let mut session = ProjectSessionRes::begin(id, true, print, open.clone(), None);
+        session.begin_leave(crate::project_session::AfterLeave::ToProjects);
+        app.insert_resource(session);
+        let next = with_fold(open.clone(), 0.5);
+        assert_eq!(commit(&mut app, open.clone(), next), Some(ErrorCode::Busy));
+        assert_eq!(doc(&app), open);
+    }
+
+    /// GARANTIZA que en la lista de proyectos se contesta, y no con un documento que nadie ve.
+    #[test]
+    fn sin_proyecto_abierto_se_dice() {
+        let mut app = app();
+        app.world_mut().resource_mut::<AppScreenRes>().request(Transition::BackToProjects);
+        assert_eq!(ask(&mut app, Request::Read).unwrap_err().code, ErrorCode::NoProject);
+        app.update();
+        assert_eq!(ask(&mut app, Request::Read).unwrap_err().code, ErrorCode::NoProject);
+    }
+
+    fn sent(app: &mut App) -> Vec<UiAction> {
+        let mut messages = app.world_mut().resource_mut::<Messages<UiActionMsg>>();
+        messages.drain().map(|m| m.0).collect()
+    }
+
+    /// GARANTIZA que simular desde la vista 3D vuelve antes al editor, y que mientras tanto el
+    /// agente ve «calculando» y no el veredicto ANTERIOR.
+    #[test]
+    fn simular_desde_el_3d_pasa_por_el_editor() {
+        let mut app = app();
+        app.insert_resource(EditorModeRes(false));
+        app.world_mut().resource_mut::<EditorFeedbackRes>().0 = BuildFeedback::Built;
+        let base = Box::new(doc(&app));
+        let now = ask(&mut app, Request::Simulate { base }).unwrap();
+        assert_eq!(now.session.simulation, BuildState::Computing);
+        assert_eq!(sent(&mut app), [UiAction::ToggleEditor]);
+
+        app.insert_resource(EditorModeRes(true));
+        let drive = |mut e: Editor| e.drive_simulation();
+        app.world_mut().run_system_once(drive).unwrap();
+        assert_eq!(sent(&mut app), [UiAction::BuildFromSketch]);
+        let now = ask(&mut app, Request::Read).unwrap();
+        assert_eq!(now.session.simulation, BuildState::Computing);
+        app.world_mut().run_system_once(drive).unwrap();
+        assert!(sent(&mut app).is_empty(), "se pide UNA vez");
+        assert_eq!(ask(&mut app, Request::Read).unwrap().session.simulation, BuildState::Built);
+    }
+}

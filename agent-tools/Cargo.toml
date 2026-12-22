@@ -1,0 +1,20 @@
+[package]
+name = "agent-tools"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Contrato de herramientas para agentes externos (ADR-0017): operaciones, esquemas JSON y consultas sobre el documento del editor. Rust puro, sin Bevy, sin red y sin runtime asincrono; compila a wasm32."
+
+[dependencies]
+engine = { path = "../engine" }
+editor-core = { path = "../editor-core" }
+figure-protocol = { path = "../figure-protocol" }
+nalgebra = "0.33"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# El esquema JSON que ve el agente sale de los tipos: no se escribe a mano. Va AQUI y no en
+# `engine`/`editor-core` para que el contrato con el agente no quede atado al formato `.origami`.
+schemars = "1"

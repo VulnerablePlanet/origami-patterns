@@ -1,0 +1,194 @@
+//! El contrato que ve un agente externo (ADR-0017).
+
+use agent_tools::compute::{self, GenerateRequest, TreeRequest};
+use agent_tools::edit::{apply_edits, EditOp, FoldKind, LineKind, Pt};
+use agent_tools::view::{document_view, revision, DocumentQuery};
+use agent_tools::ErrorCode;
+use editor_core::document::{EditorDocument, ElementKind};
+use serde_json::json;
+
+fn sheet() -> EditorDocument {
+    EditorDocument::new(2.0, 8).unwrap()
+}
+
+fn line(from: (f64, f64), to: (f64, f64), kind: LineKind) -> EditOp {
+    EditOp::AddLine { from: Pt { x: from.0, y: from.1 }, to: Pt { x: to.0, y: to.1 }, kind }
+}
+
+fn edited(doc: &EditorDocument, ops: &[EditOp]) -> (EditorDocument, Vec<u64>) {
+    apply_edits(doc, ops).unwrap()
+}
+
+/// GARANTIZA que el JSON que escribe un agente es el del contrato, y que un campo mal escrito se
+/// rechaza en vez de ignorarse.
+#[test]
+fn el_json_de_un_agente_se_lee_y_los_campos_desconocidos_se_rechazan() {
+    let op: EditOp = serde_json::from_value(json!({
+        "op": "add_line", "from": {"x": 0, "y": 0}, "to": {"x": 2, "y": 2}, "kind": "valley"
+    }))
+    .unwrap();
+    assert_eq!(op, line((0.0, 0.0), (2.0, 2.0), LineKind::Valley));
+    let typo = json!({"op": "delete", "ids": [1], "force": true});
+    assert!(serde_json::from_value::<EditOp>(typo).is_err());
+}
+
+/// GARANTIZA todo o nada: la segunda operación falla y la primera no deja rastro.
+#[test]
+fn un_lote_que_falla_no_cambia_nada_y_dice_cual_fallo() {
+    let doc = sheet();
+    let ops = [line((0.0, 0.0), (2.0, 2.0), LineKind::Valley), EditOp::Delete { ids: vec![999] }];
+    let err = apply_edits(&doc, &ops).unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+    assert!(err.message.starts_with("operations[1]"), "{}", err.message);
+    assert!(doc.is_empty());
+}
+
+/// GARANTIZA que nada se recorta en silencio: fuera del papel es un error, al dibujar y al mover.
+#[test]
+fn fuera_del_papel_es_un_error_y_no_un_recorte() {
+    let doc = sheet();
+    let err = apply_edits(&doc, &[line((0.0, 0.0), (3.0, 1.0), LineKind::Valley)]).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+    let (doc, ids) = edited(&doc, &[line((1.0, 0.0), (1.0, 2.0), LineKind::Valley)]);
+    let err = apply_edits(&doc, &[EditOp::Translate { ids, dx: 5.0, dy: 0.0 }]).unwrap_err();
+    assert_eq!(err.code, ErrorCode::InvalidInput);
+}
+
+/// GARANTIZA el IMÁN: un vértice irracional leído con los decimales de `get_document` sirve para
+/// dibujar hasta él, y el patrón CIERRA. Sin imán quedaría un pliegue colgante.
+#[test]
+fn dibujar_hasta_un_vertice_leido_con_pocos_decimales_cierra_el_patron() {
+    let x = 2.0 - 2f64.sqrt();
+    let (doc, _) = edited(
+        &sheet(),
+        &[
+            line((x, 0.0), (1.0, 1.234_567), LineKind::Valley),
+            line((1.0, 1.234_567), (2.0, 1.1), LineKind::Mountain),
+            line((1.0, 1.234_567), (0.3, 2.0), LineKind::Valley),
+        ],
+    );
+    let view = document_view(&doc, &DocumentQuery::default()).unwrap();
+    let vertex = view.elements[0].to;
+    let ops = [EditOp::AddLine {
+        from: Pt { x: vertex.x + 4e-7, y: vertex.y - 4e-7 },
+        to: Pt { x: 0.0, y: 0.7 },
+        kind: LineKind::Valley,
+    }];
+    let (doc, ids) = edited(&doc, &ops);
+    let ElementKind::Crease { p1, .. } = doc.element(ids[0]).unwrap().kind else { panic!() };
+    assert_eq!(p1, (1.0, 1.234_567), "exactamente el vértice que ya había");
+    assert!(compute::validate(&doc).closes);
+}
+
+/// GARANTIZA que un extremo a mitad de otra línea cae SOBRE ella.
+#[test]
+fn un_extremo_junto_a_una_linea_cae_sobre_ella() {
+    let (doc, _) = edited(&sheet(), &[line((0.0, 0.1), (2.0, 1.77), LineKind::Valley)]);
+    let y = 0.1 + 0.6 * (1.77 - 0.1) / 2.0;
+    let (doc, _) = edited(&doc, &[line((0.6, y + 5e-5), (0.61, 2.0), LineKind::Valley)]);
+    assert!(compute::validate(&doc).closes);
+}
+
+/// GARANTIZA que la revisión cambia con cualquier edición y vuelve al deshacer.
+#[test]
+fn la_revision_identifica_el_estado() {
+    let doc = sheet();
+    let (next, _) = edited(&doc, &[line((0.0, 0.0), (2.0, 2.0), LineKind::Reference)]);
+    assert_ne!(revision(&doc), revision(&next), "una referencia no pliega, pero es un cambio");
+    assert_eq!(revision(&doc), revision(&doc.clone()));
+}
+
+/// GARANTIZA la paginación: sin huecos ni repetidos, y el resumen solo si se pide.
+#[test]
+fn la_lista_se_pagina_y_el_resumen_puede_ir_solo() {
+    let ops: Vec<EditOp> = (1..=7)
+        .map(|k| line((0.25 * k as f64, 0.0), (0.25 * k as f64, 2.0), LineKind::Valley))
+        .collect();
+    let (doc, ids) = edited(&sheet(), &ops);
+    let page = |offset| {
+        let q = DocumentQuery { offset: Some(offset), limit: Some(3), ..Default::default() };
+        document_view(&doc, &q).unwrap()
+    };
+    let (mut seen, mut next) = (Vec::new(), Some(0));
+    while let Some(offset) = next {
+        let p = page(offset);
+        seen.extend(p.elements.iter().map(|e| e.id));
+        next = p.next_offset;
+    }
+    assert_eq!(seen, ids);
+    let q = DocumentQuery { elements: Some(false), ..Default::default() };
+    let summary = document_view(&doc, &q).unwrap();
+    assert!(summary.elements.is_empty() && summary.next_offset.is_none());
+    assert_eq!((summary.counts.valley, summary.matching), (7, 7));
+}
+
+/// GARANTIZA que `validate` localiza el fallo: la cruz 2M+2V viola Maekawa en el centro.
+#[test]
+fn validar_dice_que_falla_y_donde() {
+    let (doc, ids) = edited(
+        &sheet(),
+        &[
+            line((1.0, 0.0), (1.0, 2.0), LineKind::Mountain),
+            line((0.0, 1.0), (2.0, 1.0), LineKind::Valley),
+        ],
+    );
+    let v = compute::validate(&doc);
+    assert!(v.closes && !v.locally_flat_foldable);
+    assert_eq!((v.kawasaki_failures, v.maekawa_failures), (0, 1));
+    assert_eq!(v.problems[0].at, Some(Pt { x: 1.0, y: 1.0 }));
+    // Y `set_kind` cambia de verdad el trazo.
+    let (doc, _) = edited(&doc, &[EditOp::SetKind { ids: vec![ids[0]], kind: FoldKind::Valley }]);
+    let q = DocumentQuery { elements: Some(false), ..Default::default() };
+    assert_eq!(document_view(&doc, &q).unwrap().counts.valley, 2);
+}
+
+/// GARANTIZA que el cálculo de montes y valles arregla esa cruz sin tocar el original.
+#[test]
+fn asignar_montes_y_valles_deja_un_patron_que_pliega_localmente() {
+    let (doc, _) = edited(
+        &sheet(),
+        &[
+            line((1.0, 0.0), (1.0, 2.0), LineKind::Mountain),
+            line((0.0, 1.0), (2.0, 1.0), LineKind::Mountain),
+        ],
+    );
+    let before = revision(&doc);
+    let (next, summary) = compute::assign_folds(&doc, || true).unwrap();
+    assert!(compute::validate(&next).locally_flat_foldable, "{summary:?}");
+    assert_eq!(revision(&doc), before);
+    let stopped = compute::assign_folds(&doc, || false).unwrap_err();
+    assert_eq!(stopped.code, ErrorCode::Timeout);
+}
+
+/// GARANTIZA los generadores por defecto y que un tamaño disparatado se rechaza ANTES de calcular.
+#[test]
+fn los_generadores_producen_patrones_que_cierran() {
+    for req in [
+        GenerateRequest::Blank { width: 3.0, height: 2.0 },
+        GenerateRequest::Miura { columns: 3, rows: 3, angle_degrees: None, scale: None },
+        GenerateRequest::Accordion { panels: 4, panel_width: 1, height: 2, pitch: 0.5 },
+        GenerateRequest::Waterbomb { cells: 2, cell_size: 1.0 },
+        GenerateRequest::Star { flaps: 4, flap_length: 1.0 },
+    ] {
+        let doc = compute::generate(&req).unwrap_or_else(|e| panic!("{req:?}: {e}"));
+        assert!(compute::validate(&doc).closes, "{req:?}");
+    }
+    let huge = GenerateRequest::Waterbomb { cells: 1_000_000, cell_size: 1.0 };
+    assert_eq!(compute::generate(&huge).unwrap_err().code, ErrorCode::InvalidInput);
+}
+
+/// GARANTIZA el camino de la FORMA al patrón y que un ciclo se explica.
+#[test]
+fn un_arbol_da_un_patron_y_un_ciclo_se_rechaza() {
+    let nodes: Vec<Pt> = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]
+        .map(|(x, y)| Pt { x, y })
+        .to_vec();
+    let star = TreeRequest {
+        nodes: nodes.clone(),
+        edges: vec![[0, 1], [0, 2], [0, 3], [0, 4]],
+        paper_size: 2.0,
+    };
+    assert!(compute::validate(&compute::design_from_tree(&star).unwrap()).closes);
+    let cycle = TreeRequest { nodes, edges: vec![[0, 1], [1, 2], [2, 0]], paper_size: 2.0 };
+    assert_eq!(compute::design_from_tree(&cycle).unwrap_err().code, ErrorCode::InvalidInput);
+}
