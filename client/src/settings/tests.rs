@@ -138,6 +138,26 @@ fn a_theme_can_be_created_edited_and_deleted() {
     press(&ctx, vec![egui::Event::Text("#8A4FC0".into())], &mut view, &mut values);
     assert_eq!(values.palette().accent, egui::Color32::from_rgb(0x8A, 0x4F, 0xC0));
 
+    // Es la misma ventana: una sola modal, y «Volver» lleva a la galería.
+    click(&ctx, crate::icons::BACK, &mut view, &mut values);
+    assert!(!view.editing);
+    click(&ctx, "Editar", &mut view, &mut values);
+    assert!(view.editing);
+
+    // Un clic fuera tampoco cierra los ajustes de golpe: vuelve a la galería.
+    let outside = egui::pos2(5.0, 5.0);
+    let button = |pressed| egui::Event::PointerButton {
+        pos: outside,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+    press(&ctx, vec![egui::Event::PointerMoved(outside)], &mut view, &mut values);
+    press(&ctx, vec![button(true)], &mut view, &mut values);
+    assert!(press(&ctx, vec![button(false)], &mut view, &mut values).0);
+    assert!(!view.editing);
+    click(&ctx, "Editar", &mut view, &mut values);
+
     // Escape vuelve a la galería sin cerrar los ajustes.
     assert!(press(&ctx, vec![key(egui::Key::Escape)], &mut view, &mut values).0);
     assert!(!view.editing);

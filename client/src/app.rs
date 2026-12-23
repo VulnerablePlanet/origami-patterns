@@ -1495,6 +1495,7 @@ fn fold_scroll(
     scroll: Res<AccumulatedMouseScroll>,
     transition: Res<ViewTransitionRes>,
     gesture: Res<GestureRes>,
+    ui_hover: Res<ui::UiHoverRes>,
     mut residual: Local<f32>,
     mut anim: ResMut<FoldAnimationRes>,
     mut model: ResMut<FoldModelRes>,
@@ -1502,6 +1503,11 @@ fn fold_scroll(
     mut physics: ResMut<PhysicsSessionRes>,
     mut figure: ResMut<crate::final_figure::FinalFigureRes>,
 ) {
+    // La rueda sobre la interfaz desplaza la interfaz, no pliega el papel de detrás.
+    if ui_hover.0 {
+        *residual = 0.0;
+        return;
+    }
     // Con la PISTA al mando la rueda mueve la barra de forma continua (sin los saltos de frame
     // del modelo rígido) y, como siempre, pausa la reproducción. Ctrl+rueda sigue siendo zoom.
     if figure.drives {
@@ -3136,6 +3142,7 @@ mod track_routing_tests {
         world.init_resource::<PhysicsSessionRes>();
         world.insert_resource(Time::<()>::default());
         world.insert_resource(AccumulatedMouseScroll::default());
+        world.init_resource::<ui::UiHoverRes>();
         let mut figure = FinalFigureRes::default();
         figure.drives = drives;
         figure.bar = bar;
@@ -3204,6 +3211,22 @@ mod track_routing_tests {
         let before = bar(&w);
         w.run_system_once(fold_scroll).unwrap();
         assert_eq!(bar(&w), before, "Ctrl+rueda es zoom");
+    }
+
+    /// GARANTIZA: con el ratón sobre la interfaz (los ajustes, un panel) la rueda no pliega el
+    /// papel de detrás, ni con la pista ni con el modelo rígido.
+    #[test]
+    fn the_wheel_over_the_interface_does_not_fold_the_paper() {
+        for drives in [true, false] {
+            let mut w = world(drives, 0.2);
+            w.resource_mut::<ui::UiHoverRes>().0 = true;
+            w.insert_resource(AccumulatedMouseScroll {
+                unit: MouseScrollUnit::Line,
+                delta: Vec2::new(0.0, 5.0),
+            });
+            w.run_system_once(fold_scroll).unwrap();
+            assert_eq!((bar(&w), rigid_fraction(&w)), (0.2, 0.0), "drives = {drives}");
+        }
     }
 
     /// GARANTIZA: con la pista al mando el plegado rígido NO escribe la malla del papel (la

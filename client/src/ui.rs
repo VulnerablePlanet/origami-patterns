@@ -497,7 +497,9 @@ pub fn publish_hover(
     mut free: ResMut<UiFreeAreaRes>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
-    hover.0 = ctx.is_pointer_over_area() || ctx.wants_pointer_input();
+    // Con una ventana modal abierta TODO el ratón es suyo, también sobre el fondo oscurecido.
+    let modal = ctx.memory(|m| m.top_modal_layer()).is_some();
+    hover.0 = modal || ctx.is_pointer_over_area() || ctx.wants_pointer_input();
     // Área libre = lo que queda tras los paneles (egui ya lo calcula), en
     // fracciones del viewport. En egui la y crece hacia ABAJO, que es el mismo
     // convenio que espera `FreeArea`.

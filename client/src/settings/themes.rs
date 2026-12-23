@@ -1,7 +1,7 @@
 //! Los TEMAS en la ventana de ajustes: la galería y el editor de los que crea el usuario.
 //!
-//! El editor enseña primero cinco colores, de los que salen los secundarios; el resto está
-//! plegado. Todo se aplica al momento sobre la aplicación, que queda a la vista.
+//! El editor es otra página de la ventana de ajustes. Enseña primero cinco colores, de los que
+//! salen los secundarios; el resto está plegado. Al lado, una vista previa con sus colores.
 
 use super::*;
 use crate::theme::custom::{self, Group, FIELDS};
@@ -91,56 +91,117 @@ fn free_name(themes: &[CustomTheme]) -> String {
         .expect("siempre hay un número libre")
 }
 
-/// El editor del tema propio elegido; `false` = cerrar los ajustes.
-pub(super) fn editor_window(
-    ctx: &egui::Context,
-    view: &mut View,
-    values: &mut Preferences,
-) -> bool {
-    let ThemeChoice::Custom(id) = values.theme else {
-        view.editing = false;
-        return true;
-    };
-    let Some(theme) = values.custom.iter_mut().find(|c| c.id == id) else {
-        view.editing = false;
-        return true;
-    };
-    let mut back = false;
-    // A la izquierda, pasada la barra de herramientas, y sin oscurecer lo de detrás.
-    let area = egui::Modal::default_area(egui::Id::new("editor de temas"))
-        .anchor(egui::Align2::LEFT_CENTER, [76.0, 0.0]);
-    let height = (ctx.content_rect().height() - 120.0).min(540.0);
-    let modal = egui::Modal::new(egui::Id::new("editor de temas"))
-        .area(area)
-        .backdrop_color(egui::Color32::TRANSPARENT)
-        .frame(egui::Frame::window(&ctx.style()))
-        .show(ctx, |ui| {
-            ui.set_width(330.0_f32.min(ctx.content_rect().width() - 110.0));
-            // Alto fijo: que no salte al aparecer un aviso o desplegar los colores.
-            ui.set_height(height);
-            ui.horizontal(|ui| {
-                back = ui.button(icons::with_text(icons::BACK, "Temas")).clicked();
-                ui.add(
-                    egui::TextEdit::singleline(&mut theme.name)
-                        .hint_text("Nombre del tema")
-                        .char_limit(40)
-                        .desired_width(f32::INFINITY),
-                );
-            });
-            ui.separator();
-            egui::ScrollArea::vertical()
-                .auto_shrink([false, false])
-                .show(ui, |ui| colors(ui, &mut theme.palette));
-        });
-    // Un clic fuera es mirar el resultado, no cerrar.
-    let outside = modal.backdrop_response.clicked();
-    if back || (modal.should_close() && !outside) {
-        if theme.name.trim().is_empty() {
-            theme.name = "Mi tema".into();
-        }
-        view.editing = false;
+fn chosen(values: &mut Preferences) -> Option<&mut CustomTheme> {
+    let ThemeChoice::Custom(id) = values.theme else { return None };
+    values.custom.iter_mut().find(|c| c.id == id)
+}
+
+/// Vuelve a la galería. Un tema sin nombre no se podría distinguir en ella.
+pub(super) fn leave_editor(view: &mut View, values: &mut Preferences) {
+    if let Some(theme) = chosen(values).filter(|t| t.name.trim().is_empty()) {
+        theme.name = "Mi tema".into();
     }
-    true
+    view.editing = false;
+}
+
+/// El editor del tema propio elegido: los colores a la izquierda y cómo quedan a la derecha.
+pub(super) fn editor_page(ui: &mut egui::Ui, view: &mut View, values: &mut Preferences) {
+    let Some(theme) = chosen(values) else {
+        view.editing = false;
+        return;
+    };
+    let area = ui.available_rect_before_wrap();
+    // En una ventana estrecha los colores se quedan con todo el ancho.
+    let preview = if area.width() > 560.0 { 330.0 } else { 0.0 };
+    let (left, right) = area.split_left_right_at_x(area.right() - preview);
+    ui.scope_builder(egui::UiBuilder::new().max_rect(left), |ui| {
+        ui.add(
+            egui::TextEdit::singleline(&mut theme.name)
+                .hint_text("Nombre del tema")
+                .char_limit(40)
+                .desired_width(f32::INFINITY),
+        );
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical()
+            .id_salt("colores del tema")
+            .auto_shrink([false, false])
+            .show(ui, |ui| colors(ui, &mut theme.palette));
+    });
+    if preview > 0.0 {
+        paint_preview(ui, right.with_min_x(right.left() + 20.0), &theme.palette);
+    }
+}
+
+/// La aplicación en pequeño con los colores del tema tal cual, también los que no se leen.
+fn paint_preview(ui: &egui::Ui, area: egui::Rect, p: &Palette) {
+    let painter = ui.painter_at(area.expand(1.0));
+    let font = |size| egui::FontId::proportional(size);
+    let line = egui::Stroke::new(1.0_f32, p.line);
+    let corner = egui::CornerRadius::same(8);
+    painter.rect_filled(area, corner, p.canvas);
+    let bar = area.with_max_y(area.top() + 34.0);
+    painter.rect_filled(bar, egui::CornerRadius { sw: 0, se: 0, ..corner }, p.panel);
+    painter.hline(bar.x_range(), bar.bottom(), line);
+    let middle = egui::Align2::CENTER_CENTER;
+    painter.text(bar.left_center() + egui::vec2(36.0, 0.0), middle, "Archivo", font(13.0), p.text);
+    let tab = egui::Rect::from_center_size(bar.center(), egui::vec2(82.0, 22.0));
+    painter.rect_filled(tab, 5.0, p.accent);
+    painter.text(tab.center(), middle, "Patrón 2D", font(13.0), p.on_accent);
+    // Un panel con textos, un botón y los avisos.
+    let panel = area.with_min_y(area.bottom() - 132.0);
+    painter.rect_filled(panel, egui::CornerRadius { nw: 0, ne: 0, ..corner }, p.panel);
+    painter.hline(panel.x_range(), panel.top(), line);
+    let write = |y: f32, text: &str, color| {
+        let at = panel.left_top() + egui::vec2(14.0, y);
+        painter.text(at, egui::Align2::LEFT_CENTER, text, font(13.0), color);
+    };
+    write(18.0, "Texto normal", p.text);
+    write(38.0, "Texto secundario", p.text_weak);
+    write(64.0, "Correcto", p.ok);
+    write(84.0, "Aviso", p.warning);
+    write(104.0, "Error", p.error);
+    for (k, fill) in [p.control, p.control_hover].into_iter().enumerate() {
+        let at = panel.right_top() + egui::vec2(-62.0, 28.0 + 34.0 * k as f32);
+        let button = egui::Rect::from_center_size(at, egui::vec2(92.0, 26.0));
+        painter.rect_filled(button, 5.0, fill);
+        painter.text(button.center(), middle, "Botón", font(13.0), p.text);
+    }
+    // El papel, con su rejilla y cada clase de línea, y un árbol pequeño.
+    let free = egui::Rect::from_min_max(bar.left_bottom(), panel.right_top());
+    let side = (free.height() - 32.0).min(free.width() * 0.56);
+    let sheet = egui::Rect::from_min_size(
+        egui::pos2(free.left() + 16.0, free.center().y - side / 2.0),
+        egui::Vec2::splat(side),
+    );
+    painter.rect_filled(sheet, 0.0, p.sheet);
+    for k in 1..4 {
+        let t = k as f32 / 4.0;
+        let grid = egui::Stroke::new(1.0_f32, p.grid);
+        painter.hline(sheet.x_range(), egui::lerp(sheet.y_range(), t), grid);
+        painter.vline(egui::lerp(sheet.x_range(), t), sheet.y_range(), grid);
+    }
+    let at = |x: f32, y: f32| sheet.lerp_inside(egui::vec2(x, y));
+    for (a, b, color) in [
+        (at(0.0, 0.0), at(1.0, 1.0), p.mountain),
+        (at(1.0, 0.0), at(0.0, 1.0), p.mountain),
+        (at(0.0, 0.5), at(1.0, 0.5), p.valley),
+        (at(0.5, 0.0), at(0.5, 0.5), p.selected),
+        (at(0.25, 0.75), at(0.5, 1.0), p.cut),
+        (at(0.75, 0.75), at(0.5, 1.0), p.reference),
+    ] {
+        painter.line_segment([a, b], egui::Stroke::new(2.0_f32, color));
+    }
+    let edge = egui::Stroke::new(1.5_f32, p.sheet_edge);
+    painter.rect_stroke(sheet, 0.0, edge, egui::StrokeKind::Inside);
+    let trunk = egui::pos2((sheet.right() + free.right()) / 2.0, free.center().y);
+    for turn in 0..5 {
+        let angle = std::f32::consts::TAU * turn as f32 / 5.0 - std::f32::consts::FRAC_PI_2;
+        let tip = trunk + egui::Vec2::angled(angle) * 38.0;
+        painter.line_segment([trunk, tip], egui::Stroke::new(2.5_f32, p.bone));
+        painter.circle_filled(tip, 4.0, p.tip);
+    }
+    painter.circle_filled(trunk, 5.0, p.joint);
+    painter.rect_stroke(area, corner, line, egui::StrokeKind::Inside);
 }
 
 fn colors(ui: &mut egui::Ui, palette: &mut Palette) {

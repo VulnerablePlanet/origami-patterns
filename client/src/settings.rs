@@ -401,28 +401,36 @@ fn window(
     values: &mut Preferences,
     mut extra: impl FnMut(&mut egui::Ui, Section),
 ) -> bool {
-    // El editor de temas deja ver la aplicación: se cambia un color y se mira el resultado.
-    if view.editing {
-        return themes::editor_window(ctx, view, values);
-    }
-    let section = &mut view.section;
-    let (editing, deleting) = (&mut view.editing, &mut view.deleting);
     let screen = ctx.content_rect().size();
     let size = egui::vec2((screen.x - 80.0).clamp(300.0, 780.0), (screen.y - 100.0).min(560.0));
-    let mut close = false;
+    let (mut close, mut back) = (false, false);
+    let was_editing = view.editing;
     let modal = egui::Modal::new(egui::Id::new("ajustes"))
         .frame(egui::Frame::window(&ctx.style()))
         .show(ctx, |ui| {
             ui.set_width(size.x);
             ui.set_height(size.y);
             ui.horizontal(|ui| {
-                ui.heading("Ajustes");
+                if view.editing {
+                    back =
+                        icons::button(ui, icons::BACK, "Volver a los temas (Esc)", false).clicked();
+                    ui.heading("Editar tema");
+                } else {
+                    ui.heading("Ajustes");
+                }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     close = icons::button(ui, egui_phosphor::regular::X, "Cerrar (Esc)", false)
                         .clicked();
                 });
             });
             ui.separator();
+            // Otra página de la MISMA ventana, no una ventana encima de otra.
+            if view.editing {
+                themes::editor_page(ui, view, values);
+                return;
+            }
+            let section = &mut view.section;
+            let (editing, deleting) = (&mut view.editing, &mut view.deleting);
             let area = ui.available_rect_before_wrap();
             let nav = 170.0_f32.min(area.width() * 0.36);
             let (left, right) = area.split_left_right_at_x(area.left() + nav);
@@ -455,6 +463,16 @@ fn window(
                 },
             );
         });
+    if was_editing && !close {
+        // Escape o un clic fuera deshacen UN paso: del tema a la galería, no a la aplicación.
+        if back || modal.should_close() {
+            themes::leave_editor(view, values);
+        }
+        return true;
+    }
+    if close {
+        themes::leave_editor(view, values);
+    }
     !(close || modal.should_close())
 }
 

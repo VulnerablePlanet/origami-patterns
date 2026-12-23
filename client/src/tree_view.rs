@@ -989,11 +989,11 @@ fn canvas(
     let mut camera = state.camera.unwrap_or_else(|| TreeCamera::fit(sketch, rect));
     // Con una ventana modal encima (los ajustes, una alerta) las teclas son suyas: Supr no debe
     // borrar una rama que ni se ve.
-    let free_keys =
-        !ui.ctx().wants_keyboard_input() && ui.ctx().memory(|m| m.top_modal_layer()).is_none();
+    let modal = ui.ctx().memory(|m| m.top_modal_layer()).is_some();
+    let free_keys = !ui.ctx().wants_keyboard_input() && !modal;
 
     // Vista: rueda, pellizco y F.
-    if let Some(at) = response.hover_pos() {
+    if let Some(at) = response.hover_pos().filter(|_| !modal) {
         let factor = ui.input(|i| (i.smooth_scroll_delta.y * 0.004).exp() * i.zoom_delta());
         if factor != 1.0 {
             camera = camera.zoom_at(rect, at, factor);
