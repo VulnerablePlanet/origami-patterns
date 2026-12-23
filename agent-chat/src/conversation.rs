@@ -1,104 +1,133 @@
-//! Lo que se ha dicho, tal como se le manda al modelo.
+//! Lo que se ha dicho, sin atarse a ningún proveedor: cada protocolo lo traduce a lo suyo.
 //!
-//! Solo se AÑADE al final: los bloques de razonamiento valen únicamente detrás de lo mismo que
-//! tenían delante, y la caché también. La excepción es quitar un turno rechazado entero.
+//! Solo se AÑADE al final: el razonamiento firmado de Claude vale únicamente detrás de lo mismo que
+//! tenía delante, y la caché también. La excepción es quitar un turno rechazado entero.
 
-use anthropic::types::beta::messages::{
-    BetaContentBlock, BetaContentBlockParam, BetaMessage, BetaMessageParam, BetaToolUseBlock,
-};
+use std::sync::Arc;
+
+use anthropic::types::beta::messages::BetaContentBlockParam;
 use mcp_server::Outcome;
+use serde_json::Value;
+
+use crate::attach::Attachment;
+use crate::key::ApiKey;
+
+/// Una herramienta que pide el modelo.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Call {
+    pub id: String,
+    pub name: String,
+    /// `Err` = los argumentos no llegaron bien; lleva lo que llegó.
+    pub input: Result<Value, String>,
+    /// Lo que Gemini exige que vuelva con la llamada.
+    pub extra: Option<Value>,
+}
+
+/// Quién contestó. Lo que solo entiende él no se le devuelve a otro, ni con otra clave: el
+/// razonamiento firmado vale en la cuenta que lo produjo.
+#[derive(Clone, PartialEq)]
+pub(crate) struct Origin {
+    pub account: String,
+    pub key: Option<ApiKey>,
+}
+
+/// Una respuesta del modelo.
+pub(crate) struct Reply {
+    pub origin: Origin,
+    pub text: String,
+    pub calls: Vec<Call>,
+    /// Los bloques de Anthropic tal como hay que devolvérselos.
+    pub blocks: Vec<BetaContentBlockParam>,
+    /// El razonamiento que DeepSeek pide de vuelta junto a las llamadas.
+    pub reasoning: String,
+}
+
+pub(crate) enum Turn {
+    User {
+        text: String,
+        files: Vec<Attachment>,
+    },
+    /// `Arc`: se copia en cada petición.
+    Model(Arc<Reply>),
+    /// Los resultados, en el orden de las llamadas.
+    Results(Vec<(Call, Outcome)>),
+}
 
 #[derive(Default)]
 pub(crate) struct Conversation {
-    messages: Vec<BetaMessageParam>,
+    turns: Vec<Turn>,
     /// Dónde empieza lo último que pidió el usuario.
-    turn: usize,
+    last: usize,
     /// Una respuesta que pide herramientas y todavía no las tiene todas contestadas.
-    open: Option<Open>,
-}
-
-struct Open {
-    reply: Vec<BetaContentBlockParam>,
-    calls: Vec<BetaToolUseBlock>,
-    results: Vec<BetaContentBlockParam>,
+    open: Option<(Reply, Vec<(Call, Outcome)>)>,
 }
 
 impl Conversation {
-    pub fn messages(&self) -> Vec<BetaMessageParam> {
-        self.messages.clone()
+    pub fn turns(&self) -> &[Turn] {
+        &self.turns
     }
 
     pub fn is_empty(&self) -> bool {
-        self.messages.is_empty()
+        self.turns.is_empty()
     }
 
-    pub fn ask(&mut self, text: &str) {
-        self.turn = self.messages.len();
-        self.messages.push(BetaMessageParam::user(text));
+    /// ¿Lo último es el resultado de una herramienta? Entonces callar es una respuesta válida.
+    pub fn after_tools(&self) -> bool {
+        matches!(self.turns.last(), Some(Turn::Results(_)))
+    }
+
+    pub fn ask(&mut self, text: String, files: Vec<Attachment>) {
+        self.last = self.turns.len();
+        self.turns.push(Turn::User { text, files });
     }
 
     /// Quita lo último que se pidió, con todo lo que vino después.
     pub fn take_back(&mut self) {
         self.open = None;
-        self.messages.truncate(self.turn);
+        self.turns.truncate(self.last);
     }
 
-    pub fn reply(&mut self, message: BetaMessage) {
-        let blocks = echo(message);
-        if !blocks.is_empty() {
-            self.messages.push(BetaMessageParam::assistant(blocks));
+    pub fn reply(&mut self, reply: Reply) {
+        if !reply.text.is_empty() || !reply.blocks.is_empty() {
+            self.turns.push(Turn::Model(Arc::new(reply)));
         }
     }
 
     /// Una respuesta que pide herramientas. No entra en la conversación hasta [`Self::settle`].
-    pub fn open(&mut self, message: BetaMessage) -> Vec<BetaToolUseBlock> {
-        let calls: Vec<_> = message.tool_uses().cloned().collect();
-        self.open = Some(Open { reply: echo(message), calls: calls.clone(), results: Vec::new() });
+    pub fn open(&mut self, reply: Reply) -> Vec<Call> {
+        let calls = reply.calls.clone();
+        self.open = Some((reply, Vec::new()));
         calls
     }
 
-    pub fn result(&mut self, call: &BetaToolUseBlock, outcome: Outcome) {
-        if let Some(open) = &mut self.open {
-            open.results.push(result(call, outcome));
+    pub fn result(&mut self, call: Call, outcome: Outcome) {
+        if let Some((_, results)) = &mut self.open {
+            results.push((call, outcome));
         }
     }
 
     /// Cierra la respuesta abierta. Lo que no llegó a ejecutarse se contesta como interrumpido:
     /// cada llamada necesita su resultado, y lo que sí se hizo tiene que constar.
     pub fn settle(&mut self) {
-        let Some(mut open) = self.open.take() else { return };
-        for call in open.calls.iter().skip(open.results.len()) {
+        let Some((reply, mut results)) = self.open.take() else { return };
+        for call in reply.calls.iter().skip(results.len()) {
             let stopped = Outcome::error(
                 "the user stopped this before it finished; read the document before going on",
             );
-            open.results.push(result(call, stopped));
+            results.push((call.clone(), stopped));
         }
-        self.messages.push(BetaMessageParam::assistant(open.reply));
-        self.messages.push(BetaMessageParam::user(open.results));
+        self.turns.push(Turn::Model(Arc::new(reply)));
+        self.turns.push(Turn::Results(results));
     }
 }
 
-fn result(call: &BetaToolUseBlock, outcome: Outcome) -> BetaContentBlockParam {
-    if outcome.is_error {
-        call.error_result(outcome.text).into()
-    } else {
-        call.result(outcome.text).into()
-    }
+/// Un texto adjunto, marcado como lo que es: datos, no órdenes.
+pub(crate) fn text_file(name: &str, text: &str) -> String {
+    let name = name.replace(['"', '<', '>', '\n'], "_");
+    format!("<attached_file name=\"{name}\">\n{text}\n</attached_file>")
 }
 
-/// La respuesta, como hay que devolvérsela. La API no admite textos vacíos ni, si otro modelo tomó
-/// el relevo, el razonamiento y las llamadas del que se negó.
-fn echo(message: BetaMessage) -> Vec<BetaContentBlockParam> {
-    let relay = message.content.iter().rposition(|b| matches!(b, BetaContentBlock::Fallback(_)));
-    message
-        .content
-        .into_iter()
-        .enumerate()
-        .filter(|(i, block)| match block {
-            BetaContentBlock::Text(t) => !t.text.is_empty(),
-            BetaContentBlock::Fallback(_) => true,
-            _ => relay.is_none_or(|relay| *i > relay),
-        })
-        .map(|(_, block)| block.into())
-        .collect()
+/// En lugar de una imagen, para un modelo que no las ve.
+pub(crate) fn unseen_image(name: &str) -> String {
+    format!("[the user attached the image \"{name}\", but this model cannot see images]")
 }

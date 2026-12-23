@@ -1,28 +1,32 @@
 //! El panel con egui de verdad, sin ventana.
 
 use super::*;
-use agent_chat::{End, Event};
+use agent_chat::{End, Event, ModelInfo};
 
 struct Rig {
     ctx: egui::Context,
     view: ChatView,
-    model: Model,
+    providers: Providers,
+    route: Route,
 }
 
 impl Rig {
     fn new(key: KeyState) -> Self {
         let mut view = ChatView::default();
-        view.apply(Event::Key(key));
+        let account = Provider::anthropic().account();
+        view.apply(Event::Key { account, state: key });
         let ctx = egui::Context::default();
         ctx.set_fonts(theme::fonts());
-        Rig { ctx, view, model: Model::Opus }
+        Rig { ctx, view, providers: Providers::default(), route: Route::default() }
     }
 
     fn frame(&mut self, events: Vec<egui::Event>) -> Vec<Ask> {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
         let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
         let mut asks = Vec::new();
-        let _ = self.ctx.run(input, |ctx| asks = show(ctx, &mut self.view, &mut self.model));
+        let _ = self
+            .ctx
+            .run(input, |ctx| asks = show(ctx, &mut self.view, &self.providers, &self.route));
         asks
     }
 
@@ -33,7 +37,16 @@ impl Rig {
     }
 
     fn enter(&mut self, modifiers: egui::Modifiers) -> Vec<Ask> {
-        let key = egui::Key::Enter;
+        self.press(egui::Key::Enter, modifiers)
+    }
+
+    /// Escribe y deja que la pantalla se entere.
+    fn write(&mut self, text: &str) {
+        self.frame(vec![egui::Event::Text(text.into())]);
+        self.frame(vec![]);
+    }
+
+    fn press(&mut self, key: egui::Key, modifiers: egui::Modifiers) -> Vec<Ask> {
         self.frame(vec![egui::Event::Key {
             key,
             physical_key: None,
@@ -42,6 +55,10 @@ impl Rig {
             modifiers,
         }])
     }
+}
+
+fn send(text: &str) -> Command {
+    Command::Send { text: text.into(), files: vec![], route: Route::default() }
 }
 
 fn ready() -> Rig {
@@ -59,8 +76,7 @@ fn intro_envia_y_mayus_intro_no() {
     assert_eq!(rig.enter(egui::Modifiers::SHIFT), []);
     assert_eq!(rig.view.draft, "una grulla\n");
     let asks = rig.enter(egui::Modifiers::NONE);
-    let text = "una grulla".to_string();
-    assert_eq!(asks, [Ask::Do(Command::Send { text, model: Model::Opus })]);
+    assert_eq!(asks, [Ask::Do(send("una grulla"))]);
     assert_eq!(rig.view.draft, "");
     rig.frame(vec![]);
     rig.frame(vec![egui::Event::Text("otra".into())]);
@@ -73,7 +89,7 @@ fn no_se_envia_en_blanco_ni_a_mitad_de_una_respuesta() {
     let mut rig = ready();
     rig.settle();
     assert_eq!(rig.enter(egui::Modifiers::NONE), []);
-    rig.view.sent(&Command::Send { text: "a".into(), model: Model::Opus });
+    rig.view.sent(&send("a"));
     rig.view.draft = "b".into();
     rig.frame(vec![]);
     assert_eq!(rig.enter(egui::Modifiers::NONE), []);
@@ -91,14 +107,23 @@ fn el_panel_no_crece_con_el_contenido() {
     };
     let before = width(&rig);
     let long = "palabra ".repeat(80) + &"x".repeat(400);
-    rig.view.sent(&Command::Send { text: long.clone(), model: Model::Opus });
+    rig.view.sent(&send(&long));
     rig.view.apply(Event::Text(long.clone()));
     rig.view.apply(Event::ToolStarted { name: "validate".into() });
     rig.view.apply(Event::ToolFinished { ok: false });
     rig.view.apply(Event::ToolStarted { name: "simulate_3d".into() });
     rig.view.apply(Event::Relay { model: "otro".into() });
+    rig.view.apply(Event::Retrying { why: long.clone(), attempt: 1, of: 3 });
+    let file = |name: &str| Attachment::read(name, b"1 0 0 1 1");
+    rig.view.attached(file(&format!("{}.cp", "x".repeat(200))));
+    rig.view.attached(file("b.cp"));
+    rig.view.hint = Some(long.clone());
     rig.settle();
-    rig.view.apply(Event::Ended(End::Failed(long)));
+    rig.view.apply(Event::Ended(End::Failed(Problem {
+        text: long.clone(),
+        detail: Some(long),
+        fix: Fix::OtherModel,
+    })));
     rig.settle();
     assert_eq!(width(&rig), before);
 }
@@ -110,12 +135,121 @@ fn la_clave_no_se_queda_en_pantalla() {
     rig.view.key_draft = "sk-prueba".into();
     rig.settle();
     let key = ApiKey::new("sk-prueba").unwrap();
-    rig.view.sent(&Command::SaveKey(key));
+    rig.view.sent(&Command::SaveKey { provider: Provider::anthropic(), key });
     assert_eq!(rig.view.key_draft, "");
+}
+
+/// GARANTIZA el menú de «/» con el teclado: se elige, se completa y Escape lo cierra sin perder
+/// ni lo escrito ni el cursor.
+#[test]
+fn los_comandos_se_manejan_con_el_teclado() {
+    let none = egui::Modifiers::NONE;
+    let mut rig = ready();
+    rig.settle();
+    rig.write("/");
+    rig.press(egui::Key::ArrowDown, none);
+    let asks = rig.enter(none);
+    let [Ask::Do(Command::Send { text, .. })] = &asks[..] else { panic!("{asks:?}") };
+    assert!(text.starts_with("Comprueba si el patrón"), "{text}");
+    assert_eq!(rig.view.draft, "");
+
+    rig.settle();
+    rig.write("/dis");
+    rig.press(egui::Key::Tab, none);
+    assert_eq!(rig.view.draft, "/diseñar ");
+    rig.settle();
+    rig.write("un zorro");
+    let asks = rig.enter(none);
+    let [Ask::Do(Command::Send { text, .. })] = &asks[..] else { panic!("{asks:?}") };
+    assert!(text.starts_with("Diseña esta figura: un zorro."), "{text}");
+
+    rig.settle();
+    rig.write("/nu");
+    rig.press(egui::Key::Escape, none);
+    assert!(rig.view.slash_menu().is_empty());
+    rig.settle();
+    rig.write("eva");
+    assert_eq!(rig.view.draft, "/nueva");
+    assert_eq!(rig.enter(none), [Ask::New]);
+}
+
+/// GARANTIZA que un comando mal escrito y una imagen para un modelo que no las ve se avisan en
+/// vez de gastar.
+#[test]
+fn lo_que_no_serviria_no_se_envia() {
+    let mut rig = ready();
+    rig.settle();
+    rig.write("/zzz a");
+    assert_eq!(rig.enter(egui::Modifiers::NONE), []);
+    assert!(rig.view.hint.as_deref().unwrap().contains("/zzz"));
+    assert_eq!(rig.view.draft, "/zzz a");
+
+    rig.view.draft = "mira".into();
+    rig.view.attached(Attachment::read("a.png", b"\x89PNG\r\n\x1a\n"));
+    rig.route.model.images = false;
+    rig.settle();
+    assert_eq!(rig.enter(egui::Modifiers::NONE), []);
+    assert_eq!(rig.view.files.len(), 1);
+    rig.route.model.images = true;
+    let asks = rig.enter(egui::Modifiers::NONE);
+    assert!(matches!(&asks[..], [Ask::Do(Command::Send { files, .. })] if files.len() == 1));
+    assert!(rig.view.files.is_empty());
+}
+
+/// GARANTIZA que se cambia de modelo por su nombre a medias, y solo a uno que se pueda usar.
+#[test]
+fn se_elige_modelo_por_su_nombre() {
+    let mut rig = ready();
+    let mut other = Provider {
+        id: "x".into(),
+        name: "X".into(),
+        url: "https://x.com".into(),
+        models: vec![ModelInfo::new("haiku-falso"), ModelInfo::new("qwen3:8b")],
+        ..Provider::anthropic()
+    };
+    rig.providers.put(other.clone());
+    rig.settle();
+    rig.write("/modelo haiku");
+    let asks = rig.enter(egui::Modifiers::NONE);
+    assert_eq!(asks, [Ask::Pick(ModelRef::parse("claude-haiku-5-5"))]);
+    rig.settle();
+    rig.write("/modelo qwen");
+    assert_eq!(rig.enter(egui::Modifiers::NONE), [], "a X le falta la clave");
+    other.url = "http://localhost:1".into();
+    rig.providers.put(other);
+    assert_eq!(rig.enter(egui::Modifiers::NONE), [Ask::Pick(ModelRef::parse("x:qwen3:8b"))]);
+    // Sin nombre se abre la lista.
+    rig.settle();
+    rig.write("/modelo");
+    rig.enter(egui::Modifiers::NONE);
+    rig.settle();
+    assert!(egui::Popup::is_any_open(&rig.ctx));
+}
+
+/// GARANTIZA que Ctrl+V sin texto intenta pegar una imagen, y con texto no.
+#[test]
+fn ctrl_v_pega_imagenes() {
+    let mut rig = ready();
+    rig.settle();
+    let press = |modifiers| egui::Event::Key {
+        key: egui::Key::V,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    assert_eq!(rig.frame(vec![press(egui::Modifiers::COMMAND)]), [Ask::Paste]);
+    let both = vec![press(egui::Modifiers::COMMAND), egui::Event::Paste("a".into())];
+    assert_eq!(rig.frame(both), []);
+    assert_eq!(rig.view.draft, "a");
 }
 
 #[test]
 fn el_gasto_se_lee() {
-    assert_eq!(spent_text(0.001, 500), "Gastado: menos de 0,01 $ (menos de mil tokens)");
-    assert_eq!(spent_text(0.254, 32_400), "Gastado: unos 0,25 $ (32 mil tokens)");
+    let text = |tokens, dollars, unpriced| spent_text(Usage { tokens, dollars, unpriced });
+    assert_eq!(text(500, 0.001, 0), "Gastado: menos de 0,01 $ (menos de mil tokens)");
+    assert_eq!(text(32_400, 0.254, 0), "Gastado: unos 0,25 $ (32 mil tokens)");
+    assert_eq!(text(5_000, 0.0, 5_000), "Usados: 5 mil tokens");
+    let mixed = "Gastado: unos 0,25 $ (30 mil tokens), más 2 mil tokens de precio desconocido";
+    assert_eq!(text(32_000, 0.254, 2_000), mixed);
 }

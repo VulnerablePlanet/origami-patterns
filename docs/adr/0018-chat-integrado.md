@@ -15,7 +15,7 @@
 3. **La clave solo vive en el almacén de credenciales del sistema** (`keyring`). Nunca en un
    archivo, un `.origami`, el autoguardado ni el registro (misma regla que el ADR-0011). Si no hay
    almacén, vale para esa sesión y se dice.
-4. **Solo Claude por ahora.** Lo que depende del proveedor está en `agent-chat`.
+4. ~~Solo Claude por ahora.~~ Sustituido por el [ADR-0019](0019-proveedores-de-modelos.md).
 5. **Solo escritorio**, como el ADR-0017. En la web la clave quedaría al alcance de la página.
 6. **Nada arranca hasta abrir el panel:** ni hilo, ni red, ni almacén de credenciales.
 
@@ -40,7 +40,7 @@
   contra el esquema antes de tocar nada.
 - **Techo de 40 respuestas por petición:** es el dinero del usuario.
 - **Otro proyecto, otra conversación.** Lo que quede en la cola de la anterior se tira.
-- **Otra clave, otra conversación:** el razonamiento solo vale en la cuenta que lo produjo.
+- **El razonamiento solo vuelve a la cuenta que lo produjo** (ADR-0019).
 - **Relevo:** si un filtro de seguridad rechaza la petición, contesta otro modelo (`fallbacks:
   "default"`, en beta) y se avisa. Haiku no lo admite.
 
@@ -52,5 +52,4 @@
   revisarlos cuando cambien. No cuenta lo gastado en una respuesta detenida a mitad.
 - La conversación no se guarda: se pierde al cerrar.
 - El cifrado usa `ring`, no `aws-lc`, para no añadir otra licencia a los instaladores.
-- Pendiente: adjuntar una imagen y sacar de ella el árbol; guardar conversaciones; otros
-  proveedores.
+- Pendiente: guardar conversaciones.

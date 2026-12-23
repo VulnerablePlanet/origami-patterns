@@ -1,4 +1,4 @@
-//! La clave de API del usuario y dónde se guarda.
+//! Las claves de API del usuario y dónde se guardan: una por proveedor.
 
 use keyring::{Entry, Error};
 
@@ -25,22 +25,21 @@ impl std::fmt::Debug for ApiKey {
     }
 }
 
-/// Dónde se recuerda la clave. Puede tardar o pedir permiso al usuario: se llama fuera del hilo de
+/// Dónde se recuerdan las claves. `account` es [`crate::Provider::account`]. Puede tardar o pedir permiso al usuario: se llama fuera del hilo de
 /// la ventana. Los errores son para enseñarlos.
 pub trait KeyStore: Send + Sync + 'static {
-    fn load(&self) -> Result<Option<ApiKey>, String>;
-    fn save(&self, key: &ApiKey) -> Result<(), String>;
-    fn forget(&self) -> Result<(), String>;
+    fn load(&self, account: &str) -> Result<Option<ApiKey>, String>;
+    fn save(&self, account: &str, key: &ApiKey) -> Result<(), String>;
+    fn forget(&self, account: &str) -> Result<(), String>;
 }
 
 /// El almacén de credenciales del sistema, cifrado con la sesión del usuario.
 pub struct SystemStore;
 
 const SERVICE: &str = "origami-patterns";
-const ACCOUNT: &str = "anthropic-api-key";
 
-fn entry() -> Result<Entry, String> {
-    Entry::new(SERVICE, ACCOUNT).map_err(explain)
+fn entry(account: &str) -> Result<Entry, String> {
+    Entry::new(SERVICE, account).map_err(explain)
 }
 
 /// Sin `{:?}` ni el texto de los errores que llevan dentro lo que había guardado.
@@ -54,20 +53,20 @@ fn explain(e: Error) -> String {
 }
 
 impl KeyStore for SystemStore {
-    fn load(&self) -> Result<Option<ApiKey>, String> {
-        match entry()?.get_password() {
+    fn load(&self, account: &str) -> Result<Option<ApiKey>, String> {
+        match entry(account)?.get_password() {
             Ok(text) => Ok(ApiKey::new(&text)),
             Err(Error::NoEntry) => Ok(None),
             Err(e) => Err(explain(e)),
         }
     }
 
-    fn save(&self, key: &ApiKey) -> Result<(), String> {
-        entry()?.set_password(key.expose()).map_err(explain)
+    fn save(&self, account: &str, key: &ApiKey) -> Result<(), String> {
+        entry(account)?.set_password(key.expose()).map_err(explain)
     }
 
-    fn forget(&self) -> Result<(), String> {
-        match entry()?.delete_credential() {
+    fn forget(&self, account: &str) -> Result<(), String> {
+        match entry(account)?.delete_credential() {
             Ok(()) | Err(Error::NoEntry) => Ok(()),
             Err(e) => Err(explain(e)),
         }

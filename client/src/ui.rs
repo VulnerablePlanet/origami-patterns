@@ -688,7 +688,7 @@ fn top_bar(
                     }
                 }
                 if let Some(chat) = chat {
-                    let label = if chat.busy { "Chat: respondiendo" } else { "Chat con Claude" };
+                    let label = if chat.busy { "Chat: respondiendo" } else { "Chat" };
                     let button = icons::button(ui, icons::CHAT, label, chat.open);
                     if chat.busy && !chat.open {
                         let dot = button.rect.right_top() + egui::vec2(-6.0, 6.0);

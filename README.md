@@ -39,7 +39,7 @@ antes pasar por las restricciones matemáticas duras del motor.
 | `client/`       | Visor 3D interactivo + **editor profesional 2D** (Bevy 0.18 + bevy_egui) → compila también a WASM. La validación física corre localmente vía `engine`. Ver [`client/README.md`](client/README.md). |
 | `agent-tools/`  | Contrato para **agentes externos**: operaciones, esquemas JSON y consultas sobre el documento. Puro. |
 | `mcp-server/`   | Servidor MCP local (`rmcp`, `127.0.0.1` + token) que expone `agent-tools`. Solo escritorio. |
-| `agent-chat/`   | Chat integrado: bucle de agente sobre la API de Anthropic con la clave del usuario. Solo escritorio. |
+| `agent-chat/`   | Chat integrado: bucle de agente con el modelo y la clave del usuario (Claude, compatibles con OpenAI o locales). Solo escritorio. |
 | `ai-service/`   | VAE en Candle (CPU): entrenamiento offline + endpoint HTTP de inferencia (`serve`). |
 | `data/`         | Gramática generativa Miura-ori 1-GDL + generador de dataset sintético validado contra `engine`. |
 | `persistence/`  | Persistencia PostgreSQL best-effort de las sesiones de generación del VAE. |
@@ -269,18 +269,25 @@ puede abrir archivos ni otros proyectos.
 El texto copiado lleva una clave: no lo compartas ni lo subas a un repositorio. «Cambiar la
 clave» desconecta a todos. La configuración está en `agents.json`, junto a `config.json`.
 
-### Chat con Claude dentro del editor
+### Chat dentro del editor
 
 El botón del bocadillo, en la barra, abre un chat que dibuja y diseña en el proyecto abierto
-(ADR-0018). Solo escritorio.
+(ADR-0018 y 0019). Solo escritorio. El modelo lo pones tú:
 
-1. Crea una clave de API en [platform.claude.com](https://platform.claude.com/settings/keys). Se
-   paga aparte según el uso: no es la suscripción de claude.ai.
-2. Pégala en el panel. Se comprueba (gratis) y se guarda en el almacén de credenciales del sistema.
-3. Pide lo que quieras: «diseña un zorro con la cola larga». Cada cambio es UN Ctrl+Z.
+- **Claude:** crea una clave de API en [platform.claude.com](https://platform.claude.com/settings/keys)
+  y pégala en el panel. Se paga aparte según el uso: no es la suscripción de claude.ai.
+- **Otro servicio** (OpenAI, Gemini, DeepSeek, OpenRouter o cualquiera compatible con OpenAI o
+  Anthropic): Ajustes, «Modelos», «Añadir un servicio». Pega la clave y pulsa «Buscar los que tiene».
+- **Un modelo de tu equipo** (Ollama, LM Studio): igual, sin clave. Tiene que saber usar
+  herramientas y cargarse con 32 mil tokens de contexto o más.
 
-Lo que escribas y el patrón abierto se envían a Anthropic. El modelo se elige en el propio panel o
-en Ajustes, «Chat», donde también se cambia o se quita la clave. Las pruebas no usan la red.
+Pide lo que quieras: «diseña un zorro con la cola larga». Cada cambio es UN Ctrl+Z. Se cambia de
+modelo en el propio chat sin perder la conversación. Con `/` salen los comandos (`/diseñar`,
+`/comprobar`, `/corregir`, `/asignar`, `/explicar`, `/modelo`…). Para adjuntar imágenes o patrones,
+usa el clip, suéltalos sobre la ventana o pégalos con Ctrl+V.
+
+Las claves se guardan en el almacén de credenciales del sistema. Lo que escribas, lo que adjuntes y
+el patrón abierto se envían al servicio elegido. Las pruebas no usan la red.
 
 ### «Generar con IA» en el escritorio
 
@@ -428,6 +435,7 @@ ORIGAMI_INFERENCE_ENDPOINT=/infer trunk build --release
 - `docs/adr/0001-maekawa-scope.md` — alcance de la comprobación de Maekawa.
 - `docs/adr/0017-agentes-externos-por-mcp.md` — agentes externos por MCP.
 - `docs/adr/0018-chat-integrado.md` — chat integrado con la clave del usuario.
+- `docs/adr/0019-proveedores-de-modelos.md` — cualquier modelo en el chat, adjuntos y comandos.
 
 ## Estado
 

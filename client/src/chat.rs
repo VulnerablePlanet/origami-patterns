@@ -1,20 +1,28 @@
-//! CHAT integrado (ADR-0018): Claude maneja el proyecto abierto con la clave de API del usuario.
+//! CHAT integrado (ADR-0018 y 0019): el modelo que elija el usuario, con su clave, maneja el
+//! proyecto abierto.
 //!
 //! Solo escritorio, como los agentes externos. No se enciende hasta que se abre el panel o su
 //! apartado de los ajustes: hasta entonces no hay hilo ni se toca el almacén de credenciales.
 //!
 //! - [`view`]: lo que se ve de la conversación (sin egui ni red).
-//! - [`panel`]: cómo se pinta.
+//! - [`panel`]: cómo se pinta. [`picker`], el selector de modelos; [`commands`], los de «/».
+//! - [`models`]: el apartado «Modelos» de los ajustes.
+//! - [`files`]: lo que se adjunta.
 //!
 //! Lo que piden sus herramientas lo atiende `agents::bridge`, con las reglas de cualquier agente.
 
+pub mod commands;
+pub mod files;
+pub mod models;
 pub mod panel;
+pub mod picker;
 pub mod view;
 
+use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use agent_chat::{Chat, Command, Model, Parts};
+use agent_chat::{Chat, Command, Event, ModelRef, Parts, Providers, Route};
 use bevy::prelude::*;
 use bevy::winit::EventLoopProxyWrapper;
 use bevy_egui::{EguiContexts, EguiPrimaryContextPass};
@@ -23,7 +31,7 @@ use project_store::ProjectId;
 
 use crate::agents::waker;
 use crate::app_screen::ScreenSet;
-use crate::settings::{PreferencesRes, Section, SettingsRes};
+use crate::settings::{Preferences, PreferencesRes, Section, SettingsRes};
 use crate::ui::ChatStatusRes;
 use view::ChatView;
 
@@ -46,6 +54,14 @@ pub struct ChatRes {
     parts: Option<fn(LocalTools) -> Parts>,
     /// De qué proyecto es la conversación.
     project: Option<Option<ProjectId>>,
+    providers: Providers,
+    /// Lo que había en las preferencias al leerlos.
+    source: serde_json::Value,
+    /// Las cuentas cuya clave ya se ha mandado buscar.
+    watched: HashSet<String>,
+    /// El servicio que se está añadiendo o cambiando en los ajustes.
+    form: Option<models::Form>,
+    files: files::Files,
 }
 
 impl ChatRes {
@@ -58,9 +74,44 @@ impl ChatRes {
             Err(why) => {
                 warn!("no se pudo arrancar el chat: {why}");
                 self.parts = None;
-                self.view.broken(format!("El chat no ha podido arrancar: {why}"));
+                self.view.broken = Some(format!("El chat no ha podido arrancar: {why}"));
             }
         }
+    }
+
+    /// Pone al día los servicios con las preferencias y busca las claves que falten.
+    pub fn sync(&mut self, prefs: &Preferences) {
+        if self.source != prefs.chat_providers {
+            self.source = prefs.chat_providers.clone();
+            self.providers = Providers::from_json(&self.source);
+        }
+        if self.running.is_none() {
+            return;
+        }
+        let new: Vec<_> = self
+            .providers
+            .all()
+            .iter()
+            .filter(|p| self.watched.insert(p.account()))
+            .cloned()
+            .collect();
+        if !new.is_empty() {
+            self.send(Command::Watch(new));
+        }
+    }
+
+    pub fn providers(&self) -> &Providers {
+        &self.providers
+    }
+
+    /// El modelo elegido; si ya no está, el primero.
+    pub fn route(&self, prefs: &Preferences) -> Route {
+        let chosen = prefs.chat_model.as_deref().map(ModelRef::parse);
+        chosen.and_then(|m| self.providers.route(&m)).unwrap_or_else(|| {
+            let provider = self.providers.all()[0].clone();
+            let model = provider.models[0].clone();
+            Route { provider, model }
+        })
     }
 
     pub fn send(&mut self, command: Command) {
@@ -68,6 +119,22 @@ impl ChatRes {
         if let Some(running) = &self.running {
             running.chat.send(command);
         }
+    }
+
+    /// Pone este texto en el campo.
+    pub fn write(&mut self, draft: &str) {
+        self.view.draft = draft.to_string();
+        self.view.focus = true;
+    }
+
+    /// Abre el selector de modelos.
+    pub fn show_models(&mut self) {
+        self.view.open_picker = true;
+    }
+
+    /// Lo que se ha soltado sobre la ventana con el chat abierto.
+    pub fn attach_dropped(&mut self, files: Vec<(String, Result<Vec<u8>, String>)>) {
+        self.files.dropped(files);
     }
 
     pub fn reset(&mut self) {
@@ -100,19 +167,23 @@ impl ChatRes {
     }
 
     fn poll(&mut self) -> bool {
-        let Some(running) = &mut self.running else { return false };
-        let mut any = false;
+        // Antes de recoger: si ya no queda nada en marcha, lo último ya está en el canal.
+        let reading = self.files.busy();
+        let mut any = std::mem::replace(&mut self.view.reading, reading) != reading;
+        for file in self.files.ready() {
+            self.view.attached(file);
+            any = true;
+        }
+        let Some(running) = &mut self.running else { return any };
         while let Some(event) = running.chat.next_event() {
+            if let (Event::Models { account, found }, Some(form)) = (&event, &mut self.form) {
+                form.found(account, found);
+            }
             self.view.apply(event);
             any = true;
         }
         any
     }
-}
-
-/// El modelo elegido, recordado en las preferencias.
-pub fn chosen_model(prefs: &crate::settings::Preferences) -> Model {
-    prefs.chat_model.as_deref().and_then(Model::from_id).unwrap_or_default()
 }
 
 /// Recoge lo que haya dicho el hilo del chat.
@@ -137,19 +208,28 @@ fn chat_ui(
         return Ok(());
     }
     let ctx = contexts.ctx_mut()?;
+    let proxy = proxy.as_deref();
+    chat.ensure_started(proxy);
+    let route = {
+        let chat = chat.bypass_change_detection();
+        chat.sync(&prefs.values);
+        chat.route(&prefs.values)
+    };
     let chat = &mut *chat;
-    chat.ensure_started(proxy.as_deref());
-    let mut model = chosen_model(&prefs.values);
-    for ask in panel::show(ctx, &mut chat.view, &mut model) {
+    for ask in panel::show(ctx, &mut chat.view, &chat.providers, &route) {
         match ask {
             panel::Ask::Do(command) => chat.send(command),
             panel::Ask::New => chat.reset(),
-            panel::Ask::Settings => settings.open_at(Section::Chat),
+            panel::Ask::Pick(model) => prefs.values.chat_model = Some(model.to_string()),
+            panel::Ask::Attach => {
+                chat.files.read(files::pick(), waker(proxy));
+            }
+            panel::Ask::Paste => chat.files.paste(waker(proxy)),
+            panel::Ask::Settings => settings.open_at(Section::Models),
+            panel::Ask::Edit(id) => settings.open_page(Section::Models, chat.edit(&id)),
+            panel::Ask::AddService => settings.open_page(Section::Models, chat.add_service()),
             panel::Ask::Close => status.open = false,
         }
-    }
-    if model != chosen_model(&prefs.values) {
-        prefs.values.chat_model = Some(model.id().to_string());
     }
     Ok(())
 }

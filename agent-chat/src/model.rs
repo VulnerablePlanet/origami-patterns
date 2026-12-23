@@ -1,4 +1,4 @@
-//! Los modelos que se ofrecen y lo que cuestan.
+//! Los modelos de Claude que vienen puestos y lo que cuestan.
 
 use anthropic::types::beta::messages::BetaUsage;
 
@@ -25,7 +25,7 @@ const LONG_PROMPT: u64 = 100_000;
 impl Model {
     pub const ALL: [Model; 3] = [Model::Opus, Model::Sonnet, Model::Haiku];
 
-    /// El identificador de la API, que es también lo que se guarda en las preferencias.
+    /// El identificador de la API.
     pub fn id(self) -> &'static str {
         match self {
             Model::Opus => "claude-opus-5-6",
@@ -46,14 +46,6 @@ impl Model {
         }
     }
 
-    pub fn hint(self) -> &'static str {
-        match self {
-            Model::Opus => "El más capaz: el mejor para diseñar figuras",
-            Model::Sonnet => "La mitad de precio que Opus",
-            Model::Haiku => "El más barato: para cambios sencillos",
-        }
-    }
-
     /// Si un filtro de seguridad rechaza la petición, ¿puede contestar otro modelo?
     pub(crate) fn has_fallback(self) -> bool {
         self != Model::Haiku
@@ -71,26 +63,36 @@ impl Model {
     }
 }
 
-/// Lo gastado. El coste es APROXIMADO: el que vale es el de la factura de Anthropic.
+/// Lo gastado. El coste es APROXIMADO: el que vale es el de la factura del proveedor.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Usage {
     pub tokens: u64,
+    /// Lo que se sabe que cuesta.
     pub dollars: f64,
+    /// Tokens de modelos cuyo precio no se conoce.
+    pub unpriced: u64,
 }
 
 impl Usage {
-    pub(crate) fn of(model: Model, usage: &BetaUsage) -> Usage {
+    /// Lo que dice Anthropic. Sin `model`, o si no es de los conocidos, no se inventa un precio.
+    pub(crate) fn of(model: Option<Model>, usage: &BetaUsage) -> Usage {
         let count = |n: i64| u64::try_from(n).unwrap_or(0);
         let fresh = count(usage.input_tokens);
         let written = count(usage.cache_creation_input_tokens.unwrap_or(0));
         let read = count(usage.cache_read_input_tokens.unwrap_or(0));
         let output = count(usage.output_tokens);
         let prompt = fresh + written + read;
+        let Some(model) = model else { return Usage::counted(prompt + output, None) };
         let price = model.price(prompt);
         let input = fresh as f64 + written as f64 * CACHE_WRITE;
         let millions =
             input * price.input + read as f64 * price.cache_read + output as f64 * price.output;
-        Usage { tokens: prompt + output, dollars: millions / 1e6 }
+        Usage::counted(prompt + output, Some(millions / 1e6))
+    }
+
+    pub(crate) fn counted(tokens: u64, dollars: Option<f64>) -> Usage {
+        let unpriced = if dollars.is_none() { tokens } else { 0 };
+        Usage { tokens, dollars: dollars.unwrap_or(0.0), unpriced }
     }
 }
 
@@ -98,6 +100,7 @@ impl std::ops::AddAssign for Usage {
     fn add_assign(&mut self, more: Usage) {
         self.tokens += more.tokens;
         self.dollars += more.dollars;
+        self.unpriced += more.unpriced;
     }
 }
 
@@ -117,14 +120,15 @@ mod tests {
     #[test]
     fn el_coste_sale_de_la_tarifa() {
         let million = 1_000_000;
-        let cost = |m, u| (Usage::of(m, &u).dollars * 1000.0).round() / 1000.0;
+        let cost = |m, u| (Usage::of(Some(m), &u).dollars * 1000.0).round() / 1000.0;
         assert_eq!(cost(Model::Opus, usage(million, 0, 0, 0)), 4.0);
         assert_eq!(cost(Model::Opus, usage(0, million, 0, 0)), 5.0);
         assert_eq!(cost(Model::Opus, usage(0, 0, million, 0)), 0.2);
         assert_eq!(cost(Model::Sonnet, usage(0, 0, 0, million)), 10.0);
         assert_eq!(cost(Model::Haiku, usage(100_000, 0, 0, 0)), 0.01);
         assert_eq!(cost(Model::Haiku, usage(200_000, 0, 0, 0)), 0.1, "tarifa de prompt largo");
-        assert_eq!(Usage::of(Model::Opus, &usage(1, 2, 3, 4)).tokens, 10);
+        let unknown = Usage::of(None, &usage(1, 2, 3, 4));
+        assert_eq!((unknown.tokens, unknown.unpriced), (10, 10));
     }
 
     #[test]

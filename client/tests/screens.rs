@@ -231,27 +231,86 @@ fn settings_screens() {
     }
 }
 
-/// El chat: sin clave, recién abierto, a mitad de una respuesta y con un fallo.
+/// El chat: sin clave, recién abierto, con el menú de comandos y adjuntos, a mitad de una
+/// respuesta y con un fallo. Y el apartado «Modelos».
 #[test]
 #[ignore = "saca capturas para mirarlas, no comprueba nada"]
 fn chat_screens() {
-    use agent_chat::{Command, End, Event, KeyState, Model, Usage};
+    use agent_chat::{
+        Command, End, Event, Fix, KeyState, ModelInfo, Problem, Protocol, Provider, Providers,
+        Usage,
+    };
+    use client::chat::ChatRes;
     let mut app = app();
     tree(&mut app);
     app.world_mut().resource_mut::<client::ui::ChatStatusRes>().open = true;
     let say = |app: &mut App, events: Vec<Event>, name: &str| {
-        let mut chat = app.world_mut().resource_mut::<client::chat::ChatRes>();
+        let mut chat = app.world_mut().resource_mut::<ChatRes>();
         events.into_iter().for_each(|e| chat.view.apply(e));
         shoot(app, name);
     };
-    let bad = KeyState::Rejected("Anthropic no reconoce esta clave. Cópiala otra vez.".into());
-    say(&mut app, vec![Event::Key(bad)], "chat-sin-clave");
-    say(&mut app, vec![Event::Key(KeyState::Ready { unsaved: None })], "chat-vacio");
-    let ask = Command::Send {
-        text: "Diseña un zorro con la cola larga y las orejas en punta".into(),
-        model: Model::Opus,
+    let key = |p: &Provider, state| Event::Key { account: p.account(), state };
+    let claude = Provider::anthropic();
+    let bad = KeyState::Rejected("Claude no reconoce esta clave. Cópiala otra vez.".into());
+    say(&mut app, vec![key(&claude, bad)], "chat-sin-clave");
+
+    let named = |id: &str, name: &str| ModelInfo { name: name.into(), ..ModelInfo::new(id) };
+    let service = |id: &str, name: &str, url: &str, models| Provider {
+        id: id.into(),
+        name: name.into(),
+        protocol: Protocol::OpenAi,
+        url: url.into(),
+        models,
     };
-    app.world_mut().resource_mut::<client::chat::ChatRes>().send(ask);
+    let gemini = service(
+        "gemini",
+        "Google Gemini",
+        "https://generativelanguage.googleapis.com/v1beta/openai",
+        vec![named("gemini-a", "Gemini Pro"), named("gemini-b", "Gemini Flash")],
+    );
+    let ollama = service(
+        "ollama",
+        "Ollama",
+        "http://localhost:11434/v1",
+        vec![ModelInfo::new("qwen3:8b"), ModelInfo::new("gemma3:12b")],
+    );
+    let deepseek = service(
+        "deepseek",
+        "DeepSeek",
+        "https://api.deepseek.com",
+        vec![ModelInfo::new("deepseek-chat")],
+    );
+    let mut all = Providers::default();
+    [&gemini, &ollama, &deepseek].into_iter().for_each(|p| all.put(p.clone()));
+    app.world_mut().resource_mut::<client::settings::PreferencesRes>().values.chat_providers =
+        all.to_json();
+    let ready = || KeyState::Ready { unsaved: None };
+    let keys = vec![
+        key(&claude, ready()),
+        key(&gemini, ready()),
+        key(&ollama, KeyState::Missing),
+        key(&deepseek, KeyState::Missing),
+    ];
+    say(&mut app, keys, "chat-vacio");
+    let files = |app: &mut App| {
+        let drawing = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chat = app.world_mut().resource_mut::<ChatRes>();
+        chat.attach_dropped(vec![
+            ("zorro-a-lapiz.png".into(), Ok(drawing)),
+            ("base-del-pajaro.cp".into(), Ok(b"1 0 0 1 1".to_vec())),
+            ("plano.pdf".into(), Ok(b"%PDF".to_vec())),
+        ]);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    };
+    files(&mut app);
+    app.world_mut().resource_mut::<ChatRes>().write("/");
+    shoot(&mut app, "chat-comandos");
+    app.world_mut().resource_mut::<ChatRes>().write("");
+    app.world_mut().resource_mut::<ChatRes>().send(Command::Send {
+        text: "Diseña un zorro con la cola larga y las orejas en punta".into(),
+        files: vec![agent_chat::Attachment::read("zorro.cp", b"1 0 0 1 1").unwrap()],
+        route: default(),
+    });
     let tool = |name: &str| Event::ToolStarted { name: name.into() };
     say(
         &mut app,
@@ -262,7 +321,13 @@ fn chat_screens() {
             Event::ToolFinished { ok: false },
             Event::Text("Con once puntas no cabe. Lo intento con ocho.".into()),
             tool("design_from_tree"),
-            Event::Spent(Usage { tokens: 18_400, dollars: 0.043 }),
+            Event::ToolFinished { ok: true },
+            Event::Spent(Usage { tokens: 18_400, dollars: 0.043, unpriced: 0 }),
+            Event::Retrying {
+                why: "Claude está saturado o tiene un problema.".into(),
+                attempt: 1,
+                of: 3,
+            },
         ],
         "chat-trabajando",
     );
@@ -270,16 +335,24 @@ fn chat_screens() {
     say(
         &mut app,
         vec![
-            Event::ToolFinished { ok: true },
             Event::Text("Ya tienes la base del zorro: ocho puntas, con la cola al doble.".into()),
-            Event::Ended(End::Failed(
-                "No se ha podido hablar con Anthropic. Comprueba la conexión a internet.".into(),
-            )),
+            tool("validate"),
+            Event::ToolFinished { ok: true },
+            Event::Ended(End::Failed(Problem {
+                text: "Tu cuenta de Claude no tiene saldo. Añádelo en su página.".into(),
+                detail: Some("Your credit balance is too low to access the Anthropic API.".into()),
+                fix: Fix::OtherModel,
+            })),
         ],
         "chat-fallo",
     );
-    app.world_mut().resource_mut::<SettingsRes>().open_at(Section::Chat);
-    shoot(&mut app, "ajustes-chat");
+    app.world_mut().resource_mut::<SettingsRes>().open_at(Section::Models);
+    shoot(&mut app, "ajustes-modelos");
+    for (id, name) in [("", "servicio-nuevo"), ("ollama", "servicio-editar")] {
+        let title = app.world_mut().resource_mut::<ChatRes>().edit(id);
+        app.world_mut().resource_mut::<SettingsRes>().open_page(Section::Models, title);
+        shoot(&mut app, name);
+    }
 }
 
 /// El editor de temas sobre el árbol, con un tema propio claro y otro que no se lee.

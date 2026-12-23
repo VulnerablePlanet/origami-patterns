@@ -34,6 +34,8 @@ pub struct Preferences {
     pub mouse: InputPreset,
     /// El modelo del chat (solo escritorio); `None` = el de por defecto.
     pub chat_model: Option<String>,
+    /// Los servicios de IA y sus modelos (solo escritorio). Los entiende `chat`; sin claves.
+    pub chat_providers: serde_json::Value,
 }
 
 impl Default for Preferences {
@@ -46,6 +48,7 @@ impl Default for Preferences {
             tree_lengths: true,
             mouse: InputPreset::default(),
             chat_model: None,
+            chat_providers: serde_json::Value::Null,
         }
     }
 }
@@ -84,6 +87,7 @@ impl Preferences {
                 .and_then(|k| PRESETS.iter().find(|p| p.1 == k))
                 .map_or(base.mouse, |p| p.0),
             chat_model: v["chat_model"].as_str().map(str::to_string),
+            chat_providers: v["chat_providers"].clone(),
         }
     }
 
@@ -97,6 +101,7 @@ impl Preferences {
             "tree_lengths": self.tree_lengths,
             "mouse": mouse,
             "chat_model": self.chat_model,
+            "chat_providers": self.chat_providers,
         })
         .to_string()
     }
@@ -226,7 +231,7 @@ pub enum Section {
     Editor,
     /// Solo escritorio: el navegador no tiene carpeta que elegir ni puede abrir un puerto.
     Projects,
-    Chat,
+    Models,
     Agents,
     Shortcuts,
     About,
@@ -237,7 +242,7 @@ impl Section {
         Section::Appearance,
         Section::Editor,
         Section::Projects,
-        Section::Chat,
+        Section::Models,
         Section::Agents,
         Section::Shortcuts,
         Section::About,
@@ -248,7 +253,7 @@ impl Section {
             Section::Appearance => (icons::THEME, "Apariencia"),
             Section::Editor => (icons::EDITOR, "Editor"),
             Section::Projects => (icons::PROJECTS, "Proyectos"),
-            Section::Chat => (icons::CHAT, "Chat"),
+            Section::Models => (icons::MODELS, "Modelos"),
             Section::Agents => (icons::AGENTS, "Agentes"),
             Section::Shortcuts => (icons::KEYBOARD, "Atajos de teclado"),
             Section::About => (icons::ABOUT, "Acerca de"),
@@ -257,7 +262,7 @@ impl Section {
 
     fn exists(self) -> bool {
         cfg!(not(target_arch = "wasm32"))
-            || !matches!(self, Section::Projects | Section::Chat | Section::Agents)
+            || !matches!(self, Section::Projects | Section::Models | Section::Agents)
     }
 }
 
@@ -276,6 +281,8 @@ struct View {
     editing: bool,
     /// Se pidió borrar ese tema y falta confirmarlo.
     deleting: bool,
+    /// El título de la página que ha abierto un apartado de los de [`desktop_section`].
+    page: Option<&'static str>,
 }
 
 impl SettingsRes {
@@ -291,6 +298,13 @@ impl SettingsRes {
     /// Abre el editor del tema propio en uso.
     pub fn edit_theme(&mut self) {
         self.view = View { editing: true, ..View::default() };
+        self.open = true;
+    }
+
+    /// Abre una página de un apartado.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn open_page(&mut self, section: Section, page: &'static str) {
+        self.view = View { section, page: Some(page), ..View::default() };
         self.open = true;
     }
 
@@ -342,8 +356,8 @@ pub fn settings_ui(
     let (mut view, mut values) = (settings.view, prefs.values.clone());
     let mut done = false;
     let keep = theme::readable(ctx, values.size, || {
-        window(ctx, &mut view, &mut values, |ui, section, values| {
-            done |= desktop_section(ui, section, values, &mut desktop);
+        window(ctx, &mut view, &mut values, |ui, section, values, page| {
+            done |= desktop_section(ui, section, values, page, &mut desktop);
         })
     });
     if prefs.values != values {
@@ -359,28 +373,21 @@ pub fn settings_ui(
     Ok(())
 }
 
-/// El contenido de «Proyectos», «Chat» y «Agentes». `true` = hay que cerrar los ajustes.
+/// El contenido de «Proyectos», «Modelos» y «Agentes». `true` = hay que cerrar los ajustes.
 #[cfg(not(target_arch = "wasm32"))]
 fn desktop_section(
     ui: &mut egui::Ui,
     section: Section,
     values: &mut Preferences,
+    page: &mut Option<&'static str>,
     desktop: &mut DesktopParams,
 ) -> bool {
     use crate::app_screen::AppScreen;
     match section {
-        Section::Chat => {
+        Section::Models => {
             if let Some(chat) = desktop.chat.as_deref_mut() {
                 chat.ensure_started(desktop.proxy.as_deref());
-                let mut model = crate::chat::chosen_model(values);
-                if let Some(command) =
-                    crate::chat::panel::chat_section(ui, &mut chat.view, &mut model)
-                {
-                    chat.send(command);
-                }
-                if model != crate::chat::chosen_model(values) {
-                    values.chat_model = Some(model.id().to_string());
-                }
+                chat.models_section(ui, values, page);
             }
             false
         }
@@ -424,6 +431,7 @@ fn desktop_section(
     _: &mut egui::Ui,
     _: Section,
     _: &mut Preferences,
+    _: &mut Option<&'static str>,
     _: &mut DesktopParams,
 ) -> bool {
     false
@@ -435,12 +443,12 @@ fn window(
     ctx: &egui::Context,
     view: &mut View,
     values: &mut Preferences,
-    mut extra: impl FnMut(&mut egui::Ui, Section, &mut Preferences),
+    mut extra: impl FnMut(&mut egui::Ui, Section, &mut Preferences, &mut Option<&'static str>),
 ) -> bool {
     let screen = ctx.content_rect().size();
     let size = egui::vec2((screen.x - 80.0).clamp(300.0, 780.0), (screen.y - 100.0).min(560.0));
     let (mut close, mut back) = (false, false);
-    let was_editing = view.editing;
+    let (was_editing, was_page) = (view.editing, view.page.is_some());
     let modal = egui::Modal::new(egui::Id::new("ajustes"))
         .frame(egui::Frame::window(&ctx.style()))
         .show(ctx, |ui| {
@@ -451,6 +459,9 @@ fn window(
                     back =
                         icons::button(ui, icons::BACK, "Volver a los temas (Esc)", false).clicked();
                     ui.heading("Editar tema");
+                } else if let Some(page) = view.page {
+                    back = icons::button(ui, icons::BACK, "Volver (Esc)", false).clicked();
+                    ui.heading(page);
                 } else {
                     ui.heading("Ajustes");
                 }
@@ -465,7 +476,15 @@ fn window(
                 themes::editor_page(ui, view, values);
                 return;
             }
+            if view.page.is_some() {
+                egui::ScrollArea::vertical()
+                    .id_salt("página")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| extra(ui, view.section, values, &mut view.page));
+                return;
+            }
             let section = &mut view.section;
+            let page = &mut view.page;
             let (editing, deleting) = (&mut view.editing, &mut view.deleting);
             let area = ui.available_rect_before_wrap();
             let nav = 170.0_f32.min(area.width() * 0.36);
@@ -494,7 +513,7 @@ fn window(
                                 ui_panel::help_grid(ui, &rows);
                             }
                             Section::About => about(ui),
-                            other => extra(ui, other, values),
+                            other => extra(ui, other, values, page),
                         });
                 },
             );
@@ -503,6 +522,13 @@ fn window(
         // Escape o un clic fuera deshacen UN paso: del tema a la galería, no a la aplicación.
         if back || modal.should_close() {
             themes::leave_editor(view, values);
+        }
+        return true;
+    }
+    if was_page && !close {
+        // Un clic fuera no: perdería lo que se está escribiendo.
+        if back || (modal.should_close() && ctx.input(|i| i.key_pressed(egui::Key::Escape))) {
+            view.page = None;
         }
         return true;
     }

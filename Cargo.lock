@@ -98,10 +98,13 @@ version = "0.2.2"
 dependencies = [
  "agent-tools",
  "anthropic",
+ "base64 0.22.1",
  "editor-core",
  "keyring",
  "mcp-server",
+ "reqwest",
  "rustls",
+ "serde",
  "serde_json",
  "tokio",
 ]
@@ -2159,6 +2162,7 @@ version = "0.2.2"
 dependencies = [
  "agent-chat",
  "agent-tools",
+ "arboard",
  "base64 0.22.1",
  "bevy",
  "bevy_egui",

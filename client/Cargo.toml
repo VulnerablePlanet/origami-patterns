@@ -233,6 +233,8 @@ agent-tools = { path = "../agent-tools" }
 mcp-server = { path = "../mcp-server" }
 # Chat integrado con la clave de API del usuario (ADR-0018). Solo escritorio.
 agent-chat = { path = "../agent-chat" }
+# Pegar imágenes y archivos en el chat. Ya está en el árbol, con estas opciones, por `bevy_egui`.
+arboard = { version = "3.6", default-features = false, features = ["image-data"] }
 
 # Nativo: pool de hilos real (std::thread + atomics), no soportado en wasm32
 # sin atomics — por eso NO va en la tabla común de arriba.

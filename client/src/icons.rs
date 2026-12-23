@@ -71,6 +71,13 @@ pub const NEW_CHAT: &str = ph::NOTE_PENCIL;
 pub const SEND: &str = ph::PAPER_PLANE_RIGHT;
 pub const STOP: &str = ph::STOP;
 pub const KEY: &str = ph::KEY;
+pub const MODELS: &str = ph::CPU;
+pub const ATTACH: &str = ph::PAPERCLIP;
+pub const IMAGE: &str = ph::IMAGE;
+pub const FILE: &str = ph::FILE_TEXT;
+pub const MORE: &str = ph::CARET_DOWN;
+pub const SEARCH: &str = ph::MAGNIFYING_GLASS;
+pub const REMOVE: &str = ph::X;
 
 /// Todos, para comprobar que la fuente los tiene.
 #[cfg(test)]
@@ -137,6 +144,13 @@ const ALL: &[&str] = &[
     SEND,
     STOP,
     KEY,
+    MODELS,
+    ATTACH,
+    IMAGE,
+    FILE,
+    MORE,
+    SEARCH,
+    REMOVE,
 ];
 
 /// El icono de una acción del catálogo.

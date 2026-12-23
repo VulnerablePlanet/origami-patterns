@@ -1,8 +1,13 @@
-//! El panel del chat y el formulario de la clave, que también sale en los ajustes.
+//! El panel del chat.
 
-use agent_chat::{ApiKey, Command, KeyState, Model};
+use agent_chat::{
+    ApiKey, Attachment, Command, Fix, KeyState, ModelRef, Problem, Provider, Providers, Route,
+    Usage,
+};
 use bevy_egui::egui;
 
+use super::commands::{self, Act, Parsed, Slash};
+use super::picker;
 use super::view::{tool_label, ChatView, Entry, ToolState};
 use crate::icons;
 use crate::theme;
@@ -12,11 +17,17 @@ use crate::theme;
 pub enum Ask {
     Do(Command),
     New,
+    Pick(ModelRef),
+    /// Elegir archivos.
+    Attach,
+    /// Adjuntar lo que haya en el portapapeles, si no es texto.
+    Paste,
     Settings,
+    /// El formulario de un servicio.
+    Edit(String),
+    AddService,
     Close,
 }
-
-const KEYS_URL: &str = "https://platform.claude.com/settings/keys";
 
 const IDEAS: [&str; 3] = [
     "Diseña un zorro con la cola larga",
@@ -24,7 +35,14 @@ const IDEAS: [&str; 3] = [
     "Comprueba si este patrón se pliega y explícame qué falla",
 ];
 
-pub fn show(ctx: &egui::Context, view: &mut ChatView, model: &mut Model) -> Vec<Ask> {
+const KEYS_URL: &str = "https://platform.claude.com/settings/keys";
+
+pub fn show(
+    ctx: &egui::Context,
+    view: &mut ChatView,
+    providers: &Providers,
+    route: &Route,
+) -> Vec<Ask> {
     let mut asks = Vec::new();
     let frame =
         egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(12, 10));
@@ -35,18 +53,13 @@ pub fn show(ctx: &egui::Context, view: &mut ChatView, model: &mut Model) -> Vec<
         .show(ctx, |ui| {
             header(ui, view, &mut asks);
             ui.separator();
-            if view.has_key() {
-                composer(ui, view, model, &mut asks);
-                messages(ui, view, *model, &mut asks);
+            if let Some(why) = &view.broken {
+                ui.colored_label(theme::of(ui.ctx()).warning, why);
+            } else if view.usable(&route.provider) || !view.is_empty() {
+                composer(ui, view, providers, route, &mut asks);
+                messages(ui, view, route, &mut asks);
             } else {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    ui.label(
-                        "Pide un cambio o una figura con tus palabras y Claude lo dibuja en el \
-                         patrón abierto. Cada cambio se deshace con Ctrl+Z.",
-                    );
-                    ui.add_space(8.0);
-                    asks.extend(key_form(ui, view).map(Ask::Do));
-                });
+                welcome(ui, view, providers, route, &mut asks);
             }
         });
     asks
@@ -56,10 +69,10 @@ fn header(ui: &mut egui::Ui, view: &ChatView, asks: &mut Vec<Ask>) {
     ui.horizontal(|ui| {
         ui.strong(icons::with_text(icons::CHAT, "Chat"));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icons::button(ui, egui_phosphor::regular::X, "Cerrar el chat", false).clicked() {
+            if icons::button(ui, icons::REMOVE, "Cerrar el chat", false).clicked() {
                 asks.push(Ask::Close);
             }
-            if icons::button(ui, icons::SETTINGS, "Clave y modelo", false).clicked() {
+            if icons::button(ui, icons::SETTINGS, "Servicios y modelos", false).clicked() {
                 asks.push(Ask::Settings);
             }
             ui.add_enabled_ui(!view.is_empty(), |ui| {
@@ -71,9 +84,117 @@ fn header(ui: &mut egui::Ui, view: &ChatView, asks: &mut Vec<Ask>) {
     });
 }
 
-fn composer(ui: &mut egui::Ui, view: &mut ChatView, model: &mut Model, asks: &mut Vec<Ask>) {
+/// Sin nada con lo que hablar todavía.
+fn welcome(
+    ui: &mut egui::Ui,
+    view: &mut ChatView,
+    providers: &Providers,
+    route: &Route,
+    asks: &mut Vec<Ask>,
+) {
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        ui.label(
+            "Pide un cambio o una figura con tus palabras y el modelo lo dibuja en el patrón \
+             abierto. Cada cambio se deshace con Ctrl+Z.",
+        );
+        ui.add_space(10.0);
+        ui.horizontal(|ui| {
+            ui.label("Modelo");
+            asks.extend(picker::show(ui, view, providers, route, "chat"));
+        });
+        ui.add_space(6.0);
+        asks.extend(key_form(ui, view, &route.provider));
+        ui.add_space(12.0);
+        ui.separator();
+        ui.label("También puedes usar OpenAI, Gemini, DeepSeek o un modelo de tu propio equipo.");
+        if ui.button(icons::with_text(icons::ADD, "Añadir un servicio")).clicked() {
+            asks.push(Ask::AddService);
+        }
+    });
+}
+
+/// Pide la clave del servicio elegido.
+fn key_form(ui: &mut egui::Ui, view: &mut ChatView, provider: &Provider) -> Option<Ask> {
+    let wait = match view.key(provider) {
+        None => Some("Buscando la clave guardada".to_string()),
+        Some(KeyState::Checking) => Some(format!("Comprobando la clave con {}", provider.name)),
+        _ => None,
+    };
+    if let Some(text) = wait {
+        ui.horizontal(|ui| {
+            ui.add(egui::Spinner::new().size(14.0));
+            ui.weak(text);
+        });
+        return None;
+    }
+    let mut ask = None;
+    if provider.official() {
+        ui.label(
+            "Hace falta una clave de API de Anthropic. Se paga aparte según el uso: no es la \
+             suscripción de claude.ai.",
+        );
+        ui.hyperlink_to("Crear una clave", KEYS_URL);
+    } else {
+        ui.label(format!("Hace falta tu clave de {}.", provider.name));
+    }
+    ui.add_space(4.0);
+    let field = ui.add(
+        egui::TextEdit::singleline(&mut view.key_draft)
+            .password(true)
+            .hint_text("Pega aquí la clave")
+            .desired_width(f32::INFINITY),
+    );
+    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+    if let Some(KeyState::Rejected(why)) = view.key(provider) {
+        ui.add(egui::Label::new(warning(ui, why)).wrap());
+    }
+    let key = ApiKey::new(&view.key_draft);
+    let save = icons::primary(ui, icons::KEY, "Guardar la clave");
+    let clicked = ui.add_enabled(key.is_some(), save).clicked();
+    if let Some(key) = key.filter(|_| clicked || enter) {
+        ask = Some(Ask::Do(Command::SaveKey { provider: provider.clone(), key }));
+    }
+    ui.add_space(4.0);
+    ui.weak(privacy_text(provider));
+    ask
+}
+
+pub(super) fn privacy_text(provider: &Provider) -> String {
+    let keeps = if provider.official() {
+        " Con Claude Opus 5.6, Anthropic los conserva 30 días."
+    } else {
+        ""
+    };
+    format!(
+        "La clave se guarda en el almacén de credenciales de tu sistema, no en tus proyectos. Lo \
+         que escribas, lo que adjuntes y el patrón abierto se envían a {}.{keeps}",
+        provider.host()
+    )
+}
+
+pub(super) fn unsaved_text(why: &str) -> String {
+    format!("La clave vale hasta que cierres la aplicación: {why}.")
+}
+
+fn warning(ui: &egui::Ui, text: &str) -> egui::RichText {
+    egui::RichText::new(text).color(theme::of(ui.ctx()).warning)
+}
+
+fn composer(
+    ui: &mut egui::Ui,
+    view: &mut ChatView,
+    providers: &Providers,
+    route: &Route,
+    asks: &mut Vec<Ask>,
+) {
     let frame = egui::Frame::new().inner_margin(egui::Margin { top: 8, ..Default::default() });
     egui::TopBottomPanel::bottom("chat_composer").frame(frame).show_inside(ui, |ui| {
+        let menu = view.slash_menu();
+        let chosen = slash_keys(ui, view, &menu).or(slash_rows(ui, view, &menu));
+        attachments(ui, view, route);
+        if let Some(hint) = &view.hint {
+            ui.add(egui::Label::new(warning(ui, hint)).wrap());
+        }
         let shift_enter = egui::KeyboardShortcut::new(egui::Modifiers::SHIFT, egui::Key::Enter);
         // Con tope y su propia barra: un texto largo no se come la conversación.
         let field = egui::ScrollArea::vertical()
@@ -82,32 +203,55 @@ fn composer(ui: &mut egui::Ui, view: &mut ChatView, model: &mut Model, asks: &mu
             .show(ui, |ui| {
                 ui.add(
                     egui::TextEdit::multiline(&mut view.draft)
-                        .id_salt("chat_field")
-                        .hint_text("Pide un cambio o una figura")
+                        .id(egui::Id::new("chat_field"))
+                        .hint_text("Pide un cambio o una figura. Con / salen los comandos")
                         .desired_rows(3)
                         .desired_width(f32::INFINITY)
+                        // Con el menú abierto el tabulador completa; si no, pasa al siguiente.
+                        .lock_focus(!menu.is_empty())
                         .return_key(shift_enter),
                 )
             })
             .inner;
+        if field.changed() {
+            view.hint = None;
+            view.slash_row = 0;
+            view.slash_closed = false;
+        }
+        if let Some((slash, run)) = chosen {
+            pick_slash(view, slash, run, providers, route, asks);
+        }
         if std::mem::take(&mut view.focus) {
             field.request_focus();
+            // Detrás de lo que se haya escrito solo.
+            let end = egui::text::CCursor::new(view.draft.chars().count());
+            let mut state = egui::TextEdit::load_state(ui.ctx(), field.id).unwrap_or_default();
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+            state.store(ui.ctx(), field.id);
         }
+        view.focused = field.has_focus();
         // Los modificadores de la PULSACIÓN: enviar con Mayús e Intro costaría dinero.
         let plain_enter = |e: &egui::Event| {
             matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
                 if modifiers.is_none())
         };
-        let enter = field.has_focus() && ui.input(|i| i.events.iter().any(plain_enter));
+        let enter = view.focused && ui.input(|i| i.events.iter().any(plain_enter));
+        // Si el portapapeles tuviera texto, vendría también como texto pegado.
+        let paste = |i: &egui::InputState| {
+            let key = i.events.iter().any(|e| {
+                matches!(e, egui::Event::Key { key: egui::Key::V, pressed: true, modifiers, .. }
+                    if modifiers.command)
+            });
+            key && !i.events.iter().any(|e| matches!(e, egui::Event::Paste(t) if !t.is_empty()))
+        };
+        if view.focused && ui.input(paste) {
+            asks.push(Ask::Paste);
+        }
         ui.horizontal(|ui| {
-            egui::ComboBox::from_id_salt("chat_model").selected_text(model.label()).show_ui(
-                ui,
-                |ui| {
-                    for m in Model::ALL {
-                        ui.selectable_value(model, m, m.label()).on_hover_text(m.hint());
-                    }
-                },
-            );
+            if icons::button(ui, icons::ATTACH, "Adjuntar imágenes o patrones", false).clicked() {
+                asks.push(Ask::Attach);
+            }
+            asks.extend(picker::show(ui, view, providers, route, "chat"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if view.busy() {
                     let stop = egui::Button::new(icons::with_text(icons::STOP, "Detener"));
@@ -116,43 +260,265 @@ fn composer(ui: &mut egui::Ui, view: &mut ChatView, model: &mut Model, asks: &mu
                     }
                     return;
                 }
-                let text = view.draft.trim().to_string();
+                let something = !view.draft.trim().is_empty() || !view.files.is_empty();
+                let ready = something && !view.reading;
                 let send = icons::primary(ui, icons::SEND, "Enviar");
                 let clicked = ui
-                    .add_enabled(!text.is_empty(), send)
+                    .add_enabled(ready, send)
                     .on_hover_text("Intro envía; Mayús e Intro, otra línea")
                     .clicked();
-                if (clicked || enter) && !text.is_empty() {
-                    view.draft.clear();
-                    view.focus = true;
-                    asks.push(Ask::Do(Command::Send { text, model: *model }));
+                if (clicked || enter) && ready {
+                    submit(view, providers, route, asks);
                 }
             });
         });
         let spent = view.spent();
         if spent.tokens > 0 {
-            ui.weak(spent_text(spent.dollars, spent.tokens)).on_hover_text(
-                "Aproximado, de esta conversación. Lo que vale es la factura de Anthropic.",
+            ui.weak(spent_text(spent)).on_hover_text(
+                "Aproximado, de esta conversación. Lo que vale es la factura de cada servicio.",
             );
         }
     });
 }
 
-fn spent_text(dollars: f64, tokens: u64) -> String {
-    let cost = if dollars < 0.01 {
-        "menos de 0,01 $".to_string()
-    } else {
-        format!("unos {dollars:.2} $").replace('.', ",")
-    };
-    let tokens =
-        if tokens < 1000 { "menos de mil".into() } else { format!("{} mil", tokens / 1000) };
-    format!("Gastado: {cost} ({tokens} tokens)")
+/// El menú de «/» con el teclado. Va ANTES del campo de texto, que si no se queda las teclas.
+/// `true` = ejecutarlo; `false` = solo escribirlo.
+fn slash_keys(
+    ui: &egui::Ui,
+    view: &mut ChatView,
+    menu: &[&'static Slash],
+) -> Option<(&'static Slash, bool)> {
+    if menu.is_empty() || !view.focused {
+        return None;
+    }
+    let press = |key| ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
+    if press(egui::Key::Escape) {
+        view.slash_closed = true;
+        view.focus = true;
+        return None;
+    }
+    let last = menu.len() - 1;
+    let mut row = view.slash_row.min(last);
+    if press(egui::Key::ArrowDown) {
+        row = if row == last { 0 } else { row + 1 };
+    }
+    if press(egui::Key::ArrowUp) {
+        row = if row == 0 { last } else { row - 1 };
+    }
+    view.slash_row = row;
+    if press(egui::Key::Tab) {
+        return Some((menu[row], false));
+    }
+    press(egui::Key::Enter).then(|| (menu[row], true))
 }
 
-fn messages(ui: &mut egui::Ui, view: &mut ChatView, model: Model, asks: &mut Vec<Ask>) {
+fn slash_rows(
+    ui: &mut egui::Ui,
+    view: &ChatView,
+    menu: &[&'static Slash],
+) -> Option<(&'static Slash, bool)> {
+    let mut chosen = None;
+    if menu.is_empty() {
+        return None;
+    }
+    let p = theme::of(ui.ctx());
+    egui::Frame::new()
+        .fill(p.raised)
+        .stroke(egui::Stroke::new(1.0_f32, p.line))
+        .corner_radius(6)
+        .inner_margin(4)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 1.0;
+            egui::ScrollArea::vertical().id_salt("slash").max_height(230.0).show(ui, |ui| {
+                for (i, slash) in menu.iter().enumerate() {
+                    let on = i == view.slash_row.min(menu.len() - 1);
+                    let help = egui::RichText::new(slash.help).color(if on {
+                        ui.visuals().selection.stroke.color
+                    } else {
+                        p.text_weak
+                    });
+                    let row = egui::Button::selectable(on, format!("/{}", slash.name))
+                        .right_text(help)
+                        .min_size(egui::vec2(ui.available_width(), 0.0));
+                    let row = ui.add(row);
+                    if row.clicked() {
+                        chosen = Some((*slash, true));
+                    }
+                    if on && view.focused {
+                        row.scroll_to_me(None);
+                    }
+                }
+            });
+        });
+    chosen
+}
+
+/// Elegir uno del menú: se ejecuta, o se escribe si le falta algo detrás.
+fn pick_slash(
+    view: &mut ChatView,
+    slash: &'static Slash,
+    run: bool,
+    providers: &Providers,
+    route: &Route,
+    asks: &mut Vec<Ask>,
+) {
+    let needs = matches!(slash.act, Act::Say(_)) && !slash.arg.is_empty() && view.files.is_empty();
+    if run && !needs && !(view.busy() && matches!(slash.act, Act::Say(_) | Act::Retry)) {
+        run_slash(view, slash, "", providers, route, asks);
+    } else {
+        view.draft = format!("/{} ", slash.name);
+    }
+    view.focus = true;
+}
+
+fn run_slash(
+    view: &mut ChatView,
+    slash: &'static Slash,
+    arg: &str,
+    providers: &Providers,
+    route: &Route,
+    asks: &mut Vec<Ask>,
+) {
+    let mut keep = false;
+    match slash.act {
+        Act::New => asks.push(Ask::New),
+        Act::Attach => asks.push(Ask::Attach),
+        Act::Settings => asks.push(Ask::Settings),
+        Act::Model if arg.is_empty() => view.open_picker = true,
+        Act::Model => match picker::best(view, providers, arg) {
+            Some(to) => asks.push(Ask::Pick(to)),
+            None => {
+                view.hint = Some(format!("Ningún modelo disponible se llama «{arg}»."));
+                keep = true;
+            }
+        },
+        Act::Retry if view.can_retry() => {
+            asks.push(Ask::Do(Command::Retry { route: route.clone() }));
+        }
+        Act::Retry => view.hint = Some("No hay nada que reintentar.".into()),
+        Act::Say(text) => {
+            let arg = match arg {
+                "" if slash.arg.is_empty() => "",
+                "" if !view.files.is_empty() => "la de lo que adjunto",
+                "" => {
+                    view.hint =
+                        Some(format!("Escribe detrás de /{} la {}.", slash.name, slash.arg));
+                    return;
+                }
+                arg => arg,
+            };
+            return say(view, text.replace("{}", arg), route, asks);
+        }
+    }
+    if !keep {
+        view.draft.clear();
+    }
+}
+
+/// Lo escrito: un comando o un mensaje.
+fn submit(view: &mut ChatView, providers: &Providers, route: &Route, asks: &mut Vec<Ask>) {
+    let draft = view.draft.trim().to_string();
+    match commands::parse(&draft) {
+        Parsed::Text => say(view, draft, route, asks),
+        Parsed::Run(slash, arg) => run_slash(view, slash, arg, providers, route, asks),
+        Parsed::Unknown(name) => {
+            view.hint = Some(format!("No hay ningún comando «/{name}»."));
+        }
+    }
+    view.focus = true;
+}
+
+fn say(view: &mut ChatView, text: String, route: &Route, asks: &mut Vec<Ask>) {
+    if !view.usable(&route.provider) {
+        view.hint = Some(format!("Falta la clave de {}.", route.provider.name));
+        return;
+    }
+    if !route.model.images && view.files.iter().any(Attachment::is_image) {
+        view.hint = Some(blind_text(route));
+        return;
+    }
+    let files = std::mem::take(&mut view.files);
+    view.draft.clear();
+    asks.push(Ask::Do(Command::Send { text, files, route: route.clone() }));
+}
+
+fn blind_text(route: &Route) -> String {
+    format!("{} no entiende imágenes. Elige otro modelo o quita la imagen.", route.model.label())
+}
+
+/// Lo que se va a mandar con el mensaje.
+fn attachments(ui: &mut egui::Ui, view: &mut ChatView, route: &Route) {
+    if view.files.is_empty() && !view.reading {
+        return;
+    }
+    let p = theme::of(ui.ctx());
+    let mut remove = None;
+    ui.horizontal_wrapped(|ui| {
+        for (i, file) in view.files.iter().enumerate() {
+            let blind = file.is_image() && !route.model.images;
+            let chip = chip_text(file.is_image(), &file.name);
+            let text = egui::RichText::new(icons::with_text(&chip, icons::REMOVE));
+            let text = if blind { text.color(p.warning) } else { text };
+            let button = ui.add(egui::Button::new(text).small());
+            let button = button.on_hover_ui(|ui| {
+                ui.label(format!("Quitar {}", file.name));
+                if blind {
+                    ui.label(blind_text(route));
+                }
+            });
+            if button.clicked() {
+                remove = Some(i);
+            }
+        }
+        if view.reading {
+            ui.add(egui::Spinner::new().size(14.0));
+        }
+    });
+    if let Some(i) = remove {
+        view.files.remove(i);
+        view.hint = None;
+        view.focus = true;
+    }
+}
+
+fn chip_text(image: bool, name: &str) -> String {
+    let short = if name.chars().count() > 22 {
+        name.chars().take(21).chain(['…']).collect()
+    } else {
+        name.to_string()
+    };
+    icons::with_text(if image { icons::IMAGE } else { icons::FILE }, &short)
+}
+
+fn spent_text(spent: Usage) -> String {
+    let count = |n: u64| {
+        if n < 1000 {
+            "menos de mil tokens".to_string()
+        } else {
+            format!("{} mil tokens", n / 1000)
+        }
+    };
+    let priced = spent.tokens - spent.unpriced;
+    if priced == 0 {
+        return format!("Usados: {}", count(spent.tokens));
+    }
+    let cost = if spent.dollars < 0.01 {
+        "menos de 0,01 $".to_string()
+    } else {
+        format!("unos {:.2} $", spent.dollars).replace('.', ",")
+    };
+    let rest = if spent.unpriced > 0 {
+        format!(", más {} de precio desconocido", count(spent.unpriced))
+    } else {
+        String::new()
+    };
+    format!("Gastado: {cost} ({}){rest}", count(priced))
+}
+
+fn messages(ui: &mut egui::Ui, view: &mut ChatView, route: &Route, asks: &mut Vec<Ask>) {
     if view.is_empty() {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.label("Dile qué quieres plegar. Claude ve el patrón abierto y lo cambia por ti.");
+            ui.label("Dile qué quieres plegar. El modelo ve el patrón abierto y lo cambia por ti.");
             ui.add_space(8.0);
             for idea in IDEAS {
                 // Se escribe y no se envía: enviar cuesta dinero.
@@ -161,7 +527,7 @@ fn messages(ui: &mut egui::Ui, view: &mut ChatView, model: Model, asks: &mut Vec
                     view.focus = true;
                 }
             }
-            if let Some(KeyState::Ready { unsaved: Some(why) }) = view.key() {
+            if let Some(KeyState::Ready { unsaved: Some(why) }) = view.key(&route.provider) {
                 ui.add_space(8.0);
                 ui.colored_label(theme::of(ui.ctx()).warning, unsaved_text(why));
             }
@@ -170,30 +536,51 @@ fn messages(ui: &mut egui::Ui, view: &mut ChatView, model: Model, asks: &mut Vec
     }
     egui::ScrollArea::vertical().auto_shrink([false, false]).stick_to_bottom(true).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
-        for entry in view.entries() {
-            if paint_entry(ui, entry) {
-                asks.push(Ask::Do(Command::Retry { model }));
+        let mut act = None;
+        for (i, entry) in view.entries().iter().enumerate() {
+            ui.push_id(i, |ui| act = act.or(paint_entry(ui, entry)));
+        }
+        match act {
+            Some(ProblemAct::Retry) => {
+                asks.push(Ask::Do(Command::Retry { route: route.clone() }));
             }
+            Some(ProblemAct::Fix(Fix::Settings)) => {
+                asks.push(Ask::Edit(route.provider.id.clone()));
+            }
+            Some(ProblemAct::Fix(Fix::OtherModel)) => view.open_picker = true,
+            Some(ProblemAct::Fix(Fix::NewChat)) => asks.push(Ask::New),
+            Some(ProblemAct::Fix(Fix::Retry)) | None => {}
         }
         let quiet =
             !matches!(view.entries().last(), Some(Entry::Tool { state: ToolState::Running, .. }));
         if view.busy() && quiet {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add(egui::Spinner::new().size(14.0));
-                ui.weak("Pensando");
+                ui.weak(view.retrying.as_deref().unwrap_or("Pensando"));
             });
         }
     });
 }
 
-/// `true` = se pidió reintentar.
-fn paint_entry(ui: &mut egui::Ui, entry: &Entry) -> bool {
+/// Lo que se pulsa en un fallo.
+#[derive(Clone, Copy)]
+enum ProblemAct {
+    Retry,
+    Fix(Fix),
+}
+
+fn paint_entry(ui: &mut egui::Ui, entry: &Entry) -> Option<ProblemAct> {
     let p = theme::of(ui.ctx());
     match entry {
-        Entry::User(text) => {
+        Entry::User { text, files } => {
             egui::Frame::new().fill(p.control).corner_radius(6).inner_margin(8).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.add(egui::Label::new(text).wrap().selectable(true));
+                for name in files {
+                    ui.add(egui::Label::new(icons::with_text(icons::ATTACH, name)).truncate());
+                }
+                if !text.is_empty() {
+                    ui.add(egui::Label::new(text).wrap().selectable(true));
+                }
             });
         }
         Entry::Assistant(text) => {
@@ -212,8 +599,9 @@ fn paint_entry(ui: &mut egui::Ui, entry: &Entry) -> bool {
                         ui.colored_label(p.ok, icons::CHECK);
                     }
                     ToolState::Failed => {
-                        ui.colored_label(p.warning, icons::WARNING)
-                            .on_hover_text("No salió. Claude recibe el motivo y puede corregirlo.");
+                        ui.colored_label(p.warning, icons::WARNING).on_hover_text(
+                            "No salió. El modelo recibe el motivo y puede corregirlo.",
+                        );
                     }
                     ToolState::Stopped => {
                         ui.weak(icons::CANCEL);
@@ -225,105 +613,37 @@ fn paint_entry(ui: &mut egui::Ui, entry: &Entry) -> bool {
         Entry::Notice(text) => {
             ui.add(egui::Label::new(egui::RichText::new(text).weak()).wrap());
         }
-        Entry::Problem { text, retry } => {
-            ui.add(egui::Label::new(egui::RichText::new(text).color(p.warning)).wrap());
-            return *retry && ui.button(icons::with_text(icons::RESTART, "Reintentar")).clicked();
-        }
+        Entry::Problem { problem, retry } => return paint_problem(ui, problem, *retry),
     }
-    false
+    None
 }
 
-fn unsaved_text(why: &str) -> String {
-    format!("La clave vale hasta que cierres la aplicación: {why}.")
-}
-
-/// Poner, cambiar o quitar la clave.
-pub fn key_form(ui: &mut egui::Ui, view: &mut ChatView) -> Option<Command> {
-    let p = theme::of(ui.ctx());
-    let mut command = None;
-    if view.has_key() && !view.changing_key {
-        ui.horizontal(|ui| {
-            ui.colored_label(p.ok, icons::CHECK);
-            ui.label("Clave puesta");
+fn paint_problem(ui: &mut egui::Ui, problem: &Problem, retry: bool) -> Option<ProblemAct> {
+    let mut act = None;
+    ui.add(egui::Label::new(warning(ui, &problem.text)).wrap().selectable(true));
+    if let Some(detail) = &problem.detail {
+        ui.collapsing("Detalles", |ui| {
+            let text = egui::RichText::new(detail).monospace().small();
+            ui.add(egui::Label::new(text).wrap().selectable(true));
         });
-        if let Some(KeyState::Ready { unsaved: Some(why) }) = view.key() {
-            ui.colored_label(p.warning, unsaved_text(why));
-        }
-        ui.horizontal(|ui| {
-            view.changing_key = ui.button("Cambiar la clave").clicked();
-            if ui.button("Quitar la clave").clicked() {
-                command = Some(Command::ForgetKey);
+    }
+    ui.horizontal_wrapped(|ui| {
+        let fix = match problem.fix {
+            Fix::Retry => None,
+            Fix::Settings => Some((icons::KEY, "Revisar el servicio")),
+            Fix::OtherModel => Some((icons::MODELS, "Elegir otro modelo")),
+            Fix::NewChat => Some((icons::NEW_CHAT, "Conversación nueva")),
+        };
+        if let Some((icon, text)) = fix {
+            if ui.button(icons::with_text(icon, text)).clicked() {
+                act = Some(ProblemAct::Fix(problem.fix));
             }
-        });
-        return command;
-    }
-    match view.key() {
-        None => {
-            ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(14.0));
-                ui.weak("Buscando la clave guardada");
-            });
-            return None;
         }
-        Some(KeyState::Checking) => {
-            ui.horizontal(|ui| {
-                ui.add(egui::Spinner::new().size(14.0));
-                ui.weak("Comprobando la clave con Anthropic");
-            });
-            return None;
-        }
-        _ => {}
-    }
-    ui.label(
-        "Hace falta una clave de API de Anthropic. Se paga aparte según el uso: no es la \
-         suscripción de claude.ai.",
-    );
-    ui.hyperlink_to("Crear una clave", KEYS_URL);
-    ui.add_space(4.0);
-    let field = ui.add(
-        egui::TextEdit::singleline(&mut view.key_draft)
-            .password(true)
-            .hint_text("Pega aquí la clave")
-            .desired_width(f32::INFINITY),
-    );
-    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    if let Some(KeyState::Rejected(why)) = view.key() {
-        ui.add(egui::Label::new(egui::RichText::new(why).color(p.warning)).wrap());
-    }
-    ui.horizontal(|ui| {
-        let key = ApiKey::new(&view.key_draft);
-        let save = icons::primary(ui, icons::KEY, "Guardar la clave");
-        let clicked = ui.add_enabled(key.is_some(), save).clicked();
-        if let Some(key) = key.filter(|_| clicked || enter) {
-            command = Some(Command::SaveKey(key));
-        }
-        if view.changing_key && ui.button("Cancelar").clicked() {
-            view.changing_key = false;
-            view.key_draft.clear();
+        if retry && ui.button(icons::with_text(icons::RESTART, "Reintentar")).clicked() {
+            act = Some(ProblemAct::Retry);
         }
     });
-    ui.add_space(4.0);
-    ui.weak(
-        "Se guarda en el almacén de credenciales de tu sistema, no en tus proyectos. Lo que \
-         escribas y el patrón abierto se envían a Anthropic; con Claude Opus 5.6 los conserva 30 \
-         días.",
-    );
-    command
-}
-
-/// El apartado «Chat» de los ajustes.
-pub fn chat_section(ui: &mut egui::Ui, view: &mut ChatView, model: &mut Model) -> Option<Command> {
-    ui.strong("Clave de API");
-    ui.add_space(2.0);
-    let command = key_form(ui, view);
-    ui.add_space(12.0);
-    ui.strong("Modelo");
-    ui.add_space(2.0);
-    for m in Model::ALL {
-        ui.radio_value(model, m, m.label());
-        ui.weak(m.hint());
-    }
-    command
+    act
 }
 
 #[cfg(test)]

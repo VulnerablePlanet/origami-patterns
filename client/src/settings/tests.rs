@@ -12,7 +12,7 @@ fn press(
         events,
         ..Default::default()
     };
-    let out = ctx.run(input, |ctx| keep = window(ctx, view, values, |_, _, _| {}));
+    let out = ctx.run(input, |ctx| keep = window(ctx, view, values, |_, _, _, _| {}));
     (keep, out)
 }
 
@@ -54,6 +54,7 @@ fn what_is_saved_comes_back_and_a_broken_file_does_not_break_the_app() {
         tree_lengths: false,
         mouse: InputPreset::Cad,
         chat_model: Some("claude-haiku-5-5".to_string()),
+        chat_providers: serde_json::json!([{ "id": "ollama" }]),
     };
     assert_eq!(Preferences::from_json(&chosen.to_json()), chosen);
     assert_eq!(Preferences::from_json("{ roto"), Preferences::default());
@@ -134,7 +135,7 @@ fn a_theme_can_be_created_edited_and_deleted() {
         ..Default::default()
     };
     let _ = ctx.run(input, |ctx| {
-        window(ctx, &mut view, &mut values, |_, _, _| {});
+        window(ctx, &mut view, &mut values, |_, _, _, _| {});
     });
     press(&ctx, vec![egui::Event::Text("#8A4FC0".into())], &mut view, &mut values);
     assert_eq!(values.palette().accent, egui::Color32::from_rgb(0x8A, 0x4F, 0xC0));
