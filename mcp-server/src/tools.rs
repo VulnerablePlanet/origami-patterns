@@ -1,0 +1,392 @@
+//! Las herramientas que ve el agente.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use agent_tools::compute::{self, GenerateRequest, TreeRequest};
+use agent_tools::edit::{apply_edits, EditOp};
+use agent_tools::view::{document_view, revision, DocumentQuery};
+use agent_tools::{ErrorCode, ToolError};
+use editor_core::document::{EditorDocument, ElementId};
+use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
+use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
+use rmcp::{tool, tool_handler, tool_router, ServerHandler};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::{Mutex, Semaphore};
+
+use crate::bridge::{Bridge, BuildState, Commit, Request, Snapshot};
+
+const INSTRUCTIONS: &str = "\
+Origami Patterns: a crease pattern editor the user has open right now. Every change shows up in \
+their window immediately and is one undo step.\n\
+- Start with get_document. It returns the paper size, a page of lines and a revision.\n\
+- Coordinates are paper units, origin bottom-left, y up. Points snap to existing vertices, so \
+rounded coordinates are fine.\n\
+- Send many edits in ONE edit_document call: it is atomic and a single undo step.\n\
+- Pass expected_revision when an edit depends on what you read. On a conflict error, read again \
+and redo it: the user or another agent changed the pattern.\n\
+- To design a figure: design_from_tree or generate_pattern, then validate, then simulate_3d. If \
+folds have no valid mountain/valley, call assign_folds.\n\
+- An error with retryable=false will fail again with the same arguments.";
+
+/// Cálculos pesados a la vez, entre todos los agentes: el resto de la máquina es del usuario.
+const HEAVY_JOBS: usize = 2;
+/// Reintentos de una edición SIN revisión exigida cuando el usuario toca el dibujo entre medias.
+const EDIT_ATTEMPTS: usize = 5;
+const POLL: Duration = Duration::from_millis(200);
+
+#[derive(Clone)]
+pub(crate) struct Tools {
+    shared: Arc<Shared>,
+    tool_router: ToolRouter<Self>,
+}
+
+struct Shared {
+    bridge: Bridge,
+    /// Las ediciones de varios agentes van de una en una: leer, aplicar y escribir sin pisarse.
+    edits: Mutex<()>,
+    heavy: Arc<Semaphore>,
+    compute_timeout: Duration,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct EditArgs {
+    /// Applied in order, all or nothing.
+    operations: Vec<EditOp>,
+    /// Fail with a conflict unless the document still has this revision.
+    #[serde(default)]
+    expected_revision: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct GenerateArgs {
+    pattern: GenerateRequest,
+    /// Fail with a conflict unless the document still has this revision.
+    #[serde(default)]
+    expected_revision: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct DesignArgs {
+    tree: TreeRequest,
+    /// Fail with a conflict unless the document still has this revision.
+    #[serde(default)]
+    expected_revision: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct RevisionArgs {
+    /// Fail with a conflict unless the document still has this revision.
+    #[serde(default)]
+    expected_revision: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct HistoryArgs {
+    action: HistoryAction,
+    /// Required: the history is shared with the user, so say which state you are undoing.
+    expected_revision: String,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+enum HistoryAction {
+    Undo,
+    Redo,
+}
+
+type Answer = Result<CallToolResult, CallToolResult>;
+
+#[tool_router]
+impl Tools {
+    pub(crate) fn new(bridge: Bridge, compute_timeout: Duration) -> Self {
+        Tools {
+            shared: Arc::new(Shared {
+                bridge,
+                edits: Mutex::new(()),
+                heavy: Arc::new(Semaphore::new(HEAVY_JOBS)),
+                compute_timeout,
+            }),
+            tool_router: Self::tool_router(),
+        }
+    }
+
+    #[tool(
+        description = "Read the open crease pattern: paper, counts, lines (paged, filterable), session state and revision. Use elements=false for just the summary.",
+        annotations(title = "Read pattern", read_only_hint = true, open_world_hint = false)
+    )]
+    async fn get_document(&self, Parameters(query): Parameters<DocumentQuery>) -> Answer {
+        answer(async {
+            let now = self.read().await?;
+            let mut out = value(document_view(&now.document, &query)?);
+            out["revision"] = json!(revision(&now.document));
+            out["session"] = value(&now.session);
+            Ok(out)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Draw, change, move, mirror, rotate or delete lines. Applies the whole batch or nothing, as one undo step. Returns the ids of new lines in order.",
+        annotations(title = "Edit pattern", destructive_hint = false, open_world_hint = false)
+    )]
+    async fn edit_document(&self, Parameters(args): Parameters<EditArgs>) -> Answer {
+        answer(self.edit(args)).await
+    }
+
+    #[tool(
+        description = "Start a new blank sheet of any size, or replace the pattern with a parametric one (miura, accordion, waterbomb, star). The previous pattern can be undone.",
+        annotations(title = "Generate pattern", destructive_hint = false, open_world_hint = false)
+    )]
+    async fn generate_pattern(&self, Parameters(args): Parameters<GenerateArgs>) -> Answer {
+        let pattern = args.pattern;
+        answer(async {
+            let (saved, ()) = self
+                .replace(args.expected_revision, move |_, _| Ok((compute::generate(&pattern)?, ())))
+                .await?;
+            Ok(changed(&saved))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Replace the pattern with one computed from a stick figure: each tip becomes a flap of that length. Up to 24 nodes. The previous pattern can be undone.",
+        annotations(title = "Design from tree", destructive_hint = false, open_world_hint = false)
+    )]
+    async fn design_from_tree(&self, Parameters(args): Parameters<DesignArgs>) -> Answer {
+        let tree = args.tree;
+        answer(async {
+            let (saved, ()) = self
+                .replace(args.expected_revision, move |_, _| {
+                    Ok((compute::design_from_tree(&tree)?, ()))
+                })
+                .await?;
+            Ok(changed(&saved))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Compute mountains and valleys for all creases so the pattern folds flat. May take up to a minute on large patterns.",
+        annotations(title = "Assign folds", destructive_hint = false, open_world_hint = false)
+    )]
+    async fn assign_folds(&self, Parameters(args): Parameters<RevisionArgs>) -> Answer {
+        answer(async {
+            let (saved, summary) = self
+                .replace(args.expected_revision, |doc, cancelled| {
+                    compute::assign_folds(&doc, || !cancelled.load(Ordering::Relaxed))
+                })
+                .await?;
+            let mut out = changed(&saved);
+            out["assignment"] = value(summary);
+            Ok(out)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Check that the lines form a closed pattern and that every vertex folds flat locally (Kawasaki, Maekawa, layer order). Lists failing points. Passing is necessary, not proof that the whole pattern folds.",
+        annotations(title = "Validate", read_only_hint = true, open_world_hint = false)
+    )]
+    async fn validate(&self, Parameters(args): Parameters<RevisionArgs>) -> Answer {
+        answer(async {
+            let now = self.expect(args.expected_revision.as_deref()).await?;
+            let current = revision(&now.document);
+            let mut out = value(self.heavy(move |_| Ok(compute::validate(&now.document))).await?);
+            out["revision"] = json!(current);
+            Ok(out)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Undo or redo one step of the editor history (shared with the user).",
+        annotations(title = "Undo / redo", destructive_hint = false, open_world_hint = false)
+    )]
+    async fn history(&self, Parameters(args): Parameters<HistoryArgs>) -> Answer {
+        answer(async {
+            let base = Box::new(self.expect(Some(&args.expected_revision)).await?.document);
+            let request = match args.action {
+                HistoryAction::Undo => Request::Undo { base },
+                HistoryAction::Redo => Request::Redo { base },
+            };
+            Ok(changed(&self.shared.bridge.ask(request).await?))
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Fold the pattern in the 3D view of the user's window and wait for the verdict. If simulation.state is still 'computing', poll get_document with elements=false.",
+        annotations(title = "Simulate in 3D", destructive_hint = false, open_world_hint = false)
+    )]
+    async fn simulate_3d(&self, Parameters(args): Parameters<RevisionArgs>) -> Answer {
+        answer(async {
+            let base = Box::new(self.expect(args.expected_revision.as_deref()).await?.document);
+            let mut now = self.shared.bridge.ask(Request::Simulate { base }).await?;
+            let deadline = tokio::time::Instant::now() + self.shared.compute_timeout;
+            while now.session.simulation == BuildState::Computing
+                && tokio::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(POLL).await;
+                now = self.read().await?;
+            }
+            Ok(json!({ "revision": revision(&now.document), "session": value(&now.session) }))
+        })
+        .await
+    }
+}
+
+impl Tools {
+    async fn read(&self) -> Result<Snapshot, ToolError> {
+        self.shared.bridge.ask(Request::Read).await
+    }
+
+    async fn expect(&self, expected: Option<&str>) -> Result<Snapshot, ToolError> {
+        let now = self.read().await?;
+        if let Some(expected) = expected {
+            let current = revision(&now.document);
+            if current != expected {
+                return Err(ToolError::conflict(&current));
+            }
+        }
+        Ok(now)
+    }
+
+    async fn commit(
+        &self,
+        base: EditorDocument,
+        next: EditorDocument,
+    ) -> Result<Snapshot, ToolError> {
+        self.shared.bridge.ask(Request::Commit(Box::new(Commit { base, next }))).await
+    }
+
+    async fn edit(&self, args: EditArgs) -> Result<Value, ToolError> {
+        let _turn = self.shared.edits.lock().await;
+        let mut attempt = 1;
+        loop {
+            let base = self.expect(args.expected_revision.as_deref()).await?.document;
+            // En el pool de bloqueo: un lote grande sobre un patrón grande no debe parar al resto.
+            let (operations, from) = (args.operations.clone(), base.clone());
+            let (next, created): (_, Vec<ElementId>) =
+                tokio::task::spawn_blocking(move || apply_edits(&from, &operations))
+                    .await
+                    .map_err(panicked)??;
+            match self.commit(base, next).await {
+                Ok(saved) => {
+                    let mut out = changed(&saved);
+                    out["created"] = json!(created);
+                    return Ok(out);
+                }
+                Err(e)
+                    if e.code == ErrorCode::Conflict
+                        && args.expected_revision.is_none()
+                        && attempt < EDIT_ATTEMPTS =>
+                {
+                    attempt += 1;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    /// Lee, calcula FUERA de la ventana y escribe solo si el documento sigue siendo el leído.
+    async fn replace<T: Send + 'static>(
+        &self,
+        expected: Option<String>,
+        work: impl FnOnce(EditorDocument, &AtomicBool) -> Result<(EditorDocument, T), ToolError>
+            + Send
+            + 'static,
+    ) -> Result<(Snapshot, T), ToolError> {
+        let now = self.expect(expected.as_deref()).await?;
+        // Antes de gastar CPU en algo que no se podrá guardar.
+        if now.session.read_only {
+            return Err(ToolError::new(ErrorCode::ReadOnly, "el proyecto está en solo lectura"));
+        }
+        let from = now.document.clone();
+        let (next, extra) = self.heavy(move |cancelled| work(from, cancelled)).await?;
+        Ok((self.commit(now.document, next).await?, extra))
+    }
+
+    /// Un cálculo pesado, con turno y plazo. El turno se va CON el cálculo: uno que no sabe
+    /// parar sigue ocupando su plaza aunque el agente ya tenga su error.
+    async fn heavy<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&AtomicBool) -> Result<T, ToolError> + Send + 'static,
+    ) -> Result<T, ToolError> {
+        let turn = self.shared.heavy.clone().try_acquire_owned().map_err(|_| {
+            ToolError::new(ErrorCode::Busy, "ya hay otros cálculos en marcha: espera unos segundos")
+        })?;
+        let cancelled = CancelOnDrop(Arc::new(AtomicBool::new(false)));
+        let flag = cancelled.0.clone();
+        let task = tokio::task::spawn_blocking(move || {
+            let _turn = turn;
+            work(&flag)
+        });
+        match tokio::time::timeout(self.shared.compute_timeout, task).await {
+            Ok(done) => done.map_err(panicked)?,
+            Err(_) => Err(ToolError {
+                retryable: false,
+                ..ToolError::new(
+                    ErrorCode::Timeout,
+                    "el cálculo pasó del plazo; no se cambió nada. Prueba con un patrón más \
+                     sencillo o pide al usuario que lo lance desde el editor.",
+                )
+            }),
+        }
+    }
+}
+
+/// Al vencer el plazo o irse el cliente, el cálculo se entera.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+fn panicked(e: tokio::task::JoinError) -> ToolError {
+    ToolError::new(ErrorCode::Internal, format!("el cálculo falló: {e}"))
+}
+
+fn value(v: impl Serialize) -> Value {
+    serde_json::to_value(v).unwrap_or(Value::Null)
+}
+
+/// Lo mínimo tras un cambio: la revisión nueva y el recuento. El detalle, con `get_document`.
+fn changed(now: &Snapshot) -> Value {
+    let query = DocumentQuery { elements: Some(false), ..Default::default() };
+    let counts = document_view(&now.document, &query).ok().map(|v| v.counts);
+    json!({ "revision": revision(&now.document), "counts": counts })
+}
+
+/// Un fallo de la herramienta va como RESULTADO con `isError`, no como error de protocolo: así
+/// el modelo lo lee y puede corregirse.
+async fn answer(work: impl std::future::Future<Output = Result<Value, ToolError>>) -> Answer {
+    let text = |v: Value| vec![ContentBlock::text(v.to_string())];
+    match work.await {
+        Ok(v) => Ok(CallToolResult::success(text(v))),
+        Err(e) => Err(CallToolResult::error(text(json!({ "error": e })))),
+    }
+}
+
+#[tool_handler(router = self.tool_router)]
+impl ServerHandler for Tools {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(
+                Implementation::new("origami-patterns", env!("CARGO_PKG_VERSION"))
+                    .with_title("Origami Patterns"),
+            )
+            .with_instructions(INSTRUCTIONS)
+    }
+}

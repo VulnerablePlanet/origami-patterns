@@ -49,6 +49,9 @@ fn main() {
     // web vive en memoria mientras dura la sesión).
     #[cfg(not(target_arch = "wasm32"))]
     app.insert_resource(client::final_figure::TrackDiskRes::from_system());
+    // Agentes externos (Claude Code, Codex…) por MCP: apagado hasta que el usuario lo encienda.
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_plugins(client::agents::AgentsPlugin::from_system());
     // Archivos recibidos como argumentos (doble clic en un `.origami`, «Abrir con…»).
     #[cfg(not(target_arch = "wasm32"))]
     {

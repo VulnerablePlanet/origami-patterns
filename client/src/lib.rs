@@ -27,6 +27,8 @@
 //! decisión documentada en [`editor`]) y "Construir 3D" (Enter) que delega la
 //! geometría en `engine::planar` y el veredicto en `validate_crease_pattern`.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 pub mod app;
 pub mod app_screen;
 pub mod appearance;

@@ -76,7 +76,7 @@ Cada paquete MUST incluir `LICENSE` (Apache-2.0) y `THIRD_PARTY_LICENSES.html`. 
 
 ### Requirement: versión única y nombre del binario
 
-`[workspace.package]` MUST fijar versión y licencia Apache-2.0 en los 10 paquetes, y el binario MUST llamarse `origami-patterns` sin alterar el nombre del wasm web (`client`). [G]
+`[workspace.package]` MUST fijar versión y licencia Apache-2.0 en los 12 paquetes, y el binario MUST llamarse `origami-patterns` sin alterar el nombre del wasm web (`client`). [G]
 
 #### Scenario: paquetes heredan versión
 - GIVEN los `Cargo.toml` de los paquetes

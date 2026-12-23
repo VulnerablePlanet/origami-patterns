@@ -69,9 +69,9 @@ fn package_inherits(manifest: &str, key: &str) -> bool {
 }
 
 #[test]
-fn los_10_manifiestos_heredan_version_y_licencia() {
+fn los_12_manifiestos_heredan_version_y_licencia() {
     let members = workspace_members();
-    assert_eq!(members.len(), 10, "el workspace tiene 10 miembros: {members:?}");
+    assert_eq!(members.len(), 12, "el workspace tiene 12 miembros: {members:?}");
     for m in &members {
         let manifest = read(&format!("{m}/Cargo.toml"));
         assert!(

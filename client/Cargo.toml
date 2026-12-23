@@ -224,6 +224,10 @@ base64 = "0.22"
 # Verificacion de la firma minisign del paquete (cambio `actualizacion-automatica`, lote 2). Sin
 # dependencias propias; SOLO en la tabla nativa: la web no compila `update_check`.
 minisign-verify = "0.3"
+# Servidor MCP para agentes externos (ADR-0017). SOLO en la tabla nativa: arrastra tokio con red,
+# que no compila a wasm32, y un navegador no puede escuchar en un puerto.
+agent-tools = { path = "../agent-tools" }
+mcp-server = { path = "../mcp-server" }
 
 # Nativo: pool de hilos real (std::thread + atomics), no soportado en wasm32
 # sin atomics — por eso NO va en la tabla común de arriba.
