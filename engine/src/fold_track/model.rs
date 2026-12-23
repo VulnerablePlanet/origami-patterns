@@ -98,6 +98,8 @@ pub(crate) struct Model {
     /// ata). Así un nodo puede deslizar dentro del plano de su capa pero no salir de él (la franja
     /// de un pliegue simple generado, [`super::stage::Band`]).
     pub plane: Option<(Vec<(V3, V3)>, f64)>,
+    pub sched: Option<Vec<[f64; 2]>>,
+    pub contact: Option<std::cell::RefCell<Sides>>,
 }
 
 pub(crate) struct Eval {
@@ -125,7 +127,7 @@ impl Model {
                 (ap, af, al)
             })
             .collect();
-        Model { mesh, p, area, anchor: None, pin: None, plane: None }
+        Model { mesh, p, area, anchor: None, pin: None, plane: None, sched: None, contact: None }
     }
 
     /// Peso `s⁴` del calendario de los largos de reposo (y de la trayectoria de lo atado).
@@ -157,7 +159,13 @@ impl Model {
 
     pub fn target(&self, h: &Hinge, t: f64) -> f64 {
         match h.kind {
-            HKind::Crease(_) => h.theta_lo + t * (h.theta_fig - h.theta_lo),
+            HKind::Crease(c) => {
+                let t = match &self.sched {
+                    Some(w) => ((t - w[c][0]) / (w[c][1] - w[c][0])).clamp(0.0, 1.0),
+                    None => t,
+                };
+                h.theta_lo + t * (h.theta_fig - h.theta_lo)
+            }
             HKind::Flat => h.theta_lo + t.max(0.0).powf(self.p.power) * (h.theta_fig - h.theta_lo),
         }
     }
@@ -307,6 +315,22 @@ impl Model {
                 }
             }
         }
+        if let Some(c) = &self.contact {
+            let c = c.borrow();
+            for a in &c.act {
+                let h: f64 = a.ids.iter().zip(&a.w).map(|(&i, w)| a.n.dot(&x[i]) * w).sum();
+                let r = c.gap - h;
+                if r <= 0.0 { continue; }
+                e += 0.5 * c.k * r * r;
+                let tot: f64 = a.w.iter().map(|w| w.abs()).sum();
+                for (&i, w) in a.ids.iter().zip(&a.w) {
+                    g[i] -= a.n * (w * c.k * r);
+                    if let Some((s, _)) = sky.as_mut() {
+                        s.add(i, i, &(a.n * a.n.transpose() * (c.k * w.abs() * tot)));
+                    }
+                }
+            }
+        }
         if let Some((s, mu)) = sky {
             s.add_marquardt(mu, 1e-9);
         }
@@ -350,6 +374,10 @@ impl Relax {
             return;
         }
         let (t, mu) = (self.t, self.mu);
+        if let Some(c) = &m.contact {
+            c.borrow_mut().refresh(&m.mesh, &self.x);
+            self.ev = m.eval(&self.x, &self.cur, t, None);
+        }
         let _ = m.eval(&self.x, &self.cur, t, Some((&mut *sky, mu)));
         if !sky.factor() {
             self.mu = (self.mu * 10.0).max(1e-12);
@@ -388,6 +416,99 @@ impl Relax {
             // ni con el factor fresco baja: más amortiguamiento
             self.mu *= 10.0;
             self.fails += 1;
+        }
+    }
+}
+
+fn depths(mesh: &SimMesh, nc: usize) -> Vec<Option<f64>> {
+    let mut sum = vec![(0.0, 0.0); nc];
+    for h in &mesh.hinges {
+        let HKind::Crease(c) = h.kind else { continue };
+        let p = (mesh.fig[h.a] + mesh.fig[h.b]) * 0.5;
+        let (mut up, mut down) = (0usize, 0usize);
+        for t in &mesh.tris {
+            let (a, b, q) = (mesh.fig[t[0]], mesh.fig[t[1]], mesh.fig[t[2]]);
+            let cr = |u: &V3, v: &V3| (v.x - u.x) * (p.y - u.y) - (v.y - u.y) * (p.x - u.x);
+            let (d0, d1, d2) = (cr(&a, &b), cr(&b, &q), cr(&q, &a));
+            if (d0 > 0.0 && d1 > 0.0 && d2 > 0.0) || (d0 < 0.0 && d1 < 0.0 && d2 < 0.0) {
+                let z = (a.z * d1 + b.z * d2 + q.z * d0) / (d0 + d1 + d2);
+                if z > p.z { up += 1 } else { down += 1 }
+            }
+        }
+        let v = match std::env::var("T_CAL").as_deref() {
+            Ok("arriba") => up as f64,
+            Ok("abajo") => down as f64,
+            _ => up.min(down) as f64,
+        };
+        sum[c].0 += h.le * v;
+        sum[c].1 += h.le;
+    }
+    sum.into_iter().map(|(s, l)| (l > 0.0).then(|| s / l)).collect()
+}
+
+pub(crate) fn trial_windows(mesh: &SimMesh) -> Option<Vec<[f64; 2]>> {
+    let kind = std::env::var("T_CAL").ok()?;
+    let width: f64 = std::env::var("T_ANCHO").ok().and_then(|v| v.parse().ok()).unwrap_or(0.6);
+    let nc = mesh.hinges.iter().filter_map(|h| match h.kind { HKind::Crease(c) => Some(c + 1), _ => None }).max()?;
+    let key = depths(mesh, nc);
+    let mut vals: Vec<f64> = key.iter().flatten().copied().collect();
+    vals.sort_by(f64::total_cmp);
+    let n = (vals.len().max(2) - 1) as f64;
+    Some(key.iter().map(|k| {
+        let r = k.map_or(0.0, |v| vals.partition_point(|&x| x < v) as f64 / n).clamp(0.0, 1.0);
+        let r = if kind == "profinv" { r } else { 1.0 - r };
+        let a = r * (1.0 - width);
+        [a, a + width]
+    }).collect())
+}
+
+/// PRUEBA: cada muestra del papel recuerda de que lado de cada triangulo esta.
+pub(crate) struct Sides {
+    pub k: f64,
+    pub gap: f64,
+    samples: Vec<(usize, usize, f64)>,
+    side: Vec<i8>,
+    pub act: Vec<Act>,
+}
+pub(crate) struct Act { ids: [usize; 5], w: [f64; 5], n: V3 }
+
+impl Sides {
+    pub fn new(mesh: &SimMesh, k: f64, gap: f64, step: f64) -> Sides {
+        let mut samples: Vec<(usize, usize, f64)> = (0..mesh.paper.len()).map(|i| (i, i, 0.0)).collect();
+        for e in &mesh.edges {
+            let n = (e.lp / step).ceil() as usize;
+            samples.extend((1..n).map(|j| (e.a, e.b, j as f64 / n as f64)));
+        }
+        let side = vec![0; samples.len() * mesh.tris.len()];
+        Sides { k, gap, samples, side, act: Vec::new() }
+    }
+    pub fn refresh(&mut self, mesh: &SimMesh, x: &[V3]) {
+        self.act.clear();
+        let ps: Vec<V3> = self.samples.iter().map(|&(a, b, w)| x[a] * (1.0 - w) + x[b] * w).collect();
+        for (ti, t) in mesh.tris.iter().enumerate() {
+            let (o, u, v) = (x[t[0]], x[t[1]] - x[t[0]], x[t[2]] - x[t[0]]);
+            let n = u.cross(&v);
+            let nn = n.norm_squared();
+            if nn < 1e-14 { continue; }
+            let unit = n / nn.sqrt();
+            for (si, &(a, b, w)) in self.samples.iter().enumerate() {
+                if t.contains(&a) || t.contains(&b) { continue; }
+                let d = ps[si] - o;
+                let b1 = d.cross(&v).dot(&n) / nn;
+                let b2 = u.cross(&d).dot(&n) / nn;
+                let s = &mut self.side[si * mesh.tris.len() + ti];
+                if b1 < 1e-6 || b2 < 1e-6 || b1 + b2 > 1.0 - 1e-6 { *s = 0; continue; }
+                let h = unit.dot(&d);
+                if *s == 0 { *s = if h >= 0.0 { 1 } else { -1 }; }
+                let sg = f64::from(*s);
+                if sg * h < 2.0 * self.gap + 0.01 {
+                    self.act.push(Act {
+                        ids: [a, b, t[0], t[1], t[2]],
+                        w: [1.0 - w, w, -(1.0 - b1 - b2), -b1, -b2],
+                        n: unit * sg,
+                    });
+                }
+            }
         }
     }
 }

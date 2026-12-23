@@ -627,6 +627,9 @@ impl StageJob {
         }
         let mut model = Model::new(Arc::clone(&mesh), params);
         self.pinned = pin.is_some();
+        if !self.sprung && op.is_none_or(|o| o.kind == OperationKind::Collapse) {
+            model.sched = super::model::trial_windows(&mesh);
+        }
         model.pin = pin;
         let sky = Skyline::new(mesh.paper.len(), &model.adjacency());
         let step_cost = 1 + sky.flops() / UNIT_FLOPS;
@@ -659,6 +662,16 @@ impl StageJob {
             let anchor: Vec<V3> = lo_x.iter().map(|p| rot * p + tr).collect();
             model.anchor = Some((anchor, approach_k(from)));
             model.p.iters = APPROACH_ITERS;
+            let num = |n: &str, d: f64| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+            let k = num("T_K", 0.0);
+            if k > 0.0 {
+                let gap = num("T_GAP", 0.5) * env.ctx.thickness / env.ctx.d;
+                eprintln!("  contacto k {k} gap {gap:.1e} nodos {} tris {}", mesh.paper.len(), mesh.tris.len());
+                let mut c = super::model::Sides::new(&mesh, k, gap, num("T_PASO", 0.02));
+                c.refresh(&mesh, &x);
+                model.contact = Some(std::cell::RefCell::new(c));
+                model.p.iters = num("T_ITERS", 40.0) as usize;
+            }
             t = 0.0;
             approach = Some(from);
             approached = Some(measure::rms_aligned(&x, lo_x));
@@ -793,7 +806,7 @@ impl StageJob {
                         let lo = u.mesh.lo.as_ref().expect("malla de etapa");
                         let off = measure::rms_aligned(&u.x, lo);
                         let err = hinge_angle_error(&u.mesh, &u.model, &u.cur, u.t, &self.scope);
-                        if self.watch.observe(off, err).is_some() {
+                        if self.watch.observe(off, err).is_some() && std::env::var_os("T_SINCORTE").is_none() {
                             let Unfold { mesh, frames, stats, .. } = *u;
                             self.cut = true;
                             return cost + self.finish_frames(mesh, frames, stats, None, env);
@@ -844,6 +857,7 @@ impl StageJob {
                 // se suelta el muelle: los ángulos se leen en la rama del hito (un pliegue
                 // plano a ±π no tiene vuelta definida) y se afina sin muelle
                 u.model.anchor = None;
+                u.model.contact = None;
                 u.approach = None;
                 let cur = hinge_branches(&u.model, &r.x);
                 u.polish = Some((Relax::start(&u.model, r.x.clone(), cur, 0.0), 0));
@@ -944,6 +958,7 @@ impl StageJob {
         // RESCATE terminado: certificado sigue como cualquier etapa física; si no, la etapa pasa a
         // aproximada con la causa ORIGINAL, y el candidato compite con la interpolación
         if std::mem::take(&mut self.sprung) {
+            eprintln!("  rescate etapa {i} lo {} estirado {strain:.4} rms {rms:.1e} u {}", self.lo, self.units - self.rescue_start);
             let verdict = match rescue_verdict(strain, rms, disp_max) {
                 RescueVerdict::Certified if env.test_rescue.compete.contains(&i) => {
                     RescueVerdict::Candidate
@@ -969,6 +984,9 @@ impl StageJob {
             _ => rms,
         };
         let failed = rms.is_nan() || rms > FLAT_RMS_MAX || disp_max > CONTINUITY_MAX;
+        if !self.generated && self.approx.is_none() {
+            eprintln!("  marcha etapa {i} lo {} t {:.3} rms {rms:.4} salto {disp_max:.4} estirado {strain:.4} corte {cut} u {}", self.lo, frames.last().unwrap().t, self.units - self.attempt_start);
+        }
         if self.generated && (failed || strain > APPROACH_STRAIN_MAX) {
             // el pliegue simple GENERADO no vale (no llega o estira el papel): la MISMA etapa,
             // resuelta como antes. La generación no deja una etapa peor de lo que estaba
@@ -1736,6 +1754,13 @@ impl FoldTrackJob {
                     run.common = Some(Arc::new(m));
                     run.jobs = match run.only {
                         Some(i) => vec![StageJob::new(i)],
+                        None if std::env::var_os("T_DIRECTO").is_some() => {
+                            let mut j = StageJob::new(top);
+                            j.lo = 0;
+                            run.lo_of.insert(top, 0);
+                            run.test_rescue.stages.push(top);
+                            vec![j]
+                        }
                         None => (0..=top).map(StageJob::new).collect(),
                     };
                     self.stage = Stage::Stages;
@@ -1834,7 +1859,7 @@ impl FoldTrackJob {
                 // si la etapa sola no ha gastado ya más de `FUSION_OWN_CAP`
                 let fits = jobs[k].units <= left.saturating_sub(cost);
                 let small = env.common.paper.len() <= FUSION_MAX_NODES;
-                if fits && small && jobs[k].units <= FUSION_OWN_CAP {
+                if fits && small && jobs[k].units <= FUSION_OWN_CAP && std::env::var_os("T_SINFUSION").is_none() {
                     if let Some(lo) = jobs[k].rescue() {
                         let spans: Vec<(usize, usize)> = jobs.iter().map(|j| (j.i, j.lo)).collect();
                         let lo = fused_lo(lo, f, &spans);

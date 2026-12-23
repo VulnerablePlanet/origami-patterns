@@ -77,6 +77,12 @@ fn run(name: &str, tree: &Tree, limit: u64) -> Seen {
             .map(|a| t.arc[a.frame_last as usize] - t.arc[a.frame_first as usize])
             .sum();
         let worst = m.approximate.iter().map(|a| a.strain_p99).fold(m.strain_p99_max, f64::max);
+        let bins: Vec<String> = (0..10).map(|b| {
+            let r = (b as f32 / 10.0, (b as f32 + 1.0) / 10.0);
+            let fs: Vec<usize> = (0..t.frame_count()).filter(|&f| t.arc[f] >= r.0 && t.arc[f] <= r.1).map(|f| t.penetrating(f).len()).collect();
+            format!("{:.0}", fs.iter().sum::<usize>() as f64 / fs.len().max(1) as f64)
+        }).collect();
+        text += &format!(" [triangulos por decimo de barra: {}]", bins.join(" "));
         let status = match &t.status {
             TrackStatus::Complete => "COMPLETA".to_string(),
             other => format!("{other:?}").chars().take(90).collect(),
@@ -134,6 +140,9 @@ fn measure_the_track_of_grid_designs() {
         .collect();
     let more = bench.iter().skip(9).filter(|b| b.nodes <= 9).take(11);
     cases.extend(more.map(|b| (b.name.clone(), tree(b.nodes, &b.edges))));
+    if let Ok(only) = std::env::var("T_SOLO") {
+        cases.retain(|c| only.split(',').any(|o| o == c.0));
+    }
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
         for _ in 0..6 {
