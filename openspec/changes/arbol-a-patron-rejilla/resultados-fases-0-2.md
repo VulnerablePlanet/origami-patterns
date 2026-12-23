@@ -105,3 +105,22 @@ Lo que sigue pendiente, sobre los 16:
 - **Por probar:** usar el plegado que la rejilla ya conoce (acordeón y orden de capas) para dar posturas intermedias.
 
 Los patrones de la comunidad (dragón, GenericMan16, Bookman) NO se han vuelto a medir: sus archivos no están en este equipo. El cambio solo puede afectar a un rescate que estire más del 10 %, y en la última medición ninguno de los aceptados pasaba del 9,3 %.
+
+### Prueba corta: que el papel se atraviese menos (2026-12-22)
+
+**Ninguna variante lo consigue.** Código en la rama `spike/pista-rejilla`, sin fusionar. Fotogramas con papel atravesado:
+
+| Variante | Estrella 5 | Pájaro | Cuadrúpedo |
+|---|---|---|---|
+| Hoy | 0/88 | 21/214 | 120/311 |
+| Sin corte temprano | 0/88 | 376/604 | 265/627 |
+| Sin corte, capas exteriores primero al abrir | 0/88 | 266/434 | 571/922 |
+| Sin corte, orden inverso | 257/292 | 21/214 | 120/311 |
+| Contacto que recuerda el lado de cada capa (la rigidez más suave) | 110/178 | 126/168 | 116/295 |
+| Rescatar solo la etapa que falla, sin fusionar | 607/1028 | 522/997 | 382/567 |
+| Un único movimiento directo | 0/88 | 21/214 | 202/239 |
+
+- **Un movimiento físico «certificado» no atraviesa menos.** Sin el corte, el pájaro y el cuadrúpedo salen con un 0 % aproximado y cruzan más. «Aproximado» mide estirado, no cruces.
+- **Más posturas planas intermedias, más cruces** en estos tres.
+- **Movimiento directo en los 16 patrones:** media de fotogramas con cruces del 63 % al 64 % (4 mejoran, 4 empeoran, 8 igual), y el tiempo total baja de 1.025 a 311 s. No reduce cruces, pero es unas 3 veces más rápido. A cambio, toda la barra queda marcada como aproximada.
+- **Sin probar:** posturas intermedias NO planas construidas desde `Folding`. Lo probado aquí son los hitos planos que ya encuentra el motor y el orden de capas de la figura.

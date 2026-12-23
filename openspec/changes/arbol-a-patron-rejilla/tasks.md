@@ -31,5 +31,6 @@
 
 ## Fase 6: animación 3D
 - [x] La barra llega al 100 % en los 16 patrones medidos
-- [ ] Menos papel atravesado: posturas intermedias a partir del plegado conocido
+- [x] Prueba corta de seis variantes para atravesar menos papel: ninguna sirve
+- [ ] Decidir con el usuario si se adopta el movimiento directo (3 veces más rápido, mismos cruces)
 - [ ] Repetir el banco de la comunidad con sus archivos
