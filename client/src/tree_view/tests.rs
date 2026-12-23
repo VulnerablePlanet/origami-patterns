@@ -324,9 +324,11 @@ fn a_modal_window_keeps_the_keyboard_to_itself() {
     bench.state.selected = vec![node];
     let with_modal = |bench: &mut Bench, events: Vec<egui::Event>| {
         let ctx = bench.ctx.clone();
+        bench.time += 0.5;
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
             events,
+            time: Some(bench.time),
             ..Default::default()
         };
         let _ = ctx.run(input, |ctx| {
@@ -344,8 +346,27 @@ fn a_modal_window_keeps_the_keyboard_to_itself() {
     with_modal(&mut bench, vec![]);
     with_modal(&mut bench, vec![delete.clone()]);
     assert_eq!(bench.sketch.nodes().len(), 2);
+    // La rueda tampoco: es de la lista de la ventana.
+    let wheel = || {
+        let pos = egui::pos2(SCREEN.x * 0.4, SCREEN.y * 0.6);
+        vec![
+            egui::Event::PointerMoved(pos),
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 60.0),
+                modifiers: egui::Modifiers::default(),
+            },
+        ]
+    };
+    let before = bench.state.camera.map(|c| c.zoom);
+    with_modal(&mut bench, wheel());
+    with_modal(&mut bench, vec![]);
+    assert_eq!(bench.state.camera.map(|c| c.zoom), before);
     bench.frame(vec![]);
     bench.frame(vec![]);
+    bench.frame(wheel());
+    bench.frame(vec![]);
+    assert_ne!(bench.state.camera.map(|c| c.zoom), before, "sin la ventana, la rueda acerca");
     bench.frame(vec![delete]);
     assert_eq!(bench.sketch.nodes().len(), 1);
 }

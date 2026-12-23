@@ -105,6 +105,14 @@ pub struct AgentsStatusRes {
     pub running: bool,
 }
 
+/// El panel del chat (solo escritorio), con la misma razón para vivir aquí.
+#[derive(Resource, Default)]
+pub struct ChatStatusRes {
+    pub open: bool,
+    /// Hay una respuesta en marcha.
+    pub busy: bool,
+}
+
 /// Pinta el workspace completo (menú, panel de acciones, barra de estado,
 /// ayuda) y publica [`UiHoverRes`]. Corre en `EguiPrimaryContextPass`.
 #[allow(clippy::too_many_arguments)]
@@ -124,7 +132,11 @@ pub fn workspace_ui(
     mut file_action: ResMut<crate::file_io::FileActionRes>,
     mut generator: ResMut<crate::generators_ui::EditorGeneratorRes>,
     mut project: crate::project_session::ProjectHeaderParams,
-    (agents, mut settings): (Option<Res<AgentsStatusRes>>, ResMut<SettingsRes>),
+    (agents, mut chat, mut settings): (
+        Option<Res<AgentsStatusRes>>,
+        Option<ResMut<ChatStatusRes>>,
+        ResMut<SettingsRes>,
+    ),
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -151,6 +163,7 @@ pub fn workspace_ui(
         &mut generator,
         &mut project,
         agents.map(|a| a.running),
+        chat.as_deref_mut(),
         &mut settings,
         &mut writer,
     );
@@ -598,6 +611,7 @@ fn top_bar(
     generator: &mut crate::generators_ui::EditorGeneratorRes,
     project: &mut crate::project_session::ProjectHeaderParams,
     agents: Option<bool>,
+    chat: Option<&mut ChatStatusRes>,
     settings: &mut SettingsRes,
     writer: &mut MessageWriter<UiActionMsg>,
 ) {
@@ -671,6 +685,17 @@ fn top_bar(
                     }
                     if button.clicked() {
                         settings.open_at(Section::Agents);
+                    }
+                }
+                if let Some(chat) = chat {
+                    let label = if chat.busy { "Chat: respondiendo" } else { "Chat con Claude" };
+                    let button = icons::button(ui, icons::CHAT, label, chat.open);
+                    if chat.busy && !chat.open {
+                        let dot = button.rect.right_top() + egui::vec2(-6.0, 6.0);
+                        ui.painter().circle_filled(dot, 3.5, theme::of(ui.ctx()).accent);
+                    }
+                    if button.clicked() {
+                        chat.open = !chat.open;
                     }
                 }
                 // Sin IA (oculta, ver `ui_panel::AI_ENABLED`) el menú no se pinta.

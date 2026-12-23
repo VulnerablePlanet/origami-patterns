@@ -54,6 +54,9 @@ fn main() {
     // Agentes externos (Claude Code, Codex…) por MCP: apagado hasta que el usuario lo encienda.
     #[cfg(not(target_arch = "wasm32"))]
     app.add_plugins(client::agents::AgentsPlugin::from_system());
+    // Chat integrado: no arranca nada hasta que se abre su panel.
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_plugins(client::chat::ChatPlugin::real());
     // Archivos recibidos como argumentos (doble clic en un `.origami`, «Abrir con…»).
     #[cfg(not(target_arch = "wasm32"))]
     {

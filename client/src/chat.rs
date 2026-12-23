@@ -1,0 +1,187 @@
+//! CHAT integrado (ADR-0018): Claude maneja el proyecto abierto con la clave de API del usuario.
+//!
+//! Solo escritorio, como los agentes externos. No se enciende hasta que se abre el panel o su
+//! apartado de los ajustes: hasta entonces no hay hilo ni se toca el almacén de credenciales.
+//!
+//! - [`view`]: lo que se ve de la conversación (sin egui ni red).
+//! - [`panel`]: cómo se pinta.
+//!
+//! Lo que piden sus herramientas lo atiende `agents::bridge`, con las reglas de cualquier agente.
+
+pub mod panel;
+pub mod view;
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use agent_chat::{Chat, Command, Model, Parts};
+use bevy::prelude::*;
+use bevy::winit::EventLoopProxyWrapper;
+use bevy_egui::{EguiContexts, EguiPrimaryContextPass};
+use mcp_server::{Job, Jobs, LocalTools};
+use project_store::ProjectId;
+
+use crate::agents::waker;
+use crate::app_screen::ScreenSet;
+use crate::settings::{PreferencesRes, Section, SettingsRes};
+use crate::ui::ChatStatusRes;
+use view::ChatView;
+
+/// Cuánto se espera a la ventana: más que con un agente externo, porque aquí un gesto a medias es
+/// del mismo usuario que está pidiendo.
+const APP_TIMEOUT: Duration = Duration::from_secs(20);
+const COMPUTE_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct Running {
+    chat: Chat,
+    /// `Receiver` no es `Sync` y un recurso de Bevy debe serlo.
+    jobs: Mutex<Jobs>,
+}
+
+#[derive(Resource, Default)]
+pub struct ChatRes {
+    pub view: ChatView,
+    running: Option<Running>,
+    /// `None` = no hay de dónde arrancar (las pruebas).
+    parts: Option<fn(LocalTools) -> Parts>,
+    /// De qué proyecto es la conversación.
+    project: Option<Option<ProjectId>>,
+}
+
+impl ChatRes {
+    /// Arranca si no lo estaba.
+    pub fn ensure_started(&mut self, proxy: Option<&EventLoopProxyWrapper>) {
+        let Some(parts) = self.parts.filter(|_| self.running.is_none()) else { return };
+        let (tools, jobs) = LocalTools::new(waker(proxy), APP_TIMEOUT, COMPUTE_TIMEOUT);
+        match Chat::start(parts(tools), waker(proxy)) {
+            Ok(chat) => self.running = Some(Running { chat, jobs: Mutex::new(jobs) }),
+            Err(why) => {
+                warn!("no se pudo arrancar el chat: {why}");
+                self.parts = None;
+                self.view.broken(format!("El chat no ha podido arrancar: {why}"));
+            }
+        }
+    }
+
+    pub fn send(&mut self, command: Command) {
+        self.view.sent(&command);
+        if let Some(running) = &self.running {
+            running.chat.send(command);
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.view.reset();
+        if let Some(running) = &mut self.running {
+            running.chat.reset();
+        }
+    }
+
+    /// Otro proyecto, otra conversación: si siguiera la anterior, editaría el que no es.
+    pub fn follow(&mut self, project: Option<ProjectId>) {
+        if self.project != Some(project) {
+            self.project = Some(project);
+            if !self.view.is_empty() {
+                self.reset();
+            }
+        }
+    }
+
+    /// La siguiente petición de una herramienta. Las de una conversación ya olvidada se tiran.
+    pub(crate) fn next_job(&self) -> Option<Job> {
+        let running = self.running.as_ref()?;
+        let jobs = running.jobs.lock().ok()?;
+        while let Some(job) = jobs.next() {
+            if running.chat.settled() {
+                return Some(job);
+            }
+        }
+        None
+    }
+
+    fn poll(&mut self) -> bool {
+        let Some(running) = &mut self.running else { return false };
+        let mut any = false;
+        while let Some(event) = running.chat.next_event() {
+            self.view.apply(event);
+            any = true;
+        }
+        any
+    }
+}
+
+/// El modelo elegido, recordado en las preferencias.
+pub fn chosen_model(prefs: &crate::settings::Preferences) -> Model {
+    prefs.chat_model.as_deref().and_then(Model::from_id).unwrap_or_default()
+}
+
+/// Recoge lo que haya dicho el hilo del chat.
+fn poll_chat(mut chat: ResMut<ChatRes>, mut status: ResMut<ChatStatusRes>) {
+    if chat.bypass_change_detection().poll() {
+        chat.set_changed();
+    }
+    if status.busy != chat.view.busy() {
+        status.busy = chat.view.busy();
+    }
+}
+
+fn chat_ui(
+    mut contexts: EguiContexts,
+    mut chat: ResMut<ChatRes>,
+    mut status: ResMut<ChatStatusRes>,
+    mut prefs: ResMut<PreferencesRes>,
+    mut settings: ResMut<SettingsRes>,
+    proxy: Option<Res<EventLoopProxyWrapper>>,
+) -> Result {
+    if !status.open {
+        return Ok(());
+    }
+    let ctx = contexts.ctx_mut()?;
+    let chat = &mut *chat;
+    chat.ensure_started(proxy.as_deref());
+    let mut model = chosen_model(&prefs.values);
+    for ask in panel::show(ctx, &mut chat.view, &mut model) {
+        match ask {
+            panel::Ask::Do(command) => chat.send(command),
+            panel::Ask::New => chat.reset(),
+            panel::Ask::Settings => settings.open_at(Section::Chat),
+            panel::Ask::Close => status.open = false,
+        }
+    }
+    if model != chosen_model(&prefs.values) {
+        prefs.values.chat_model = Some(model.id().to_string());
+    }
+    Ok(())
+}
+
+pub struct ChatPlugin {
+    parts: Option<fn(LocalTools) -> Parts>,
+}
+
+impl ChatPlugin {
+    pub fn real() -> Self {
+        ChatPlugin { parts: Some(Parts::real) }
+    }
+
+    /// Sin red ni almacén de credenciales: solo el panel.
+    pub fn offline() -> Self {
+        ChatPlugin { parts: None }
+    }
+}
+
+impl Plugin for ChatPlugin {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(ChatRes { parts: self.parts, ..default() })
+            .init_resource::<ChatStatusRes>()
+            .add_systems(Update, poll_chat)
+            .add_systems(
+                EguiPrimaryContextPass,
+                // Entre las barras y los paneles del editor: ocupa el borde derecho entero y el
+                // lienzo se queda con lo que sobra, en las tres pestañas.
+                chat_ui
+                    .after(crate::ui::workspace_ui)
+                    .before(crate::editor_panels::editor_panels)
+                    .in_set(ScreenSet::Editor),
+            );
+    }
+}

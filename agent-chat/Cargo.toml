@@ -1,0 +1,26 @@
+[package]
+name = "agent-chat"
+version.workspace = true
+edition = "2021"
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+publish.workspace = true
+description = "Chat integrado (ADR-0018): conversa con Claude con la clave de API del usuario y maneja el editor con las herramientas de `mcp-server`. Solo nativo; no conoce Bevy."
+
+[dependencies]
+mcp-server = { path = "../mcp-server" }
+# SDK oficial. Sin `rustls` (traería aws-lc y su licencia): el cifrado lo pone `ring`, que ya está
+# en el árbol por `ureq`, y se instala en `Chat::start`.
+anthropic = { version = "0.5", default-features = false, features = ["rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# Almacén de credenciales del sistema: Administrador de credenciales en Windows, Secret Service en
+# Linux (en Rust puro, sin paquetes del sistema).
+keyring = "4"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+
+[dev-dependencies]
+anthropic = { version = "0.5", default-features = false, features = ["test-util"] }
+agent-tools = { path = "../agent-tools" }
+editor-core = { path = "../editor-core" }

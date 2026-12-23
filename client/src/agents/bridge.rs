@@ -11,6 +11,7 @@ use mcp_server::{BuildState, Commit, Request, Session, Snapshot, View};
 
 use super::AgentsRes;
 use crate::app_screen::{AppScreen, AppScreenRes};
+use crate::chat::ChatRes;
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{
     view_after_history, EditorDocumentRes, EditorFeedbackRes, EditorGestureRes,
@@ -58,17 +59,23 @@ pub struct Editor<'w> {
     actions: MessageWriter<'w, UiActionMsg>,
 }
 
-pub fn serve_agents(agents: Res<AgentsRes>, mut editor: Editor) {
+pub fn serve_agents(agents: Res<AgentsRes>, chat: Option<ResMut<ChatRes>>, mut editor: Editor) {
     editor.drive_simulation();
-    let Some(running) = &agents.running else { return };
+    let mut chat = chat;
+    if let Some(chat) = chat.as_mut().filter(|_| editor.in_editor()) {
+        chat.bypass_change_detection().follow(editor.session.id());
+    }
     // Con un gesto a medias el documento está a medio cambiar: la cola espera a que suelte (el
     // servidor tiene su plazo y sabe decir que no respondió).
     if editor.in_gesture() {
         return;
     }
-    let Ok(jobs) = running.jobs.lock() else { return };
+    let jobs = agents.running.as_ref().and_then(|r| r.jobs.lock().ok());
+    let next = || {
+        jobs.as_ref().and_then(|j| j.next()).or_else(|| chat.as_ref().and_then(|c| c.next_job()))
+    };
     for _ in 0..PER_FRAME {
-        let Some(job) = jobs.next() else { break };
+        let Some(job) = next() else { break };
         job.answer(|request| editor.serve(request));
     }
 }
@@ -352,6 +359,28 @@ mod tests {
         assert_eq!(ask(&mut app, Request::Read).unwrap_err().code, ErrorCode::NoProject);
         app.update();
         assert_eq!(ask(&mut app, Request::Read).unwrap_err().code, ErrorCode::NoProject);
+    }
+
+    /// GARANTIZA que la conversación del chat no sigue en OTRO proyecto (lo editaría creyendo que es
+    /// el suyo), y que volver a la lista y al mismo proyecto no la pierde.
+    #[test]
+    fn el_chat_empieza_de_cero_en_otro_proyecto() {
+        let mut app = app();
+        app.init_resource::<AgentsRes>().init_resource::<ChatRes>();
+        let ids = RandomIdsForTests::new(1);
+        let (a, b) = (ids.new_id(), ids.new_id());
+        let open = |app: &mut App, id| {
+            let session = ProjectSessionRes::begin(id, true, Fingerprint::of(b"x"), doc(app), None);
+            app.insert_resource(session);
+            app.world_mut().run_system_once(serve_agents).unwrap();
+        };
+        open(&mut app, a);
+        let ask = agent_chat::Command::Send { text: "hola".into(), model: default() };
+        app.world_mut().resource_mut::<ChatRes>().send(ask);
+        open(&mut app, a);
+        assert!(!app.world().resource::<ChatRes>().view.is_empty());
+        open(&mut app, b);
+        assert!(app.world().resource::<ChatRes>().view.is_empty());
     }
 
     fn sent(app: &mut App) -> Vec<UiAction> {

@@ -36,6 +36,8 @@ pub mod appearance_render;
 pub mod build_task;
 pub mod camera_controller;
 pub mod candidates;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod chat;
 pub mod collision_feedback;
 pub mod crease_link;
 pub mod drag;

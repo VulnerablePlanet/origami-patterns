@@ -88,6 +88,7 @@ fn app() -> App {
         .init_asset::<bevy::gizmos::GizmoAsset>();
     app.add_plugins(client::app::ClientPlugin)
         .add_plugins(client::agents::AgentsPlugin::with_config_dir(None))
+        .add_plugins(client::chat::ChatPlugin::offline())
         .init_resource::<Captured>()
         .init_resource::<Pointer>()
         .add_systems(
@@ -228,6 +229,57 @@ fn settings_screens() {
         app.world_mut().resource_mut::<SettingsRes>().open_at(section);
         shoot(&mut app, name);
     }
+}
+
+/// El chat: sin clave, recién abierto, a mitad de una respuesta y con un fallo.
+#[test]
+#[ignore = "saca capturas para mirarlas, no comprueba nada"]
+fn chat_screens() {
+    use agent_chat::{Command, End, Event, KeyState, Model, Usage};
+    let mut app = app();
+    tree(&mut app);
+    app.world_mut().resource_mut::<client::ui::ChatStatusRes>().open = true;
+    let say = |app: &mut App, events: Vec<Event>, name: &str| {
+        let mut chat = app.world_mut().resource_mut::<client::chat::ChatRes>();
+        events.into_iter().for_each(|e| chat.view.apply(e));
+        shoot(app, name);
+    };
+    let bad = KeyState::Rejected("Anthropic no reconoce esta clave. Cópiala otra vez.".into());
+    say(&mut app, vec![Event::Key(bad)], "chat-sin-clave");
+    say(&mut app, vec![Event::Key(KeyState::Ready { unsaved: None })], "chat-vacio");
+    let ask = Command::Send {
+        text: "Diseña un zorro con la cola larga y las orejas en punta".into(),
+        model: Model::Opus,
+    };
+    app.world_mut().resource_mut::<client::chat::ChatRes>().send(ask);
+    let tool = |name: &str| Event::ToolStarted { name: name.into() };
+    say(
+        &mut app,
+        vec![
+            tool("get_document"),
+            Event::ToolFinished { ok: true },
+            tool("design_from_tree"),
+            Event::ToolFinished { ok: false },
+            Event::Text("Con once puntas no cabe. Lo intento con ocho.".into()),
+            tool("design_from_tree"),
+            Event::Spent(Usage { tokens: 18_400, dollars: 0.043 }),
+        ],
+        "chat-trabajando",
+    );
+    act(&mut app, UiAction::StagePattern);
+    say(
+        &mut app,
+        vec![
+            Event::ToolFinished { ok: true },
+            Event::Text("Ya tienes la base del zorro: ocho puntas, con la cola al doble.".into()),
+            Event::Ended(End::Failed(
+                "No se ha podido hablar con Anthropic. Comprueba la conexión a internet.".into(),
+            )),
+        ],
+        "chat-fallo",
+    );
+    app.world_mut().resource_mut::<SettingsRes>().open_at(Section::Chat);
+    shoot(&mut app, "ajustes-chat");
 }
 
 /// El editor de temas sobre el árbol, con un tema propio claro y otro que no se lee.

@@ -19,7 +19,8 @@ use tokio::sync::{Mutex, Semaphore};
 
 use crate::bridge::{Bridge, BuildState, Commit, Request, Snapshot};
 
-const INSTRUCTIONS: &str = "\
+/// Cómo usar las herramientas, para el modelo.
+pub const INSTRUCTIONS: &str = "\
 Origami Patterns: a crease pattern editor the user has open right now. Every change shows up in \
 their window immediately and is one undo step.\n\
 - Start with get_document. It returns the paper size, a page of lines and a revision.\n\
@@ -57,7 +58,7 @@ struct Shared {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct EditArgs {
+pub(crate) struct EditArgs {
     /// Applied in order, all or nothing.
     operations: Vec<EditOp>,
     /// Fail with a conflict unless the document still has this revision.
@@ -67,7 +68,7 @@ struct EditArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct GenerateArgs {
+pub(crate) struct GenerateArgs {
     pattern: GenerateRequest,
     /// Fail with a conflict unless the document still has this revision.
     #[serde(default)]
@@ -76,7 +77,7 @@ struct GenerateArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct DesignArgs {
+pub(crate) struct DesignArgs {
     #[serde(default)]
     figure: FigureRequest,
     /// Fail with a conflict unless the document still has this revision.
@@ -86,7 +87,7 @@ struct DesignArgs {
 
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct RevisionArgs {
+pub(crate) struct RevisionArgs {
     /// Fail with a conflict unless the document still has this revision.
     #[serde(default)]
     expected_revision: Option<String>,
@@ -94,7 +95,7 @@ struct RevisionArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
-struct HistoryArgs {
+pub(crate) struct HistoryArgs {
     action: HistoryAction,
     /// Required: the history is shared with the user, so say which state you are undoing.
     expected_revision: String,
@@ -103,7 +104,7 @@ struct HistoryArgs {
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 #[schemars(inline)]
-enum HistoryAction {
+pub(crate) enum HistoryAction {
     Undo,
     Redo,
 }
@@ -128,7 +129,10 @@ impl Tools {
         description = "Read the open crease pattern: paper, counts, lines (paged, filterable), session state and revision. Use elements=false for just the summary.",
         annotations(title = "Read pattern", read_only_hint = true, open_world_hint = false)
     )]
-    async fn get_document(&self, Parameters(query): Parameters<DocumentQuery>) -> Answer {
+    pub(crate) async fn get_document(
+        &self,
+        Parameters(query): Parameters<DocumentQuery>,
+    ) -> Answer {
         answer(async {
             let now = self.read().await?;
             let mut out = value(document_view(&now.document, &query)?);
@@ -143,7 +147,7 @@ impl Tools {
         description = "Draw, change, move, mirror, rotate or delete lines. Applies the whole batch or nothing, as one undo step. Returns the ids of new lines in order.",
         annotations(title = "Edit pattern", destructive_hint = false, open_world_hint = false)
     )]
-    async fn edit_document(&self, Parameters(args): Parameters<EditArgs>) -> Answer {
+    pub(crate) async fn edit_document(&self, Parameters(args): Parameters<EditArgs>) -> Answer {
         answer(self.edit(args)).await
     }
 
@@ -151,7 +155,10 @@ impl Tools {
         description = "Start a new blank sheet of any size, or replace the pattern with a parametric one (miura, accordion, waterbomb, star). The previous pattern can be undone.",
         annotations(title = "Generate pattern", destructive_hint = false, open_world_hint = false)
     )]
-    async fn generate_pattern(&self, Parameters(args): Parameters<GenerateArgs>) -> Answer {
+    pub(crate) async fn generate_pattern(
+        &self,
+        Parameters(args): Parameters<GenerateArgs>,
+    ) -> Answer {
         let pattern = args.pattern;
         answer(async {
             let (saved, ()) = self
@@ -171,7 +178,10 @@ impl Tools {
         description = "Design an origami base from a stick figure: name the parts (neck, head, legs as a pair...) with their lengths and get a complete, flat-foldable crease pattern with one flap per tip, symmetric when the figure is. Replaces the current pattern (undoable). Usually takes seconds; above 10 tips it can take 10 to 30 s (limit: 45 s).",
         annotations(title = "Design from tree", destructive_hint = false, open_world_hint = false)
     )]
-    async fn design_from_tree(&self, Parameters(args): Parameters<DesignArgs>) -> Answer {
+    pub(crate) async fn design_from_tree(
+        &self,
+        Parameters(args): Parameters<DesignArgs>,
+    ) -> Answer {
         let figure = args.figure;
         answer(async {
             let (saved, summary) = self
@@ -190,7 +200,7 @@ impl Tools {
         description = "Compute mountains and valleys for all creases so the pattern folds flat. May take up to a minute on large patterns.",
         annotations(title = "Assign folds", destructive_hint = false, open_world_hint = false)
     )]
-    async fn assign_folds(&self, Parameters(args): Parameters<RevisionArgs>) -> Answer {
+    pub(crate) async fn assign_folds(&self, Parameters(args): Parameters<RevisionArgs>) -> Answer {
         answer(async {
             let (saved, summary) = self
                 .replace(args.expected_revision, |doc, cancelled| {
@@ -208,7 +218,7 @@ impl Tools {
         description = "Check that the lines form a closed pattern and that every vertex folds flat locally (Kawasaki, Maekawa, layer order). Lists failing points. Passing is necessary, not proof that the whole pattern folds.",
         annotations(title = "Validate", read_only_hint = true, open_world_hint = false)
     )]
-    async fn validate(&self, Parameters(args): Parameters<RevisionArgs>) -> Answer {
+    pub(crate) async fn validate(&self, Parameters(args): Parameters<RevisionArgs>) -> Answer {
         answer(async {
             let now = self.expect(args.expected_revision.as_deref()).await?;
             let current = revision(&now.document);
@@ -223,7 +233,7 @@ impl Tools {
         description = "Undo or redo one step of the editor history (shared with the user).",
         annotations(title = "Undo / redo", destructive_hint = false, open_world_hint = false)
     )]
-    async fn history(&self, Parameters(args): Parameters<HistoryArgs>) -> Answer {
+    pub(crate) async fn history(&self, Parameters(args): Parameters<HistoryArgs>) -> Answer {
         answer(async {
             let base = Box::new(self.expect(Some(&args.expected_revision)).await?.document);
             let request = match args.action {
@@ -239,7 +249,7 @@ impl Tools {
         description = "Fold the pattern in the 3D view of the user's window and wait for the verdict. If simulation.state is still 'computing', poll get_document with elements=false.",
         annotations(title = "Simulate in 3D", destructive_hint = false, open_world_hint = false)
     )]
-    async fn simulate_3d(&self, Parameters(args): Parameters<RevisionArgs>) -> Answer {
+    pub(crate) async fn simulate_3d(&self, Parameters(args): Parameters<RevisionArgs>) -> Answer {
         answer(async {
             let base = Box::new(self.expect(args.expected_revision.as_deref()).await?.document);
             let mut now = self.shared.bridge.ask(Request::Simulate { base }).await?;
@@ -257,6 +267,10 @@ impl Tools {
 }
 
 impl Tools {
+    pub(crate) fn list(&self) -> Vec<rmcp::model::Tool> {
+        self.tool_router.list_all()
+    }
+
     async fn read(&self) -> Result<Snapshot, ToolError> {
         self.shared.bridge.ask(Request::Read).await
     }

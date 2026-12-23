@@ -3,7 +3,7 @@
 ## ADDED Requirements
 
 ### Requirement: Una sola ventana de ajustes
-La aplicación DEBE ofrecer los ajustes en una ventana modal, desde el editor y desde la lista de proyectos, con el engranaje o `Ctrl+,`. Mientras está abierta, ni el lienzo ni los atajos de detrás DEBEN actuar.
+La aplicación DEBE ofrecer los ajustes en una ventana modal, desde el editor y desde la lista de proyectos, con el engranaje o `Ctrl+,`. Mientras está abierta, ni el lienzo ni los atajos ni la rueda del ratón de detrás DEBEN actuar.
 
 #### Scenario: Cerrar con Escape
 - GIVEN los ajustes abiertos
@@ -29,6 +29,11 @@ Se DEBE poder crear un tema a partir del que está en uso, ponerle nombre, cambi
 - WHEN se edita
 - THEN se dice qué cuesta leer y «Corregir el contraste» lo arregla
 - AND los ajustes se siguen leyendo en todo momento
+
+#### Scenario: Volver del editor de temas
+- GIVEN el editor de un tema, que es otra página de la MISMA ventana
+- WHEN se pulsa el botón de volver o Escape
+- THEN se vuelve a la lista de temas sin cerrar los ajustes
 
 #### Scenario: Eliminar el tema en uso
 - GIVEN un tema propio elegido

@@ -66,6 +66,11 @@ pub const CONSTRAINTS: &str = ph::LINK_SIMPLE;
 pub const LEGEND: &str = ph::LIST_BULLETS;
 pub const CHECK: &str = ph::CHECK_CIRCLE;
 pub const WARNING: &str = ph::WARNING;
+pub const CHAT: &str = ph::CHAT_CIRCLE_DOTS;
+pub const NEW_CHAT: &str = ph::NOTE_PENCIL;
+pub const SEND: &str = ph::PAPER_PLANE_RIGHT;
+pub const STOP: &str = ph::STOP;
+pub const KEY: &str = ph::KEY;
 
 /// Todos, para comprobar que la fuente los tiene.
 #[cfg(test)]
@@ -127,6 +132,11 @@ const ALL: &[&str] = &[
     LEGEND,
     CHECK,
     WARNING,
+    CHAT,
+    NEW_CHAT,
+    SEND,
+    STOP,
+    KEY,
 ];
 
 /// El icono de una acción del catálogo.

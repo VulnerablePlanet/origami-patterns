@@ -165,7 +165,7 @@ fn new_token() -> String {
 }
 
 /// Despierta el bucle de la ventana: con el foco en la terminal del agente, dormita.
-fn waker(proxy: Option<&EventLoopProxyWrapper>) -> impl Fn() + Send + Sync + 'static {
+pub(crate) fn waker(proxy: Option<&EventLoopProxyWrapper>) -> impl Fn() + Send + Sync + 'static {
     let proxy = proxy.map(|p| (**p).clone());
     move || {
         if let Some(proxy) = &proxy {

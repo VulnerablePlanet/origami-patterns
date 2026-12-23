@@ -32,6 +32,8 @@ pub struct Preferences {
     pub tree_lengths: bool,
     /// Qué botones giran y desplazan la vista 3D.
     pub mouse: InputPreset,
+    /// El modelo del chat (solo escritorio); `None` = el de por defecto.
+    pub chat_model: Option<String>,
 }
 
 impl Default for Preferences {
@@ -43,6 +45,7 @@ impl Default for Preferences {
             tree_snap: true,
             tree_lengths: true,
             mouse: InputPreset::default(),
+            chat_model: None,
         }
     }
 }
@@ -80,6 +83,7 @@ impl Preferences {
                 .as_str()
                 .and_then(|k| PRESETS.iter().find(|p| p.1 == k))
                 .map_or(base.mouse, |p| p.0),
+            chat_model: v["chat_model"].as_str().map(str::to_string),
         }
     }
 
@@ -92,6 +96,7 @@ impl Preferences {
             "tree_snap": self.tree_snap,
             "tree_lengths": self.tree_lengths,
             "mouse": mouse,
+            "chat_model": self.chat_model,
         })
         .to_string()
     }
@@ -221,16 +226,18 @@ pub enum Section {
     Editor,
     /// Solo escritorio: el navegador no tiene carpeta que elegir ni puede abrir un puerto.
     Projects,
+    Chat,
     Agents,
     Shortcuts,
     About,
 }
 
 impl Section {
-    const ALL: [Section; 6] = [
+    const ALL: [Section; 7] = [
         Section::Appearance,
         Section::Editor,
         Section::Projects,
+        Section::Chat,
         Section::Agents,
         Section::Shortcuts,
         Section::About,
@@ -241,6 +248,7 @@ impl Section {
             Section::Appearance => (icons::THEME, "Apariencia"),
             Section::Editor => (icons::EDITOR, "Editor"),
             Section::Projects => (icons::PROJECTS, "Proyectos"),
+            Section::Chat => (icons::CHAT, "Chat"),
             Section::Agents => (icons::AGENTS, "Agentes"),
             Section::Shortcuts => (icons::KEYBOARD, "Atajos de teclado"),
             Section::About => (icons::ABOUT, "Acerca de"),
@@ -248,7 +256,8 @@ impl Section {
     }
 
     fn exists(self) -> bool {
-        cfg!(not(target_arch = "wasm32")) || !matches!(self, Section::Projects | Section::Agents)
+        cfg!(not(target_arch = "wasm32"))
+            || !matches!(self, Section::Projects | Section::Chat | Section::Agents)
     }
 }
 
@@ -299,6 +308,8 @@ pub struct DesktopParams<'w, 's> {
     #[cfg(not(target_arch = "wasm32"))]
     agents: Option<ResMut<'w, crate::agents::AgentsRes>>,
     #[cfg(not(target_arch = "wasm32"))]
+    chat: Option<ResMut<'w, crate::chat::ChatRes>>,
+    #[cfg(not(target_arch = "wasm32"))]
     proxy: Option<Res<'w, bevy::winit::EventLoopProxyWrapper>>,
     #[cfg(not(target_arch = "wasm32"))]
     port: Local<'s, Option<u16>>,
@@ -331,8 +342,8 @@ pub fn settings_ui(
     let (mut view, mut values) = (settings.view, prefs.values.clone());
     let mut done = false;
     let keep = theme::readable(ctx, values.size, || {
-        window(ctx, &mut view, &mut values, |ui, section| {
-            done |= desktop_section(ui, section, &mut desktop);
+        window(ctx, &mut view, &mut values, |ui, section, values| {
+            done |= desktop_section(ui, section, values, &mut desktop);
         })
     });
     if prefs.values != values {
@@ -348,11 +359,31 @@ pub fn settings_ui(
     Ok(())
 }
 
-/// El contenido de «Proyectos» y «Agentes». `true` = hay que cerrar los ajustes.
+/// El contenido de «Proyectos», «Chat» y «Agentes». `true` = hay que cerrar los ajustes.
 #[cfg(not(target_arch = "wasm32"))]
-fn desktop_section(ui: &mut egui::Ui, section: Section, desktop: &mut DesktopParams) -> bool {
+fn desktop_section(
+    ui: &mut egui::Ui,
+    section: Section,
+    values: &mut Preferences,
+    desktop: &mut DesktopParams,
+) -> bool {
     use crate::app_screen::AppScreen;
     match section {
+        Section::Chat => {
+            if let Some(chat) = desktop.chat.as_deref_mut() {
+                chat.ensure_started(desktop.proxy.as_deref());
+                let mut model = crate::chat::chosen_model(values);
+                if let Some(command) =
+                    crate::chat::panel::chat_section(ui, &mut chat.view, &mut model)
+                {
+                    chat.send(command);
+                }
+                if model != crate::chat::chosen_model(values) {
+                    values.chat_model = Some(model.id().to_string());
+                }
+            }
+            false
+        }
         Section::Agents => {
             if let Some(agents) = desktop.agents.as_deref_mut() {
                 let proxy = desktop.proxy.as_deref();
@@ -389,7 +420,12 @@ fn desktop_section(ui: &mut egui::Ui, section: Section, desktop: &mut DesktopPar
 }
 
 #[cfg(target_arch = "wasm32")]
-fn desktop_section(_: &mut egui::Ui, _: Section, _: &mut DesktopParams) -> bool {
+fn desktop_section(
+    _: &mut egui::Ui,
+    _: Section,
+    _: &mut Preferences,
+    _: &mut DesktopParams,
+) -> bool {
     false
 }
 
@@ -399,7 +435,7 @@ fn window(
     ctx: &egui::Context,
     view: &mut View,
     values: &mut Preferences,
-    mut extra: impl FnMut(&mut egui::Ui, Section),
+    mut extra: impl FnMut(&mut egui::Ui, Section, &mut Preferences),
 ) -> bool {
     let screen = ctx.content_rect().size();
     let size = egui::vec2((screen.x - 80.0).clamp(300.0, 780.0), (screen.y - 100.0).min(560.0));
@@ -458,7 +494,7 @@ fn window(
                                 ui_panel::help_grid(ui, &rows);
                             }
                             Section::About => about(ui),
-                            other => extra(ui, other),
+                            other => extra(ui, other, values),
                         });
                 },
             );
