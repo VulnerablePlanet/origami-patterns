@@ -177,7 +177,7 @@ pub fn generator_dialog(ctx: &egui::Context, generator: &mut EditorGeneratorRes)
                     ui.weak("La escala resultante es una COTA INFERIOR del optimo.");
                     // La frontera real, MEDIDA (engine/tests/design_coverage_test).
                     ui.colored_label(
-                        egui::Color32::from_rgb(230, 170, 60),
+                        crate::theme::of(ui.ctx()).warning,
                         "Por este camino solo sale adelante la de 4 puntas.",
                     );
                     ui.weak("Para las demas figuras usa la pestaña Árbol.");
@@ -197,7 +197,7 @@ pub fn generator_dialog(ctx: &egui::Context, generator: &mut EditorGeneratorRes)
             }
             if !generator.status.is_empty() {
                 ui.separator();
-                ui.colored_label(egui::Color32::from_rgb(230, 120, 60), &generator.status);
+                ui.colored_label(crate::theme::of(ui.ctx()).warning, &generator.status);
             }
         },
     );

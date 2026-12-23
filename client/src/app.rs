@@ -451,6 +451,8 @@ impl Plugin for ClientPlugin {
             .add_plugins(crate::app_screen::AppScreenPlugin)
             // La sesión del proyecto abierto: autoguardado por proyecto, volver, cierre.
             .add_plugins(crate::project_session::ProjectSessionPlugin)
+            // Preferencias, tema y ventana de ajustes, en las dos pantallas.
+            .add_plugins(crate::settings::SettingsPlugin)
             // La pantalla de proyectos: lista, nuevo, abrir, reanudar.
             .add_plugins(crate::projects_ui::ProjectsPlugin)
             .init_resource::<SelectionRes>()

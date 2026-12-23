@@ -4,15 +4,16 @@ Visor 3D interactivo de crease patterns rígidamente plegables (Bevy 0.18,
 `default-features = false`). Arquitectura y módulos: ver el doc-comment de
 [`src/lib.rs`](src/lib.rs).
 
-Desde la Fase 4.4 las funciones de IA y los presets son asistencia OPCIONAL:
-un panel de botones on-screen (esquina superior derecha) expone Generar (G),
-candidato anterior/siguiente (RePág/AvPág), domo/puente (1/2) y plegar/pausar
-(Espacio); la tecla `?` (o el botón "?") alterna un overlay con el mapa
-completo de atajos, incluidos los de cámara. Cada botón dispara EXACTAMENTE
-el mismo camino de código que su atajo (catálogo puro en `src/ui_panel.rs`,
-adaptador Bevy en `src/ui.rs`), y el botón Generar se deshabilita mientras
-hay una petición a `/infer` en vuelo — con el mismo predicado que bloquea la
-tecla `G`.
+La interfaz tiene tres pestañas (Árbol, Patrón 2D y Vista 3D), una barra de herramientas
+flotante a la izquierda del lienzo y las propiedades a la derecha. `Ctrl+,` abre los ajustes
+(tema, tamaño, carpeta de proyectos y agentes), `Ctrl+K` busca cualquier acción y `?` muestra
+los atajos. Cada botón dispara EXACTAMENTE el mismo camino de código que su atajo (catálogo
+puro en `src/ui_panel.rs`, adaptador Bevy en `src/ui.rs`). Los colores salen siempre del tema
+(`src/theme.rs`) y los iconos de `src/icons.rs`.
+
+Para revisar el diseño sin abrir la aplicación, `cargo test -p client --test screens --
+--ignored` deja capturas de cada pantalla en `target/screens/` (solo la interfaz: el papel y el
+3D los pinta la GPU).
 
 ## Build nativo (desarrollo/tests)
 

@@ -100,9 +100,6 @@ pub fn delete_lines(deleted: &DeleteReport) -> Vec<String> {
     }
 }
 
-const WARNING: egui::Color32 = egui::Color32::from_rgb(220, 170, 60);
-const ERROR: egui::Color32 = egui::Color32::from_rgb(220, 90, 80);
-
 fn project_count(n: usize) -> String {
     if n == 1 {
         "1 proyecto".to_string()
@@ -113,7 +110,7 @@ fn project_count(n: usize) -> String {
 
 fn lines(ui: &mut egui::Ui, report: &RelocateReport) {
     for line in report_lines(report) {
-        ui.colored_label(WARNING, line);
+        ui.colored_label(crate::theme::of(ui.ctx()).warning, line);
     }
 }
 
@@ -139,7 +136,7 @@ fn paint_done(ui: &mut egui::Ui, done: &Done, out: &mut Vec<FolderAction>) {
                 }
                 DeleteStage::Confirming => {
                     ui.colored_label(
-                        WARNING,
+                        crate::theme::of(ui.ctx()).warning,
                         format!(
                             "Se borrarán {} de «{}». Esto no se puede deshacer.",
                             project_count(report.copied.len()),
@@ -164,17 +161,20 @@ fn paint_done(ui: &mut egui::Ui, done: &Done, out: &mut Vec<FolderAction>) {
                         project_count(deleted.removed_projects.len())
                     ));
                     for line in delete_lines(deleted) {
-                        ui.colored_label(WARNING, line);
+                        ui.colored_label(crate::theme::of(ui.ctx()).warning, line);
                     }
                     for failure in &deleted.failed {
                         ui.colored_label(
-                            ERROR,
+                            crate::theme::of(ui.ctx()).error,
                             format!("No se pudo borrar «{}»: {}.", failure.what, failure.reason),
                         );
                     }
                 }
                 DeleteStage::Failed(why) => {
-                    ui.colored_label(ERROR, format!("No se pudo borrar la copia antigua: {why}."));
+                    ui.colored_label(
+                        crate::theme::of(ui.ctx()).error,
+                        format!("No se pudo borrar la copia antigua: {why}."),
+                    );
                 }
             }
         }
@@ -203,7 +203,7 @@ fn paint_state(ui: &mut egui::Ui, panel: &FolderSettingsRes, out: &mut Vec<Folde
         }
         FolderState::Picked { path, verdict: Err(why) } => {
             ui.label(format!("Carpeta elegida: «{}».", path.display()));
-            ui.colored_label(ERROR, why.to_string());
+            ui.colored_label(crate::theme::of(ui.ctx()).error, why.to_string());
         }
         FolderState::Picked { path, verdict: Ok(verdict) } => {
             ui.label(format!("Carpeta elegida: «{}».", path.display()));
@@ -211,7 +211,7 @@ fn paint_state(ui: &mut egui::Ui, panel: &FolderSettingsRes, out: &mut Vec<Folde
                 match warning {
                     PathWarning::NetworkDrive => {
                         ui.colored_label(
-                            WARNING,
+                            crate::theme::of(ui.ctx()).warning,
                             "Es una unidad de red: el aviso de «abierto en otra ventana» puede \
                              no ser fiable ahí.",
                         );
@@ -233,7 +233,7 @@ fn paint_state(ui: &mut egui::Ui, panel: &FolderSettingsRes, out: &mut Vec<Folde
         }
         FolderState::Done(done) => paint_done(ui, done, out),
         FolderState::Failed { message, report } => {
-            ui.colored_label(ERROR, message);
+            ui.colored_label(crate::theme::of(ui.ctx()).error, message);
             ui.label("Tu carpeta de proyectos no ha cambiado.");
             if let Some(report) = report {
                 lines(ui, report);

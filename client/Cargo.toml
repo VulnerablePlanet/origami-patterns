@@ -124,6 +124,9 @@ ehttp = { version = "0.7", default-features = false }
 # cobertura Unicode completa: la restricción ASCII de las etiquetas pasa a
 # ser solo compatibilidad histórica).
 bevy_egui = "0.39"
+# Iconos de la interfaz (Phosphor, MIT), como fuente de egui. La 0.11 es la que casa con
+# egui 0.33, el de `bevy_egui` 0.39. Solo el trazo normal: cada variante pesa medio mega.
+egui-phosphor = "0.11"
 
 # Bevy con features MÍNIMAS para acortar la compilación: ventana + render 3D
 # (PBR) + gizmos + UI con texto (4.4). Sin audio, sin glTF, sin animación.

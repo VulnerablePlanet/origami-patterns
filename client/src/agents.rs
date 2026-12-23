@@ -1,10 +1,10 @@
 //! AGENTES externos (ADR-0017): encender, apagar y recordar el servidor MCP del editor.
 //!
 //! Solo escritorio: un navegador no puede escuchar en un puerto. Está APAGADO hasta que el
-//! usuario lo enciende en «Agentes», y el token se crea en ese momento.
+//! usuario lo enciende en Ajustes, «Agentes», y el token se crea en ese momento.
 //!
 //! - [`bridge`]: atiende las peticiones en el hilo de la ventana.
-//! - [`window`]: la ventana «Agentes», con las órdenes de conexión listas para copiar.
+//! - [`window`]: el apartado de los ajustes, con las órdenes de conexión listas para copiar.
 
 pub mod bridge;
 pub mod window;
@@ -14,7 +14,6 @@ use std::sync::Mutex;
 
 use bevy::prelude::*;
 use bevy::winit::{EventLoopProxyWrapper, WinitUserEvent};
-use bevy_egui::EguiPrimaryContextPass;
 use mcp_server::{Config, Jobs, McpServer};
 
 use crate::app_screen::ScreenSet;
@@ -200,7 +199,7 @@ impl Plugin for AgentsPlugin {
     fn build(&self, app: &mut App) {
         app.insert_resource(AgentsRes::load(self.config_dir.clone()))
             .init_resource::<bridge::SimulationRequestRes>()
-            .init_resource::<crate::ui::AgentsWindowRes>()
+            .init_resource::<crate::ui::AgentsStatusRes>()
             .add_systems(Startup, start_if_enabled)
             // En CUALQUIER pantalla: en la lista de proyectos se contesta que no hay ninguno
             // abierto en vez de dejar esperando. Antes del editor, para que lo que pida un agente
@@ -211,13 +210,7 @@ impl Plugin for AgentsPlugin {
                     .after(crate::project_store::poll_store_replies)
                     .before(ScreenSet::Editor),
             )
-            .add_systems(
-                EguiPrimaryContextPass,
-                window::agents_window
-                    .after(crate::ui::workspace_ui)
-                    .before(crate::ui::publish_hover)
-                    .in_set(ScreenSet::Editor),
-            );
+            .add_systems(Update, window::publish_running);
     }
 }
 

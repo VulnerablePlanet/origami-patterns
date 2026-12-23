@@ -110,7 +110,8 @@ trunk serve      # http://127.0.0.1:8081
 **Controles principales:** orbitar con arrastre; `Espacio` pliega/despliega;
 la rueda del ratón pliega paso a paso (`Ctrl`+rueda hace zoom); `1`/`2`
 seleccionan domo/puente; `G` pide candidatos a la IA; `?` (tecla o botón)
-abre el overlay con el mapa completo de atajos. Hay también un panel de botones
+abre el overlay con el mapa completo de atajos, y `Ctrl+,` los ajustes (tema, tamaño, carpeta
+de proyectos y agentes). Hay también un panel de botones
 on-screen para todo lo anterior. El mapa de teclas completo está en
 [`client/README.md`](client/README.md).
 
@@ -253,7 +254,7 @@ solo documentadas en el ADR-0014.
 El editor de escritorio puede ser un **servidor MCP** local: la herramienta que ya uses lee y
 edita el proyecto abierto, y ves cada cambio en el lienzo (ADR-0017).
 
-1. Abre un proyecto y pulsa **«Agentes»** en la barra. Marca «Permitir agentes en este equipo»
+1. Abre un proyecto y ve a **Ajustes, «Agentes»** (el icono del robot en la barra). Marca «Permitir agentes en este equipo»
    (viene apagado).
 2. Pulsa «Copiar» junto a tu herramienta y pega el texto donde indica. Solo hace falta una vez.
 3. Pídele, por ejemplo: «diseña un ciervo con cuernos», «dibuja un Miura de 3×3 y compruébalo» o

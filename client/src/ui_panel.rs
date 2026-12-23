@@ -93,6 +93,8 @@ pub enum UiAction {
     Undo,
     /// Rehacer (`Ctrl+Y` o `Ctrl+Shift+Z`).
     Redo,
+    /// Abrir los ajustes de la aplicación (`Ctrl+,`).
+    OpenSettings,
     /// Mostrar/ocultar el overlay de ayuda (tecla `?`).
     ToggleHelp,
 }
@@ -100,7 +102,7 @@ pub enum UiAction {
 impl UiAction {
     /// Todas las variantes, para poder verificar cobertura del panel en tests
     /// (Rust no genera esta lista sola sin derives externos).
-    pub const ALL: [UiAction; 22] = [
+    pub const ALL: [UiAction; 23] = [
         UiAction::Generate,
         UiAction::CandidatePrev,
         UiAction::CandidateNext,
@@ -122,6 +124,7 @@ impl UiAction {
         UiAction::EditCurrentPattern,
         UiAction::Undo,
         UiAction::Redo,
+        UiAction::OpenSettings,
         UiAction::ToggleHelp,
     ];
 }
@@ -136,6 +139,13 @@ pub struct ButtonSpec {
     pub label: &'static str,
     pub action: UiAction,
     pub surface: Surface,
+}
+
+impl ButtonSpec {
+    /// La etiqueta sin su atajo.
+    pub fn name(&self) -> &'static str {
+        self.label.rsplit_once(" (").map_or(self.label, |(name, _)| name)
+    }
 }
 
 /// Superficie primaria de una acción (7.3): dónde vive su control «a la mano».
@@ -155,15 +165,13 @@ pub enum Surface {
     EditorPanel,
 }
 
-/// Catálogo de acciones (7.3, antes `PANEL_BUTTONS`). Etiquetas en ASCII puro a
-/// propósito: la fuente embebida de Bevy (`default_font`, subset de Fira Mono)
-/// no cubre flechas (◀/▶) ni acentos, y un glifo ausente se pinta como hueco.
-/// El orden es el de pintado dentro de cada superficie.
+/// Catálogo de acciones (7.3, antes `PANEL_BUTTONS`). El icono de cada una está en
+/// `icons::of`. El orden es el de pintado dentro de cada superficie.
 pub const ACTION_CATALOG: &[ButtonSpec] = &[
     // Las PESTAÑAS primero, en el orden del trabajo: forma, pliegues, plegado.
-    ButtonSpec { label: "Arbol (T)", action: UiAction::StageTree, surface: Surface::Toolbar },
+    ButtonSpec { label: "Árbol (T)", action: UiAction::StageTree, surface: Surface::Toolbar },
     ButtonSpec {
-        label: "Patron 2D (P)",
+        label: "Patrón 2D (P)",
         action: UiAction::StagePattern,
         surface: Surface::Toolbar,
     },
@@ -182,7 +190,7 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
     ButtonSpec { label: "Axiomas (A)", action: UiAction::ToolAxiom, surface: Surface::EditorPanel },
     ButtonSpec { label: "Mano (H)", action: UiAction::ToolHand, surface: Surface::EditorPanel },
     ButtonSpec {
-        label: "Generar patron (Shift+T)",
+        label: "Generar patrón (Shift+T)",
         action: UiAction::DesignFromTree,
         surface: Surface::EditorPanel,
     },
@@ -192,48 +200,57 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
         surface: Surface::Toolbar,
     },
     ButtonSpec {
-        label: "Plegar fisica (F6)",
+        label: "Plegar por física (F6)",
         action: UiAction::FoldPhysics,
         surface: Surface::Toolbar,
     },
     // Solo se pinta mientras se calcula (ver `ui::toolbar_entry`); en el palette siempre está y,
     // sin cálculo, no hace nada.
     ButtonSpec {
-        label: "Cancelar calculo (Esc)",
+        label: "Cancelar el cálculo (Esc)",
         action: UiAction::CancelBuild,
         surface: Surface::Toolbar,
     },
     ButtonSpec {
-        label: "Editar patron (Ctrl+E)",
+        label: "Editar este patrón (Ctrl+E)",
         action: UiAction::EditCurrentPattern,
         surface: Surface::Toolbar,
     },
     ButtonSpec {
-        label: "Plegar/Pausar (Espacio)",
+        label: "Plegar o pausar (Espacio)",
         action: UiAction::ToggleFoldPlayback,
         surface: Surface::Toolbar,
     },
     ButtonSpec {
-        label: "Reiniciar fisica (F5)",
+        label: "Reiniciar la física (F5)",
         action: UiAction::SimulatePhysics,
+        surface: Surface::Toolbar,
+    },
+    ButtonSpec {
+        label: "Ajustes (Ctrl+,)",
+        action: UiAction::OpenSettings,
         surface: Surface::Toolbar,
     },
     // Menú IA: la generación y los presets ceden espacio de pantalla al papel.
     ButtonSpec { label: "Generar (G)", action: UiAction::Generate, surface: Surface::Ia },
     ButtonSpec {
-        label: "< Candidato (RePag)",
+        label: "Candidato anterior (RePág)",
         action: UiAction::CandidatePrev,
         surface: Surface::Ia,
     },
     ButtonSpec {
-        label: "Candidato > (AvPag)",
+        label: "Candidato siguiente (AvPág)",
         action: UiAction::CandidateNext,
         surface: Surface::Ia,
     },
     ButtonSpec { label: "Domo (1)", action: UiAction::LoadDome, surface: Surface::Ia },
     ButtonSpec { label: "Puente (2)", action: UiAction::LoadBridge, surface: Surface::Ia },
     // Menú Ayuda.
-    ButtonSpec { label: "? Ayuda (?)", action: UiAction::ToggleHelp, surface: Surface::Ayuda },
+    ButtonSpec {
+        label: "Atajos de teclado (?)",
+        action: UiAction::ToggleHelp,
+        surface: Surface::Ayuda,
+    },
 ];
 
 /// La IA (generar candidatos con el VAE del `ai-service`, ciclarlos y las formas
@@ -285,11 +302,26 @@ pub fn palette_matches(query: &str) -> Vec<&'static ButtonSpec> {
 
 /// [`palette_matches`] con la disponibilidad de IA explícita (pura).
 pub fn palette_matches_with(query: &str, ai: bool) -> Vec<&'static ButtonSpec> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = plain(query.trim());
     ACTION_CATALOG
         .iter()
         .filter(|spec| visible_with(spec, ai))
-        .filter(|spec| q.is_empty() || spec.label.to_ascii_lowercase().contains(&q))
+        .filter(|spec| q.is_empty() || plain(spec.label).contains(&q))
+        .collect()
+}
+
+/// En minúsculas y sin acentos: «arbol» encuentra «Árbol».
+fn plain(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'á' => 'a',
+            'é' => 'e',
+            'í' => 'i',
+            'ó' => 'o',
+            'ú' | 'ü' => 'u',
+            c => c,
+        })
         .collect()
 }
 
@@ -354,6 +386,7 @@ pub const HELP: &[HelpRow] = &[
         "Bordes",
         "Arrastra desde la banda de regla para crear una GUÍA (soltarla fuera del papel la elimina)",
     ),
+    HelpRow::Key("Ctrl+,", "Ajustes: tema, tamaño, proyectos y agentes"),
     HelpRow::Key("Ctrl+K", "Paleta de comandos (todas las acciones, filtrables)"),
     HelpRow::Key("Ctrl+Z / Y", "Deshacer / rehacer el dibujo"),
     HelpRow::Key("Rueda", "Zoom al cursor"),
@@ -408,11 +441,11 @@ pub const HELP: &[HelpRow] = &[
     HelpRow::Section("Fase árbol"),
     HelpRow::Key(
         "D · arrastrar",
-        "Desde un nodo saca una punta (soltar sobre otro nodo los une). Alt: sin ajuste",
+        "Traza una línea desde donde pulses: un nodo, un hueso o en vacío. Alt: sin ajuste",
     ),
     HelpRow::Key(
         "D · clic",
-        "En vacío: punta desde el nodo elegido. Sobre un hueso: añade una articulación",
+        "Un clic pone el principio y otro el final. Dos en el mismo sitio de un hueso: articulación",
     ),
     HelpRow::Key("S · arrastrar", "Mueve un nodo o una rama. En vacío: rectángulo de selección"),
     HelpRow::Key("Doble clic", "Elige la rama entera. Con Shift y clic se eligen varios nodos"),
@@ -592,17 +625,16 @@ mod tests {
     }
 
     /// GARANTIZA: toda etiqueta anuncia su atajo entre paréntesis (el atajo es
-    /// descubrible desde el propio botón) y es ASCII puro (la fuente embebida
-    /// `default_font` no cubre flechas y un glifo ausente se pinta como hueco).
+    /// descubrible desde el propio botón) y que su nombre se queda sin él.
     #[test]
-    fn labels_announce_shortcut_and_are_ascii() {
+    fn labels_announce_their_shortcut() {
         for spec in ACTION_CATALOG {
             assert!(
                 spec.label.contains('(') && spec.label.ends_with(')'),
                 "la etiqueta {:?} debe anunciar su atajo entre paréntesis",
                 spec.label
             );
-            assert!(spec.label.is_ascii(), "etiqueta no ASCII: {:?}", spec.label);
+            assert!(!spec.name().contains('('), "{:?}", spec.name());
         }
     }
 
@@ -632,6 +664,7 @@ mod tests {
         let sim = palette_matches("SIMULAR");
         assert_eq!(sim.len(), 1);
         assert_eq!(sim[0].action, UiAction::BuildFromSketch);
+        assert_eq!(palette_matches("arbol")[0].action, UiAction::StageTree, "sin acento también");
         assert!(palette_matches("xyzzy").is_empty());
         let candidato = palette_matches_with("candidato", true);
         assert_eq!(candidato.len(), 2, "anterior y siguiente");

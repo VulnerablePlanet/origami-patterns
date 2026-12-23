@@ -1,0 +1,230 @@
+//! Capturas de la interfaz sin ventana ni GPU: monta el `ClientPlugin` real, deja que egui
+//! pinte cada pantalla y rasteriza sus mallas a PNG.
+//!
+//! No comprueba nada por sí solo (hay que MIRAR las imágenes), así que va con `#[ignore]`:
+//! `cargo test -p client --test screens -- --ignored`, y quedan en `target/screens/`.
+//! Lo que pinta Bevy (el papel, los pliegues y la figura 3D) no sale: solo la interfaz.
+#![cfg(not(target_arch = "wasm32"))]
+
+use bevy::gizmos::AppGizmoBuilder;
+use bevy::prelude::*;
+use bevy_egui::{egui, EguiInput, EguiPostUpdateSet, EguiPreUpdateSet, EguiRenderOutput};
+use client::settings::{PreferencesRes, Section, SettingsRes};
+use client::theme::{self, ThemeId};
+use client::ui::UiActionMsg;
+use client::ui_panel::UiAction;
+use editor_core::tree_templates::TreeTemplate;
+use std::collections::HashMap;
+
+const SIZE: egui::Vec2 = egui::vec2(1360.0, 820.0);
+
+/// Lo que egui ha mandado a la GPU: texturas vivas y mallas del último fotograma.
+#[derive(Resource, Default)]
+struct Captured {
+    textures: HashMap<egui::TextureId, ([usize; 2], Vec<egui::Color32>)>,
+    jobs: Vec<egui::ClippedPrimitive>,
+}
+
+/// Dónde está el puntero simulado.
+#[derive(Resource, Default)]
+struct Pointer(Option<egui::Pos2>);
+
+fn feed(
+    mut inputs: Query<&mut EguiInput>,
+    pointer: Res<Pointer>,
+    mut frame: Local<f64>,
+    mut last: Local<Option<egui::Pos2>>,
+) {
+    *frame += 1.0;
+    for mut input in &mut inputs {
+        input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SIZE));
+        // Sin prisa: que las animaciones y los avisos emergentes lleguen a su estado final.
+        input.time = Some(*frame * 0.25);
+        if let Some(p) = pointer.0.filter(|_| *last != pointer.0) {
+            input.events.push(egui::Event::PointerMoved(p));
+        }
+    }
+    *last = pointer.0;
+}
+
+fn capture(outputs: Query<&EguiRenderOutput>, mut out: ResMut<Captured>) {
+    for output in &outputs {
+        for (id, delta) in &output.textures_delta.set {
+            let egui::ImageData::Color(image) = &delta.image;
+            let [w, h] = image.size;
+            match delta.pos {
+                None => {
+                    out.textures.insert(*id, (image.size, image.pixels.clone()));
+                }
+                Some([x, y]) => {
+                    let (size, pixels) = out.textures.get_mut(id).expect("textura entera antes");
+                    for row in 0..h {
+                        let at = (y + row) * size[0] + x;
+                        pixels[at..at + w].copy_from_slice(&image.pixels[row * w..(row + 1) * w]);
+                    }
+                }
+            }
+        }
+        out.jobs = output.paint_jobs.clone();
+    }
+}
+
+fn app() -> App {
+    let mut app = App::new();
+    app.add_plugins((
+        MinimalPlugins,
+        AssetPlugin::default(),
+        bevy::window::WindowPlugin::default(),
+        bevy::input::InputPlugin,
+    ));
+    app.init_resource::<bevy::gizmos::config::GizmoConfigStore>();
+    app.init_gizmo_group::<bevy::gizmos::config::DefaultGizmoConfigGroup>();
+    app.init_asset::<Shader>()
+        .init_asset::<Mesh>()
+        .init_asset::<StandardMaterial>()
+        .init_asset::<Image>()
+        .init_asset::<bevy::gizmos::GizmoAsset>();
+    app.add_plugins(client::app::ClientPlugin)
+        .add_plugins(client::agents::AgentsPlugin::with_config_dir(None))
+        .init_resource::<Captured>()
+        .init_resource::<Pointer>()
+        .add_systems(
+            PreUpdate,
+            feed.after(EguiPreUpdateSet::ProcessInput).before(EguiPreUpdateSet::BeginPass),
+        )
+        .add_systems(
+            PostUpdate,
+            capture
+                .after(EguiPostUpdateSet::ProcessOutput)
+                .before(EguiPostUpdateSet::PostProcessOutput),
+        );
+    app.finish();
+    app.cleanup();
+    app
+}
+
+/// Pinta los triángulos con su textura y mezcla premultiplicada, como la GPU.
+fn rasterize(captured: &Captured, back: egui::Color32) -> Vec<u8> {
+    let (w, h) = (SIZE.x as usize, SIZE.y as usize);
+    let mut pixels = vec![[back.r() as f32, back.g() as f32, back.b() as f32]; w * h];
+    for job in &captured.jobs {
+        let egui::epaint::Primitive::Mesh(mesh) = &job.primitive else { continue };
+        let Some((size, texels)) = captured.textures.get(&mesh.texture_id) else { continue };
+        let clip = job.clip_rect;
+        for tri in mesh.indices.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|k| mesh.vertices[tri[k] as usize]);
+            let area =
+                (b.pos - a.pos).x * (c.pos - a.pos).y - (b.pos - a.pos).y * (c.pos - a.pos).x;
+            if area.abs() < 1e-6 {
+                continue;
+            }
+            let low = a.pos.min(b.pos).min(c.pos).max(clip.min);
+            let high = a.pos.max(b.pos).max(c.pos).min(clip.max);
+            for y in low.y.max(0.0) as usize..(high.y.ceil().max(0.0) as usize).min(h) {
+                for x in low.x.max(0.0) as usize..(high.x.ceil().max(0.0) as usize).min(w) {
+                    let p = egui::pos2(x as f32 + 0.5, y as f32 + 0.5);
+                    if !clip.contains(p) {
+                        continue;
+                    }
+                    let edge = |u: egui::Pos2, v: egui::Pos2| {
+                        ((v - u).x * (p - u).y - (v - u).y * (p - u).x) / area
+                    };
+                    let k = [edge(b.pos, c.pos), edge(c.pos, a.pos), edge(a.pos, b.pos)];
+                    if k.iter().any(|&k| k < 0.0) {
+                        continue;
+                    }
+                    let mix = |f: &dyn Fn(&egui::epaint::Vertex) -> f32| {
+                        f(&a) * k[0] + f(&b) * k[1] + f(&c) * k[2]
+                    };
+                    let u = (mix(&|v| v.uv.x) * size[0] as f32) as usize;
+                    let v = (mix(&|v| v.uv.y) * size[1] as f32) as usize;
+                    let texel =
+                        texels[v.min(size[1] - 1) * size[0] + u.min(size[0] - 1)].to_array();
+                    let channel =
+                        |i: usize| mix(&|v| v.color.to_array()[i] as f32) * texel[i] as f32 / 255.0;
+                    let alpha = channel(3) / 255.0;
+                    let pixel = &mut pixels[y * w + x];
+                    for (i, value) in pixel.iter_mut().enumerate() {
+                        *value = channel(i) + *value * (1.0 - alpha);
+                    }
+                }
+            }
+        }
+    }
+    pixels.iter().flatten().map(|v| v.round().clamp(0.0, 255.0) as u8).collect()
+}
+
+fn shoot(app: &mut App, name: &str) {
+    for _ in 0..12 {
+        app.update();
+    }
+    let back = app.world().resource::<PreferencesRes>().values.theme.palette().canvas;
+    let captured = app.world().resource::<Captured>();
+    assert!(!captured.jobs.is_empty(), "{name}: egui no pintó nada");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/screens");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = std::fs::File::create(dir.join(format!("{name}.png"))).unwrap();
+    let mut encoder = png::Encoder::new(file, SIZE.x as u32, SIZE.y as u32);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.write_header().unwrap().write_image_data(&rasterize(captured, back)).unwrap();
+}
+
+fn act(app: &mut App, action: UiAction) {
+    app.world_mut().write_message(UiActionMsg(action));
+    for _ in 0..3 {
+        app.update();
+    }
+}
+
+fn tree(app: &mut App) {
+    act(app, UiAction::StageTree);
+    let sketch = TreeTemplate::ALL.last().unwrap().build();
+    app.world_mut().resource_mut::<client::editor_ui::EditorDocumentRes>().0.set_tree(sketch);
+}
+
+fn theme(app: &mut App, id: ThemeId) {
+    app.world_mut().resource_mut::<PreferencesRes>().values.theme = id;
+    assert_eq!(theme::ThemeId::from_key(id.key()), Some(id));
+}
+
+#[test]
+#[ignore = "saca capturas para mirarlas, no comprueba nada"]
+fn tree_screens() {
+    let mut app = app();
+    act(&mut app, UiAction::StageTree);
+    shoot(&mut app, "arbol-inicio");
+    tree(&mut app);
+    shoot(&mut app, "arbol");
+    app.world_mut().resource_mut::<Pointer>().0 = Some(egui::pos2(33.0, 118.0));
+    shoot(&mut app, "arbol-tooltip");
+    theme(&mut app, ThemeId::Paper);
+    shoot(&mut app, "arbol-papel");
+}
+
+#[test]
+#[ignore = "saca capturas para mirarlas, no comprueba nada"]
+fn pattern_and_fold_screens() {
+    let mut app = app();
+    act(&mut app, UiAction::StagePattern);
+    shoot(&mut app, "patron");
+    theme(&mut app, ThemeId::Light);
+    shoot(&mut app, "patron-claro");
+    theme(&mut app, ThemeId::Graphite);
+    act(&mut app, UiAction::ToggleEditor);
+    shoot(&mut app, "plegado");
+}
+
+#[test]
+#[ignore = "saca capturas para mirarlas, no comprueba nada"]
+fn settings_screens() {
+    let mut app = app();
+    for (section, name) in [
+        (Section::Appearance, "ajustes-apariencia"),
+        (Section::Editor, "ajustes-editor"),
+        (Section::Agents, "ajustes-agentes"),
+        (Section::Shortcuts, "ajustes-atajos"),
+    ] {
+        app.world_mut().resource_mut::<SettingsRes>().open_at(section);
+        shoot(&mut app, name);
+    }
+}

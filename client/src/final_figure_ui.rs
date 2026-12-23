@@ -123,11 +123,11 @@ pub fn visible_marks(figure: &FinalFigureRes, visible: bool) -> Option<(Tone, &[
     marks(figure)
 }
 
-fn tone_color(tone: Tone) -> egui::Color32 {
+fn tone_color(tone: Tone, p: &crate::theme::Palette) -> egui::Color32 {
     match tone {
-        Tone::Error => egui::Color32::from_rgb(235, 90, 80),
-        Tone::Warning => egui::Color32::from_rgb(255, 166, 26),
-        Tone::Info => egui::Color32::from_gray(190),
+        Tone::Error => p.error,
+        Tone::Warning => p.warning,
+        Tone::Info => p.text,
     }
 }
 
@@ -176,7 +176,8 @@ pub fn refinement_cost_notice(skipped_for_cost: bool, drives: bool) -> Option<&'
     (skipped_for_cost && !drives).then_some(REFINEMENT_COST_NOTICE)
 }
 
-/// El panel «Plegado», anclado arriba a la izquierda de la vista 3D.
+/// El panel «Plegado», arriba a la derecha de la vista 3D: donde el resto de pestañas tienen
+/// sus propiedades.
 #[allow(clippy::too_many_arguments)]
 pub fn fold_panel(
     mut contexts: EguiContexts,
@@ -208,8 +209,8 @@ pub fn fold_panel(
     // cambió: así el recurso no se marca como modificado cada fotograma.
     let cancelled = figure.cancelled_hash.is_some() && figure.cancelled_hash == figure.current_hash;
     let mut mark_penetration = figure.mark_penetration;
-    egui::Window::new("Plegado")
-        .anchor(egui::Align2::LEFT_TOP, [8.0, 44.0])
+    egui::Window::new(egui::RichText::new("Plegado").text_style(egui::TextStyle::Body).strong())
+        .anchor(egui::Align2::RIGHT_TOP, [-12.0, 52.0])
         .resizable(false)
         .default_width(280.0)
         .show(ctx, |ui| {
@@ -363,7 +364,7 @@ fn swatch(ui: &mut egui::Ui, [r, g, b]: [u8; 3]) {
     ui.painter().rect_stroke(
         rect,
         2.0,
-        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(90)),
+        egui::Stroke::new(1.0_f32, crate::theme::of(ui.ctx()).line),
         egui::StrokeKind::Inside,
     );
 }
@@ -470,7 +471,7 @@ fn appearance_section(
         let mode = appearance.mode;
         ui.label(mode.explanation());
         if let Some(reason) = RenderAppearance::unavailable_reason(mode, support) {
-            ui.colored_label(egui::Color32::from_rgb(255, 166, 26), reason);
+            ui.colored_label(crate::theme::of(ui.ctx()).warning, reason);
         }
         let kind = match mode.kind() {
             ModeKind::Physical => "Refleja la geometría del papel.",
@@ -598,7 +599,7 @@ fn pattern_error_ui(
         return notice_ui(ui, title, tone, &failure.summary, &failure.items, true);
     }
     ui.colored_label(
-        tone_color(Tone::Warning),
+        tone_color(Tone::Warning, crate::theme::of(ui.ctx())),
         egui::RichText::new(NEEDS_ASSIGNMENT_TITLE).strong(),
     );
     ui.label(NEEDS_ASSIGNMENT);
@@ -668,7 +669,10 @@ fn notice_ui(
     items: &[FailureItem],
     view_button: bool,
 ) -> Option<PanelAction> {
-    ui.colored_label(tone_color(tone), egui::RichText::new(title).strong());
+    ui.colored_label(
+        tone_color(tone, crate::theme::of(ui.ctx())),
+        egui::RichText::new(title).strong(),
+    );
     // La frase llana se ve; el detalle técnico (si lo hay) solo al pasar el ratón.
     let (plain, detail) = crate::final_figure::split_detail(summary);
     let label = ui.label(plain);

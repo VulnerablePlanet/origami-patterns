@@ -18,7 +18,7 @@ El servidor MUST estar apagado por defecto y con un archivo de ajustes ausente o
 #### Scenario: puerto ocupado
 - GIVEN otra ventana del editor con el servidor encendido
 - WHEN se enciende en la segunda
-- THEN la ventana «Agentes» dice qué puerto está ocupado y la aplicación sigue funcionando
+- THEN el apartado «Agentes» de los ajustes dice qué puerto está ocupado y la aplicación sigue funcionando
 
 ### Requirement: solo entra quien trae el token
 
@@ -77,6 +77,6 @@ Cada escritura MUST ser una entrada de deshacer. En solo lectura MUST poderse le
 El cálculo MUST ocurrir fuera del hilo de la ventana, con plazo y como mucho dos a la vez. Las lecturas MUST ir paginadas. [P]
 
 #### Scenario: conexión real
-- GIVEN Claude Code, Codex o Antigravity configurados con el texto de la ventana «Agentes»
+- GIVEN Claude Code, Codex o Antigravity configurados con el texto del apartado «Agentes» de los ajustes
 - WHEN se les pide dibujar un pliegue
 - THEN aparece en el lienzo al momento [M]

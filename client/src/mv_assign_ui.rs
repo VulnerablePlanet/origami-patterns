@@ -1209,7 +1209,7 @@ pub fn mv_assign_panel(
 ) -> Option<(f64, f64)> {
     let selected = selected_ids.len();
     let mut focus = None;
-    let title = ui.label("Montes y valles");
+    let title = ui.strong(crate::icons::with_text(crate::icons::MOUNTAIN, "Montes y valles"));
     if mv.scroll_to_section {
         title.scroll_to_me(Some(egui::Align::TOP));
         mv.scroll_to_section = false;
@@ -1218,7 +1218,7 @@ pub fn mv_assign_panel(
     let unassigned = mv.looks_unassigned(hash) == Some(true);
     if unassigned {
         ui.colored_label(
-            egui::Color32::from_rgb(255, 166, 26),
+            crate::theme::of(ui.ctx()).warning,
             "Este patrón no trae montes y valles (sus colores no lo son): calcúlalos para que \
              pliegue.",
         );
@@ -1270,7 +1270,7 @@ pub fn mv_assign_panel(
             if *h == hash =>
         {
             ui.strong(kind.title());
-            ui.colored_label(egui::Color32::from_rgb(235, 90, 80), summary);
+            ui.colored_label(crate::theme::of(ui.ctx()).error, summary);
             egui::ScrollArea::vertical().id_salt("mv_assign_items").max_height(160.0).show(
                 ui,
                 |ui| {

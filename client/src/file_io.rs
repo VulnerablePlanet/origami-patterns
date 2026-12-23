@@ -1550,7 +1550,7 @@ pub fn file_windows(
                 );
             });
             if let Some(e) = &paste.error {
-                ui.colored_label(egui::Color32::from_rgb(230, 90, 80), e);
+                ui.colored_label(crate::theme::of(ui.ctx()).error, e);
             }
             if ui.button("Cargar").clicked() {
                 match import_bytes_con_nombre(paste.text.as_bytes(), paste.kind, None) {

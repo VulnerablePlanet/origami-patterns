@@ -26,6 +26,7 @@ impl Bench {
             modifiers: egui::Modifiers::default(),
             time: 0.0,
         };
+        bench.ctx.set_fonts(crate::theme::fonts());
         bench.frame(vec![]);
         bench.frame(vec![]);
         bench
@@ -133,7 +134,7 @@ fn an_empty_project_offers_figures_to_start_from() {
     for template in TreeTemplate::ALL {
         assert!(seen.contains(&template.label()), "falta {}", template.label());
     }
-    assert!(seen.iter().any(|t| t == "Dibujar desde cero"));
+    assert!(seen.iter().any(|t| t.contains("Dibujar desde cero")));
 }
 
 #[test]
@@ -146,16 +147,70 @@ fn dragging_from_a_node_grows_a_bone_of_whole_length() {
 }
 
 #[test]
-fn clicking_chains_bones_and_clicking_a_bone_adds_a_joint() {
+fn every_line_starts_where_you_press() {
     let mut bench = started();
     bench.click(0.0, 0.0);
     bench.click(2.0, 0.0);
-    bench.click(2.0, 3.0);
-    assert!(bench.has(2.0, 0.0) && bench.has(2.0, 3.0), "{:?}", bench.sketch.nodes());
+    // La siguiente no sigue desde (2, 0): empieza en otro sitio, en vacío.
+    bench.click(4.0, 2.0);
+    assert_eq!(bench.sketch.edges().len(), 1, "un clic solo pone el arranque");
+    bench.click(4.0, -2.0);
+    assert_eq!((bench.sketch.nodes().len(), bench.sketch.edges().len()), (4, 2));
+    assert!(!bench.sketch.status().is_ready(), "son dos trozos");
+    // Y también arrastrando, de un hueso a un nodo: pone la articulación y los une.
+    bench.drag((4.0, 0.1), (2.0, 0.0));
+    assert!(bench.has(4.0, 0.0), "{:?}", bench.sketch.nodes());
+    assert!(bench.sketch.status().is_ready(), "{:?}", bench.sketch.status());
+}
+
+#[test]
+fn two_clicks_on_a_bone_add_only_a_joint() {
+    let mut bench = started();
+    bench.drag((0.0, 0.0), (0.0, 3.0));
+    bench.click(0.0, 1.1);
+    bench.click(0.0, 1.1);
+    assert!(bench.has(0.0, 1.0), "cae en medida exacta: {:?}", bench.sketch.nodes());
     assert_eq!(bench.sketch.edges().len(), 2);
-    bench.click(2.0, 1.1);
-    assert!(bench.has(2.0, 1.0), "la articulación cae en medida exacta");
-    assert_eq!(bench.sketch.edges().len(), 3);
+}
+
+#[test]
+fn escape_or_another_tool_forgets_a_half_drawn_line() {
+    for forget in
+        [(|b: &mut Bench| b.key(egui::Key::Escape, Default::default())) as fn(&mut Bench), |b| {
+            b.tool = EditorTool::Select;
+            b.frame(vec![]);
+            b.tool = EditorTool::Draw;
+        }]
+    {
+        let mut bench = started();
+        bench.click(2.0, 2.0);
+        assert!(bench.state.line_from.is_some());
+        forget(&mut bench);
+        assert_eq!(bench.state.line_from, None);
+        assert_eq!(bench.sketch.nodes().len(), 1);
+    }
+}
+
+#[test]
+fn starting_from_scratch_gives_an_empty_canvas_to_draw_anywhere() {
+    let mut bench = Bench::new(TreeSketch::new());
+    apply_command(TreeCommand::StartEmpty, &mut bench.sketch, &mut bench.state);
+    bench.frame(vec![]);
+    bench.drag((1.0, 1.0), (1.0, 4.0));
+    assert!(bench.has(1.0, 1.0) && bench.has(1.0, 4.0), "{:?}", bench.sketch.nodes());
+    apply_command(TreeCommand::Clear, &mut bench.sketch, &mut bench.state);
+    let seen = texts(&bench.frame(vec![]));
+    assert!(seen.iter().any(|t| t.contains("Dibujar desde cero")), "vuelven las figuras");
+}
+
+#[test]
+fn the_floating_bar_changes_tool_without_touching_the_canvas() {
+    let mut bench = started();
+    let corner = bench.ctx.available_rect().left_top();
+    // El primer botón de la barra: Seleccionar.
+    bench.click_at(corner + egui::vec2(33.0, 33.0));
+    assert_eq!(bench.tool, EditorTool::Select);
+    assert_eq!(bench.state.line_from, None, "el clic no llega al lienzo");
 }
 
 #[test]
@@ -260,6 +315,41 @@ fn undoing_from_outside_drops_a_selection_that_no_longer_exists() {
     assert!(state.selected.is_empty());
 }
 
+/// Con los ajustes abiertos, Supr no llega al árbol; al cerrarlos, sí.
+#[test]
+fn a_modal_window_keeps_the_keyboard_to_itself() {
+    let mut bench = started();
+    bench.drag((0.0, 0.0), (0.0, 3.0));
+    let node = bench.sketch.node_at(Point2::new(0.0, 3.0));
+    bench.state.selected = vec![node];
+    let with_modal = |bench: &mut Bench, events: Vec<egui::Event>| {
+        let ctx = bench.ctx.clone();
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, SCREEN)),
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            show(ctx, &mut bench.sketch, &mut bench.state, &mut bench.tool, true);
+            egui::Modal::new(egui::Id::new("m")).show(ctx, |ui| ui.label("ajustes"));
+        });
+    };
+    let delete = egui::Event::Key {
+        key: egui::Key::Delete,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::default(),
+    };
+    with_modal(&mut bench, vec![]);
+    with_modal(&mut bench, vec![delete.clone()]);
+    assert_eq!(bench.sketch.nodes().len(), 2);
+    bench.frame(vec![]);
+    bench.frame(vec![]);
+    bench.frame(vec![delete]);
+    assert_eq!(bench.sketch.nodes().len(), 1);
+}
+
 /// La sesión que usan los sistemas: recursos de verdad, sin ventana.
 fn world_with_tree(sketch: TreeSketch) -> World {
     use crate::editor_ui::*;
@@ -279,6 +369,7 @@ fn world_with_tree(sketch: TreeSketch) -> World {
     world.init_resource::<EditorGestureRes>();
     world.init_resource::<crate::tree_design::TreeDesignRes>();
     world.init_resource::<EditorTreeRes>();
+    world.init_resource::<PreferencesRes>();
     world.init_resource::<EditorSelectGestureRes>();
     world.init_resource::<ButtonInput<KeyCode>>();
     world.init_resource::<crate::app::GestureRes>();

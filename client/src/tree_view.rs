@@ -22,6 +22,10 @@ use crate::editor_ui::{
     EditorDocumentRes, EditorFeedbackRes, EditorHistoryRes, EditorStageRes, EditorTool,
     EditorToolRes,
 };
+use crate::icons;
+use crate::settings::PreferencesRes;
+use crate::theme::{self, Palette};
+use crate::tool_palette::{self, entry, Entry, Look};
 use crate::ui::UiActionMsg;
 use crate::ui_panel::UiAction;
 
@@ -33,18 +37,6 @@ const BONE_GRAB: f32 = 8.0;
 /// Límites del zoom, en puntos por unidad.
 const ZOOM_RANGE: std::ops::RangeInclusive<f32> = 6.0..=400.0;
 const DEFAULT_ZOOM: f32 = 48.0;
-
-const CANVAS_COLOR: egui::Color32 = egui::Color32::from_rgb(24, 27, 34);
-const GRID_COLOR: egui::Color32 = egui::Color32::from_rgb(38, 42, 52);
-const AXIS_COLOR: egui::Color32 = egui::Color32::from_rgb(120, 96, 170);
-const BONE_COLOR: egui::Color32 = egui::Color32::from_rgb(140, 185, 240);
-const TIP_COLOR: egui::Color32 = egui::Color32::from_rgb(90, 215, 120);
-const JOINT_COLOR: egui::Color32 = egui::Color32::from_rgb(242, 190, 70);
-const PICKED_COLOR: egui::Color32 = egui::Color32::WHITE;
-const GHOST_COLOR: egui::Color32 = egui::Color32::from_rgb(130, 140, 160);
-const ERROR_COLOR: egui::Color32 = egui::Color32::from_rgb(235, 110, 95);
-const READY_COLOR: egui::Color32 = egui::Color32::from_rgb(90, 200, 110);
-const PENDING_COLOR: egui::Color32 = egui::Color32::from_rgb(230, 170, 60);
 
 /// Qué parte del árbol se ve: centro (unidades del árbol) y puntos por unidad.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -106,9 +98,9 @@ struct Moving {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Gesture {
-    /// Sacar un hueso nuevo de un nodo.
-    Grow {
-        from: usize,
+    /// Trazar una línea desde donde se pulsó.
+    Line {
+        from: Point2<f64>,
     },
     /// Mover la selección; `grabbed` es el nodo bajo el cursor al empezar.
     Move {
@@ -132,6 +124,10 @@ pub struct EditorTreeRes {
     /// Se está calculando el patrón (`tree_design`).
     pub designing: bool,
     gesture: Option<Gesture>,
+    /// Arranque de una línea a dos clics: espera al segundo.
+    line_from: Option<Point2<f64>>,
+    /// Se eligió «Dibujar desde cero»: lienzo vacío en vez de las figuras de partida.
+    blank: bool,
     /// Lo que se dibuja a un lado aparece también al otro.
     pub symmetry: bool,
     /// Si la figura es simétrica, que el patrón 2D también lo sea.
@@ -153,6 +149,8 @@ impl Default for EditorTreeRes {
             last_error: None,
             designing: false,
             gesture: None,
+            line_from: None,
+            blank: false,
             symmetry: false,
             symmetric_pattern: true,
             snap: true,
@@ -184,6 +182,7 @@ impl EditorTreeRes {
                 self.selected.clear();
             }
             self.gesture = None;
+            self.line_from = None;
             self.seen = sketch.clone();
         }
     }
@@ -245,13 +244,14 @@ fn run(
         }
         TreeCommand::StartEmpty => {
             *sketch = TreeSketch::new();
-            sketch.add_node(Point2::origin());
             state.camera = None;
-            vec![BODY]
+            state.blank = true;
+            Vec::new()
         }
         TreeCommand::Clear => {
             *sketch = TreeSketch::new();
             state.camera = None;
+            state.blank = false;
             Vec::new()
         }
         TreeCommand::SelectAll => (0..sketch.nodes().len()).collect(),
@@ -300,6 +300,7 @@ fn run(
                 picked.extend(state.selected.iter().filter_map(|&i| sketch.twin(i)));
             }
             sketch.delete_nodes(&picked).map_err(text)?;
+            sketch.drop_lone_nodes();
             Vec::new()
         }
         TreeCommand::SetBody => {
@@ -369,29 +370,60 @@ fn hit(sketch: &TreeSketch, p: Point2<f64>, zoom: f32) -> Hit {
     }
 }
 
-/// Dónde acabaría un hueso que sale de `from` hacia `p`.
-fn grow_target(sketch: &TreeSketch, from: usize, p: Point2<f64>, snap: bool) -> Point2<f64> {
-    if snap {
-        snap_polar(sketch.nodes()[from], p, SNAP_STEP)
-    } else {
-        p
+/// Un punto de un hueso; con encaje, a una distancia entera de su unión.
+fn bone_point(sketch: &TreeSketch, bone: usize, t: f64, snap: bool) -> Point2<f64> {
+    let e = sketch.edges()[bone];
+    let child = sketch.bone_child(bone).unwrap_or(e.b);
+    let up = if child == e.b { e.a } else { e.b };
+    let (from, to) = (sketch.nodes()[up], sketch.nodes()[child]);
+    let length = (to - from).norm();
+    // `f`: fracción contada desde el lado del cuerpo.
+    let mut f = if child == e.b { t } else { 1.0 - t };
+    if snap && length >= 2.0 * SNAP_STEP {
+        let d = (f * length / SNAP_STEP).round() * SNAP_STEP;
+        f = d.clamp(SNAP_STEP, length - SNAP_STEP) / length;
+    }
+    from + (to - from) * f
+}
+
+/// Dónde empieza una línea al pulsar en `p`: en el nodo o el hueso que haya ahí o, en vacío,
+/// donde se pulsó.
+fn line_start(sketch: &TreeSketch, p: Point2<f64>, zoom: f32, snap: bool) -> Point2<f64> {
+    match hit(sketch, p, zoom) {
+        Hit::Node(i) => sketch.nodes()[i],
+        Hit::Bone(k, t) => bone_point(sketch, k, t, snap),
+        Hit::Nothing if snap => snap_grid(p, SNAP_STEP),
+        Hit::Nothing => p,
     }
 }
 
-/// Saca un hueso de `from` hasta `p` (ya encajado), con su pareja si hay simetría.
-fn grow(sketch: &mut TreeSketch, state: &mut EditorTreeRes, from: usize, p: Point2<f64>) {
-    state.last_error = None;
-    let near = sketch.nearest_node(p, editor_core::tree_ops::SAME_PLACE);
-    let result = match near {
-        Some(there) => sketch.connect(from, there).map(|()| there),
-        None => sketch.grow_from(from, p),
+/// Dónde acabaría una línea que sale de `from` con el cursor en `p`: lo que haya debajo manda
+/// sobre el encaje. `None` = se ha vuelto al principio.
+fn line_end(
+    sketch: &TreeSketch,
+    from: Point2<f64>,
+    p: Point2<f64>,
+    zoom: f32,
+    snap: bool,
+) -> Option<Point2<f64>> {
+    if (p - from).norm() <= f64::from(NODE_GRAB / zoom) {
+        return None;
+    }
+    let end = match hit(sketch, p, zoom) {
+        Hit::Node(i) => sketch.nodes()[i],
+        Hit::Bone(k, t) => bone_point(sketch, k, t, snap),
+        Hit::Nothing if snap => snap_polar(from, p, SNAP_STEP),
+        Hit::Nothing => p,
     };
-    match result {
-        Ok(new) => {
-            if state.symmetry {
-                sketch.complete_twin(new);
-            }
-            state.selected = vec![new];
+    ((end - from).norm() > editor_core::tree_ops::SAME_PLACE).then_some(end)
+}
+
+/// Traza la línea, con su pareja si hay simetría, y elige su final.
+fn draw(sketch: &mut TreeSketch, state: &mut EditorTreeRes, from: Point2<f64>, to: Point2<f64>) {
+    match sketch.draw_line(from, to, state.symmetry) {
+        Ok(end) => {
+            state.last_error = None;
+            state.selected = vec![end];
         }
         Err(e) => state.last_error = Some(e.to_string()),
     }
@@ -468,6 +500,7 @@ pub fn tree_view_ui(
     mut history: ResMut<EditorHistoryRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
     design: Res<crate::tree_design::TreeDesignRes>,
+    mut prefs: ResMut<PreferencesRes>,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     if stage.0.current() != DesignStage::Tree {
@@ -478,9 +511,15 @@ pub fn tree_view_ui(
     let mut sketch = document.0.tree().clone();
     state.sync_with(&sketch);
     state.designing = design.is_running();
+    // El encaje y las longitudes son del usuario, no del proyecto: se recuerdan.
+    (state.snap, state.show_lengths) = (prefs.values.tree_snap, prefs.values.tree_lengths);
 
     let mut picked_tool = tool.0;
     let actions = show(ctx, &mut sketch, &mut state, &mut picked_tool, writable);
+    if (state.snap, state.show_lengths) != (prefs.values.tree_snap, prefs.values.tree_lengths) {
+        prefs.values.tree_snap = state.snap;
+        prefs.values.tree_lengths = state.show_lengths;
+    }
     if picked_tool != tool.0 {
         tool.0 = picked_tool;
     }
@@ -519,11 +558,20 @@ fn show(
     let mut actions = Vec::new();
     crate::editor_panels::editor_side_panel(ctx, |ui| {
         ui.add_enabled_ui(writable, |ui| {
-            panel(ui, sketch, state, tool, &mut commands, &mut actions);
+            panel(ui, sketch, state, &mut commands, &mut actions);
         });
     });
-    egui::CentralPanel::default().frame(egui::Frame::new().fill(CANVAS_COLOR)).show(ctx, |ui| {
-        if sketch.is_empty() {
+    let area = ctx.available_rect();
+    let starting = sketch.is_empty() && !state.blank;
+    if !starting {
+        tool_bar(ctx, area, state, tool, writable);
+    }
+    if !writable || active_tool(*tool) != EditorTool::Draw {
+        state.line_from = None;
+    }
+    let canvas_color = theme::of(ctx).canvas;
+    egui::CentralPanel::default().frame(egui::Frame::new().fill(canvas_color)).show(ctx, |ui| {
+        if starting {
             start_screen(ui, writable, &mut commands, &mut actions);
         } else {
             canvas(ui, sketch, state, *tool, writable, &mut commands);
@@ -538,6 +586,91 @@ fn show(
         }
     }
     actions
+}
+
+/// Lo que hace cada botón de la barra flotante.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BarAction {
+    Tool(EditorTool),
+    Symmetry,
+    Snap,
+    Lengths,
+    Fit,
+}
+
+/// La barra flotante del árbol: herramientas, ayudas al dibujo y encuadre.
+fn tool_bar(
+    ctx: &egui::Context,
+    area: egui::Rect,
+    state: &mut EditorTreeRes,
+    tool: &mut EditorTool,
+    writable: bool,
+) {
+    let lent = (ctx.input(|i| i.key_down(egui::Key::Space)) && !ctx.wants_keyboard_input())
+        .then_some(EditorTool::Hand);
+    let look = |t: EditorTool| Look::of_tool(t, &active_tool(*tool), lent.as_ref());
+    let entries = [
+        entry(
+            icons::SELECT,
+            "Seleccionar",
+            "S",
+            "Elige, mueve y edita nodos y ramas",
+            look(EditorTool::Select),
+            BarAction::Tool(EditorTool::Select),
+        ),
+        entry(
+            icons::LINE,
+            "Dibujar línea",
+            "D",
+            "Pulsa donde quieras que empiece y arrastra, o haz clic en los dos extremos",
+            look(EditorTool::Draw),
+            BarAction::Tool(EditorTool::Draw),
+        ),
+        entry(
+            icons::HAND,
+            "Mano",
+            "H",
+            "Mueve la vista. También con Espacio o con el botón central",
+            look(EditorTool::Hand),
+            BarAction::Tool(EditorTool::Hand),
+        ),
+        Entry::Separator,
+        entry(
+            icons::SYMMETRY,
+            "Simetría izquierda y derecha",
+            "",
+            "Lo que dibujes, muevas o borres a un lado se repite en el otro",
+            Look::of_switch(state.symmetry),
+            BarAction::Symmetry,
+        ),
+        entry(
+            icons::SNAP,
+            "Ajustar a medidas exactas",
+            "",
+            "Longitudes enteras y ángulos de 15 grados. Alt lo desactiva un momento",
+            Look::of_switch(state.snap),
+            BarAction::Snap,
+        ),
+        entry(
+            icons::LENGTHS,
+            "Mostrar longitudes",
+            "",
+            "",
+            Look::of_switch(state.show_lengths),
+            BarAction::Lengths,
+        ),
+        Entry::Separator,
+        entry(icons::FIT, "Ver toda la figura", "F", "", Look::Idle, BarAction::Fit),
+    ];
+    // En solo lectura se puede mirar: la barra sigue viva y el lienzo no deja cambiar nada.
+    match tool_palette::show(ctx, area, true, &entries) {
+        Some(BarAction::Tool(t)) => *tool = t,
+        Some(BarAction::Symmetry) if writable => state.symmetry = !state.symmetry,
+        Some(BarAction::Snap) => state.snap = !state.snap,
+        Some(BarAction::Lengths) => state.show_lengths = !state.show_lengths,
+        Some(BarAction::Fit) => state.camera = None,
+        _ => {}
+    }
 }
 
 /// Lo primero que se ve sin árbol: figuras de partida en vez de un lienzo mudo.
@@ -564,7 +697,7 @@ fn start_screen(
                     });
                 });
                 ui.add_space(16.0);
-                if ui.button("Dibujar desde cero").clicked() {
+                if ui.add(icons::primary(ui, icons::DRAW, "Dibujar desde cero")).clicked() {
                     commands.push(TreeCommand::StartEmpty);
                 }
                 ui.add_space(4.0);
@@ -591,9 +724,10 @@ fn template_card(ui: &mut egui::Ui, template: TreeTemplate) -> egui::Response {
     let camera = TreeCamera::fit(&sketch, picture);
     // En miniatura se aprovecha todo el hueco.
     let camera = TreeCamera { zoom: camera.zoom * 1.35, ..camera };
-    paint_bones(&painter, &sketch, picture, camera, 2.0);
-    for (i, p) in sketch.nodes().iter().enumerate() {
-        painter.circle_filled(camera.to_screen(picture, *p), 3.0, node_color(&sketch, i));
+    let p = theme::of(ui.ctx());
+    paint_bones(&painter, &sketch, picture, camera, 2.0, p.bone);
+    for (i, node) in sketch.nodes().iter().enumerate() {
+        painter.circle_filled(camera.to_screen(picture, *node), 3.0, node_color(&sketch, i, p));
     }
     painter.text(
         rect.center_bottom() - egui::vec2(0.0, 8.0),
@@ -605,11 +739,11 @@ fn template_card(ui: &mut egui::Ui, template: TreeTemplate) -> egui::Response {
     response
 }
 
-fn node_color(sketch: &TreeSketch, i: usize) -> egui::Color32 {
+fn node_color(sketch: &TreeSketch, i: usize, p: &Palette) -> egui::Color32 {
     if sketch.degree(i) <= 1 {
-        TIP_COLOR
+        p.tip
     } else {
-        JOINT_COLOR
+        p.joint
     }
 }
 
@@ -619,58 +753,40 @@ fn paint_bones(
     rect: egui::Rect,
     camera: TreeCamera,
     width: f32,
+    color: egui::Color32,
 ) {
     for e in sketch.edges() {
         let ends = [e.a, e.b].map(|i| camera.to_screen(rect, sketch.nodes()[i]));
-        painter.line_segment(ends, egui::Stroke::new(width, BONE_COLOR));
+        painter.line_segment(ends, egui::Stroke::new(width, color));
     }
 }
 
-/// Panel lateral: herramientas, ayudas, lo elegido y «Generar patrón».
+/// Panel lateral: la figura entera, lo elegido y «Generar patrón».
 fn panel(
     ui: &mut egui::Ui,
     sketch: &TreeSketch,
     state: &mut EditorTreeRes,
-    tool: &mut EditorTool,
     commands: &mut Vec<TreeCommand>,
     actions: &mut Vec<UiAction>,
 ) {
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        for (which, label, hint) in [
-            (EditorTool::Draw, "Dibujar (D)", "Arrastra desde un nodo para sacar una punta"),
-            (EditorTool::Select, "Seleccionar (S)", "Elige, mueve y edita nodos y ramas"),
-            (EditorTool::Hand, "Mano (H)", "Mueve la vista. También con el botón central"),
-        ] {
-            if ui.selectable_label(active_tool(*tool) == which, label).on_hover_text(hint).clicked()
-            {
-                *tool = which;
-            }
+    icons::section(ui, icons::TREE, "Figura", true, |ui| {
+        status_section(ui, sketch, state, actions);
+        if state.symmetry
+            && (0..sketch.nodes().len()).any(|i| sketch.twin(i).is_none())
+            && ui.button(icons::with_text(icons::SYMMETRY, "Completar la otra mitad")).clicked()
+        {
+            commands.push(TreeCommand::CompleteSymmetry);
         }
     });
-    ui.separator();
-
-    ui.checkbox(&mut state.symmetry, "Simetría izquierda y derecha")
-        .on_hover_text("Lo que dibujes, muevas o borres a un lado se repite en el otro");
-    ui.checkbox(&mut state.snap, "Ajustar a medidas exactas")
-        .on_hover_text("Longitudes enteras y ángulos de 15 grados. Alt lo desactiva un momento");
-    ui.checkbox(&mut state.show_lengths, "Mostrar longitudes");
-    if state.symmetry
-        && (0..sketch.nodes().len()).any(|i| sketch.twin(i).is_none())
-        && ui.button("Completar la otra mitad").clicked()
-    {
-        commands.push(TreeCommand::CompleteSymmetry);
-    }
-    ui.separator();
-
     if !sketch.is_empty() {
-        selection_section(ui, sketch, state, commands);
         ui.separator();
+        icons::section(ui, icons::SELECT, "Selección", true, |ui| {
+            selection_section(ui, sketch, state, commands);
+        });
     }
-    status_section(ui, sketch, state, actions);
     ui.separator();
     ui.horizontal_wrapped(|ui| {
-        ui.menu_button("Empezar con otra figura", |ui| {
+        ui.menu_button(icons::with_text(icons::TREE, "Otra figura"), |ui| {
             for template in TreeTemplate::ALL {
                 if ui.button(template.label()).clicked() {
                     commands.push(TreeCommand::Start(template));
@@ -678,7 +794,12 @@ fn panel(
                 }
             }
         });
-        if !sketch.is_empty() && ui.button("Borrar todo").clicked() {
+        if !sketch.is_empty()
+            && ui
+                .button(icons::with_text(icons::DELETE, "Borrar todo"))
+                .on_hover_text("Ctrl+Z lo deshace")
+                .clicked()
+        {
             commands.push(TreeCommand::Clear);
         }
     });
@@ -709,7 +830,7 @@ fn selection_section(
         [_] => "Articulación".to_string(),
         _ => format!("{} nodos", state.selected.len()),
     };
-    ui.strong(title);
+    ui.label(title);
     let bones = picked_bones(sketch, state);
     if let Some(length) =
         bones.first().and_then(|&i| sketch.bone_of(i)).and_then(|b| sketch.edge_length(b))
@@ -731,29 +852,31 @@ fn selection_section(
     }
     if branch_root(sketch, state).is_ok_and(|i| i != BODY) {
         ui.horizontal_wrapped(|ui| {
-            let mut button = |ui: &mut egui::Ui, label: &str, hint: &str, c: TreeCommand| {
-                if ui.button(label).on_hover_text(hint).clicked() {
+            let mut button = |icon: &str, label: &str, c: TreeCommand| {
+                if icons::button(ui, icon, label, false).clicked() {
                     commands.push(c);
                 }
             };
-            button(ui, "Duplicar", "Copia la rama al lado (Ctrl+D)", TreeCommand::Duplicate);
+            button(icons::DUPLICATE, "Duplicar la rama al lado (Ctrl+D)", TreeCommand::Duplicate);
             button(
-                ui,
-                "Reflejar a los lados",
-                "Copia la rama al otro lado: izquierda y derecha (M)",
+                icons::SYMMETRY,
+                "Reflejar a los lados (M)",
                 TreeCommand::Mirror(Mirror::LeftRight),
             );
             button(
-                ui,
-                "Reflejar arriba y abajo",
-                "Copia la rama al otro lado: arriba y abajo (Shift+M)",
+                icons::FLIP_VERTICAL,
+                "Reflejar arriba y abajo (Shift+M)",
                 TreeCommand::Mirror(Mirror::UpDown),
             );
-            button(ui, "Copiar", "Para pegarla en otro nodo (Ctrl+C)", TreeCommand::Copy);
+            button(
+                icons::COPY,
+                "Copiar la rama, para pegarla en otro nodo (Ctrl+C)",
+                TreeCommand::Copy,
+            );
         });
         ui.horizontal(|ui| {
             if ui
-                .button("Repetir en círculo")
+                .button(icons::with_text(icons::REPEAT, "Repetir en círculo"))
                 .on_hover_text("Reparte copias iguales alrededor del nodo de unión")
                 .clicked()
             {
@@ -764,15 +887,24 @@ fn selection_section(
     }
     ui.horizontal_wrapped(|ui| {
         if let Some(i) = state.only() {
-            if state.clip.is_some() && ui.button("Pegar aquí").on_hover_text("Ctrl+V").clicked() {
+            if state.clip.is_some()
+                && ui
+                    .button(icons::with_text(icons::PASTE, "Pegar aquí"))
+                    .on_hover_text("Ctrl+V")
+                    .clicked()
+            {
                 commands.push(TreeCommand::Paste);
             }
             if i != BODY {
-                if ui.button("Dividir hueso").on_hover_text("Añade una articulación").clicked() {
+                if ui
+                    .button(icons::with_text(icons::SPLIT, "Dividir hueso"))
+                    .on_hover_text("Añade una articulación")
+                    .clicked()
+                {
                     commands.push(TreeCommand::Split);
                 }
                 if ui
-                    .button("Usar como cuerpo")
+                    .button(icons::with_text(icons::BODY, "Usar como cuerpo"))
                     .on_hover_text("Las ramas y la simetría se cuentan desde el cuerpo")
                     .clicked()
                 {
@@ -780,7 +912,7 @@ fn selection_section(
                 }
             }
         }
-        if ui.button("Borrar").on_hover_text("Supr").clicked() {
+        if ui.button(icons::with_text(icons::DELETE, "Borrar")).on_hover_text("Supr").clicked() {
             commands.push(TreeCommand::Delete);
         }
     });
@@ -793,21 +925,24 @@ fn status_section(
     state: &mut EditorTreeRes,
     actions: &mut Vec<UiAction>,
 ) {
+    let p = theme::of(ui.ctx());
     let status = sketch.status();
     let (color, text) = match &status {
         SketchStatus::Empty => (ui.visuals().weak_text_color(), "Aún no hay figura.".to_string()),
         SketchStatus::Incomplete { unconnected } => {
-            (PENDING_COLOR, format!("Sin unir al resto: {unconnected}"))
+            let loose = if *unconnected == 1 { "punto suelto" } else { "puntos sueltos" };
+            let text = format!("{unconnected} {loose}: traza una línea que los una al resto.");
+            (p.warning, text)
         }
         SketchStatus::Ready { leaves } => {
             let total: f64 = (0..sketch.edges().len()).filter_map(|i| sketch.edge_length(i)).sum();
-            (READY_COLOR, format!("{leaves} puntas, longitud total {}", number(total)))
+            (p.ok, format!("{leaves} puntas, longitud total {}", number(total)))
         }
-        SketchStatus::Invalid { reason } => (ERROR_COLOR, reason.clone()),
+        SketchStatus::Invalid { reason } => (p.error, reason.clone()),
     };
     ui.colored_label(color, text);
     if let Some(error) = &state.last_error {
-        ui.colored_label(ERROR_COLOR, error);
+        ui.colored_label(p.error, error);
     }
     ui.add_space(4.0);
     if state.designing {
@@ -823,7 +958,7 @@ fn status_section(
     }
     ui.checkbox(&mut state.symmetric_pattern, "Patrón simétrico")
         .on_hover_text("Si la figura es simétrica, el patrón también. Quítalo para buscar otro");
-    let generate = egui::Button::new(egui::RichText::new("Generar patrón 2D").strong());
+    let generate = icons::primary(ui, icons::GENERATE, "Generar patrón 2D");
     if ui
         .add_enabled(status.is_ready(), generate)
         .on_hover_text("Calcula los pliegues y pasa a la pestaña del patrón (Shift+T)")
@@ -852,7 +987,10 @@ fn canvas(
     let (rect, response) =
         ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
     let mut camera = state.camera.unwrap_or_else(|| TreeCamera::fit(sketch, rect));
-    let free_keys = !ui.ctx().wants_keyboard_input();
+    // Con una ventana modal encima (los ajustes, una alerta) las teclas son suyas: Supr no debe
+    // borrar una rama que ni se ve.
+    let free_keys =
+        !ui.ctx().wants_keyboard_input() && ui.ctx().memory(|m| m.top_modal_layer()).is_none();
 
     // Vista: rueda, pellizco y F.
     if let Some(at) = response.hover_pos() {
@@ -877,9 +1015,17 @@ fn canvas(
         let press = ui.input(|i| i.pointer.press_origin()).map(|s| camera.to_tree(rect, s));
         let middle = response.drag_started_by(egui::PointerButton::Middle);
         let primary = response.drag_started_by(egui::PointerButton::Primary);
+        let drawing = active_tool(tool) == EditorTool::Draw;
         state.gesture = match press {
             Some(_) if middle || (primary && hand) => Some(Gesture::Pan),
-            Some(p) if primary => start_gesture(sketch, state, tool, writable, shift, p, &camera),
+            // Con un arranque ya puesto, arrastrar es llevar esa línea a su final.
+            Some(p) if primary && drawing => writable.then(|| Gesture::Line {
+                from: state
+                    .line_from
+                    .take()
+                    .unwrap_or_else(|| line_start(sketch, p, camera.zoom, snap)),
+            }),
+            Some(p) if primary => start_gesture(sketch, state, writable, shift, p, &camera),
             _ => None,
         };
     }
@@ -899,15 +1045,9 @@ fn canvas(
     }
     if response.drag_stopped() {
         match (state.gesture.take(), cursor) {
-            (Some(Gesture::Grow { from }), Some(p)) => {
-                // Soltar sobre otro nodo es UNIR; cerca de un nodo manda el nodo, no el encaje.
-                let target = match hit(sketch, p, camera.zoom) {
-                    Hit::Node(i) if i == from => None,
-                    Hit::Node(i) => Some(sketch.nodes()[i]),
-                    _ => Some(grow_target(sketch, from, p, snap)),
-                };
-                if let Some(target) = target {
-                    grow(sketch, state, from, target);
+            (Some(Gesture::Line { from }), Some(p)) => {
+                if let Some(to) = line_end(sketch, from, p, camera.zoom, snap) {
+                    draw(sketch, state, from, to);
                 }
             }
             (Some(Gesture::Band { start, add }), Some(p)) => {
@@ -925,14 +1065,18 @@ fn canvas(
     // Clics.
     if let Some(p) = cursor {
         let under = hit(sketch, p, camera.zoom);
-        if response.double_clicked() && !hand {
+        let drawing = active_tool(tool) == EditorTool::Draw && writable;
+        if response.clicked() && drawing && !hand && !shift {
+            click_line(sketch, state, p, under, camera.zoom, snap);
+        } else if response.double_clicked() && !hand {
             if let Hit::Node(i) = under {
                 state.selected = vec![i];
                 commands.push(TreeCommand::SelectBranch);
             }
         } else if response.clicked() && !hand {
-            click(sketch, state, tool, writable, shift, snap, p, under);
+            click(sketch, state, shift, under);
         } else if response.secondary_clicked() {
+            state.line_from = None;
             select_under(sketch, state, under);
         }
     }
@@ -953,19 +1097,12 @@ fn canvas(
 fn start_gesture(
     sketch: &TreeSketch,
     state: &mut EditorTreeRes,
-    tool: EditorTool,
     writable: bool,
     shift: bool,
     p: Point2<f64>,
     camera: &TreeCamera,
 ) -> Option<Gesture> {
     let under = hit(sketch, p, camera.zoom);
-    if active_tool(tool) == EditorTool::Draw {
-        return match under {
-            Hit::Node(from) if writable => Some(Gesture::Grow { from }),
-            _ => None,
-        };
-    }
     match under {
         Hit::Nothing => Some(Gesture::Band { start: p, add: shift }),
         _ if !writable => None,
@@ -1021,18 +1158,46 @@ fn select_under(sketch: &TreeSketch, state: &mut EditorTreeRes, under: Hit) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn click(
+/// Un clic dibujando: el primero pone el arranque, el segundo termina la línea. La siguiente
+/// empieza donde se vuelva a pulsar, no donde acabó esta.
+fn click_line(
     sketch: &mut TreeSketch,
     state: &mut EditorTreeRes,
-    tool: EditorTool,
-    writable: bool,
-    shift: bool,
-    snap: bool,
     p: Point2<f64>,
     under: Hit,
+    zoom: f32,
+    snap: bool,
 ) {
-    let drawing = active_tool(tool) == EditorTool::Draw && writable;
+    state.last_error = None;
+    let Some(from) = state.line_from.take() else {
+        state.line_from = Some(line_start(sketch, p, zoom, snap));
+        // El nodo pulsado queda elegido: su panel, Supr y Ctrl+D siguen a mano.
+        state.selected = match under {
+            Hit::Node(i) => vec![i],
+            _ => Vec::new(),
+        };
+        return;
+    };
+    match line_end(sketch, from, p, zoom, snap) {
+        Some(to) => draw(sketch, state, from, to),
+        // Dos clics en el mismo sitio de un hueso: solo la articulación.
+        None => {
+            if let Hit::Bone(bone, _) = under {
+                let twin = sketch
+                    .bone_child(bone)
+                    .is_some_and(|i| state.symmetry && sketch.twin(i).is_some_and(|t| t != i));
+                let mirrored = sketch.reflected(from);
+                state.selected = vec![sketch.node_at(from)];
+                if twin {
+                    sketch.node_at(mirrored);
+                }
+            }
+        }
+    }
+}
+
+/// Un clic eligiendo (o con Shift, que suma y resta en cualquier herramienta).
+fn click(sketch: &TreeSketch, state: &mut EditorTreeRes, shift: bool, under: Hit) {
     match under {
         Hit::Node(i) if shift => match state.selected.iter().position(|&s| s == i) {
             Some(k) => {
@@ -1041,51 +1206,9 @@ fn click(
             None => state.selected.push(i),
         },
         Hit::Node(i) => state.selected = vec![i],
-        // Dibujando, un clic en un hueso le pone una articulación ahí mismo.
-        Hit::Bone(k, t) if drawing => split_at(sketch, state, k, t, snap),
         Hit::Bone(..) => select_under(sketch, state, under),
-        Hit::Nothing if drawing => match state.only() {
-            Some(from) => {
-                let target = grow_target(sketch, from, p, snap);
-                grow(sketch, state, from, target);
-            }
-            None => {
-                state.last_error = Some("elige primero el nodo del que sale la punta".to_string());
-            }
-        },
         Hit::Nothing if !shift => state.selected.clear(),
         Hit::Nothing => {}
-    }
-}
-
-/// Divide un hueso donde se pulsó, a una distancia entera de su unión si hay encaje.
-fn split_at(sketch: &mut TreeSketch, state: &mut EditorTreeRes, bone: usize, t: f64, snap: bool) {
-    let (Some(length), Some(child)) = (sketch.edge_length(bone), sketch.bone_child(bone)) else {
-        return;
-    };
-    let away = |s: &TreeSketch, bone: usize, child: usize, f: f64| {
-        if s.edges()[bone].b == child {
-            f
-        } else {
-            1.0 - f
-        }
-    };
-    // `f`: fracción contada desde el lado del cuerpo.
-    let mut f = away(sketch, bone, child, t);
-    if snap && length >= 2.0 * SNAP_STEP {
-        let d = (f * length / SNAP_STEP).round() * SNAP_STEP;
-        f = d.clamp(SNAP_STEP, length - SNAP_STEP) / length;
-    }
-    let twin = sketch.twin(child).filter(|&i| state.symmetry && i != child);
-    match sketch.split_bone(bone, away(sketch, bone, child, f)) {
-        Ok(new) => {
-            if let Some((i, b)) = twin.and_then(|i| Some((i, sketch.bone_of(i)?))) {
-                let _ = sketch.split_bone(b, away(sketch, b, i, f));
-            }
-            state.selected = vec![new];
-            state.last_error = None;
-        }
-        Err(e) => state.last_error = Some(e.to_string()),
     }
 }
 
@@ -1123,7 +1246,8 @@ fn keyboard(ui: &egui::Ui, state: &mut EditorTreeRes, commands: &mut Vec<TreeCom
         {
             commands.push(TreeCommand::Delete);
         }
-        if i.key_pressed(Key::Escape) {
+        // Escape suelta primero la línea a medias; la selección, a la segunda.
+        if i.key_pressed(Key::Escape) && state.line_from.take().is_none() {
             state.selected.clear();
             state.last_error = None;
         }
@@ -1140,6 +1264,7 @@ fn paint(
     snap: bool,
 ) {
     let painter = ui.painter_at(rect);
+    let p = theme::of(ui.ctx());
     let camera = state.camera.unwrap_or_default();
     let at = |p: Point2<f64>| camera.to_screen(rect, p);
 
@@ -1147,7 +1272,7 @@ fn paint(
     let step = if camera.zoom >= 16.0 { 1.0 } else { 5.0 };
     let (lo, hi) =
         (camera.to_tree(rect, rect.left_bottom()), camera.to_tree(rect, rect.right_top()));
-    let stroke = egui::Stroke::new(1.0_f32, GRID_COLOR);
+    let stroke = egui::Stroke::new(1.0_f32, p.grid);
     for k in (lo.x / step).ceil() as i64..=(hi.x / step).floor() as i64 {
         painter.vline(at(Point2::new(k as f64 * step, 0.0)).x, rect.y_range(), stroke);
     }
@@ -1158,73 +1283,75 @@ fn paint(
         let x = at(Point2::new(sketch.axis_x(), 0.0)).x;
         painter.extend(egui::Shape::dashed_line(
             &[egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
-            egui::Stroke::new(1.5_f32, AXIS_COLOR),
+            egui::Stroke::new(1.5_f32, p.axis),
             8.0,
             6.0,
         ));
     }
 
-    paint_bones(&painter, sketch, rect, camera, 4.0);
+    paint_bones(&painter, sketch, rect, camera, 4.0, p.bone);
     for (k, e) in sketch.edges().iter().enumerate() {
         if sketch.bone_child(k).is_some_and(|i| state.selected.contains(&i)) {
             let ends = [e.a, e.b].map(|i| at(sketch.nodes()[i]));
-            painter.line_segment(ends, egui::Stroke::new(5.0_f32, PICKED_COLOR));
+            painter.line_segment(ends, egui::Stroke::new(5.0_f32, p.text));
         }
     }
-    for (i, p) in sketch.nodes().iter().enumerate() {
-        let c = at(*p);
+    // Lo que aún no está unido al cuerpo se ve de un vistazo.
+    let joined = sketch.joined_to_body();
+    for (i, node) in sketch.nodes().iter().enumerate() {
+        let c = at(*node);
         let radius = if i == BODY { 10.0 } else { 7.0 };
-        painter.circle_filled(c, radius, node_color(sketch, i));
+        painter.circle_filled(c, radius, node_color(sketch, i, p));
         if i == BODY {
-            painter.circle_filled(c, 4.0, CANVAS_COLOR);
+            painter.circle_filled(c, 4.0, p.canvas);
+        }
+        if !joined[i] {
+            painter.circle_stroke(c, radius + 2.0, egui::Stroke::new(1.5_f32, p.warning));
         }
         if state.selected.contains(&i) {
-            painter.circle_stroke(c, radius + 4.0, egui::Stroke::new(2.0_f32, PICKED_COLOR));
+            painter.circle_stroke(c, radius + 4.0, egui::Stroke::new(2.0_f32, p.text));
         }
     }
     if state.show_lengths {
         for (k, e) in sketch.edges().iter().enumerate() {
             let middle = nalgebra::center(&sketch.nodes()[e.a], &sketch.nodes()[e.b]);
             if let Some(l) = sketch.edge_length(k) {
-                tag(&painter, at(middle), &number(l), egui::Color32::from_gray(225));
+                tag(&painter, at(middle), &number(l), p);
             }
         }
     }
 
-    // Vista previa: el hueso que saldría y su longitud, antes de soltar.
+    // Vista previa: la línea que saldría y su longitud, antes de soltar.
     let from = match &state.gesture {
-        Some(Gesture::Grow { from }) => Some(*from),
-        None if active_tool(tool) == EditorTool::Draw => state.only(),
+        Some(Gesture::Line { from }) => Some(*from),
+        None => state.line_from,
         _ => None,
     };
-    if let (Some(from), Some(p)) = (from.filter(|&i| i < sketch.nodes().len()), cursor) {
-        let growing = state.gesture.is_some();
-        let target = match hit(sketch, p, camera.zoom) {
-            Hit::Node(i) if growing && i != from => Some(sketch.nodes()[i]),
-            Hit::Nothing => Some(grow_target(sketch, from, p, snap)),
-            Hit::Bone(..) if growing => Some(grow_target(sketch, from, p, snap)),
-            _ => None,
-        };
-        if let Some(target) = target {
-            let start = sketch.nodes()[from];
-            ghost(&painter, at(start), at(target));
-            if let Some(twin) = sketch.twin(from).filter(|_| state.symmetry) {
-                ghost(&painter, at(sketch.nodes()[twin]), at(sketch.reflected(target)));
+    let axis = if sketch.is_empty() { from.map_or(0.0, |f| f.x) } else { sketch.axis_x() };
+    let mirrored = |q: Point2<f64>| Point2::new(2.0 * axis - q.x, q.y);
+    if let Some(from) = from {
+        painter.circle_filled(at(from), 6.0, p.accent);
+        if let Some(to) = cursor.and_then(|q| line_end(sketch, from, q, camera.zoom, snap)) {
+            if state.symmetry {
+                ghost(&painter, at(mirrored(from)), at(mirrored(to)), p.text_weak);
             }
-            tag(
-                &painter,
-                at(target) + egui::vec2(0.0, -20.0),
-                &number((target - start).norm()),
-                PICKED_COLOR,
-            );
+            ghost(&painter, at(from), at(to), p.preview(p.bone));
+            let above = at(to) + egui::vec2(0.0, -20.0);
+            tag(&painter, above, &number((to - from).norm()), p);
+        }
+    } else if let Some(q) = cursor {
+        // Dónde empezaría la línea si se pulsara ahora.
+        if active_tool(tool) == EditorTool::Draw && state.gesture.is_none() {
+            let start = at(line_start(sketch, q, camera.zoom, snap));
+            painter.circle_stroke(start, 6.0, egui::Stroke::new(1.5_f32, p.text));
         }
     }
-    if let (Some(Gesture::Band { start, .. }), Some(p)) = (&state.gesture, cursor) {
+    if let (Some(Gesture::Band { start, .. }), Some(q)) = (&state.gesture, cursor) {
         painter.rect(
-            egui::Rect::from_two_pos(at(*start), at(p)),
+            egui::Rect::from_two_pos(at(*start), at(q)),
             0.0,
-            PICKED_COLOR.gamma_multiply(0.08),
-            egui::Stroke::new(1.0_f32, PICKED_COLOR),
+            p.text.gamma_multiply(0.08),
+            egui::Stroke::new(1.0_f32, p.text),
             egui::StrokeKind::Inside,
         );
     }
@@ -1233,17 +1360,18 @@ fn paint(
         rect.left_bottom() + egui::vec2(12.0, -12.0),
         egui::Align2::LEFT_BOTTOM,
         hint(tool, state),
-        egui::Color32::from_gray(200),
+        p.text_weak,
+        p.canvas,
     );
 }
 
-fn ghost(painter: &egui::Painter, a: egui::Pos2, b: egui::Pos2) {
-    painter.line_segment([a, b], egui::Stroke::new(3.0_f32, GHOST_COLOR));
-    painter.circle_filled(b, 6.0, GHOST_COLOR);
+fn ghost(painter: &egui::Painter, a: egui::Pos2, b: egui::Pos2, color: egui::Color32) {
+    painter.line_segment([a, b], egui::Stroke::new(3.0_f32, color));
+    painter.circle_filled(b, 6.0, color);
 }
 
-fn tag(painter: &egui::Painter, at: egui::Pos2, text: &str, color: egui::Color32) {
-    tag_at(painter, at, egui::Align2::CENTER_CENTER, text, color);
+fn tag(painter: &egui::Painter, at: egui::Pos2, text: &str, p: &Palette) {
+    tag_at(painter, at, egui::Align2::CENTER_CENTER, text, p.text, p.canvas);
 }
 
 fn tag_at(
@@ -1252,10 +1380,11 @@ fn tag_at(
     align: egui::Align2,
     text: &str,
     color: egui::Color32,
+    back: egui::Color32,
 ) {
     let galley = painter.layout_no_wrap(text.to_string(), egui::FontId::proportional(13.0), color);
     let rect = align.anchor_size(at, galley.size());
-    painter.rect_filled(rect.expand(3.0), 3.0, CANVAS_COLOR.gamma_multiply(0.85));
+    painter.rect_filled(rect.expand(3.0), 3.0, back.gamma_multiply(0.85));
     painter.galley(rect.min, galley, color);
 }
 
@@ -1263,10 +1392,10 @@ fn tag_at(
 fn hint(tool: EditorTool, state: &EditorTreeRes) -> &'static str {
     match active_tool(tool) {
         EditorTool::Hand => "Arrastra para mover la vista. Rueda: zoom. F: ver toda la figura.",
-        EditorTool::Draw if state.only().is_some() => {
-            "Clic: nueva punta desde el nodo elegido. Arrastra desde cualquier nodo para sacar otra. Clic en un hueso: articulación."
+        EditorTool::Draw if state.line_from.is_some() => "Clic donde quieras que termine. Esc: cancelar.",
+        EditorTool::Draw => {
+            "Arrastra o haz dos clics: la línea empieza donde pulses. Dos clics en un hueso: articulación."
         }
-        EditorTool::Draw => "Arrastra desde un nodo para sacar una punta.",
         _ => "Arrastra para mover. Doble clic: rama entera. Shift: varios. Botón derecho: opciones.",
     }
 }

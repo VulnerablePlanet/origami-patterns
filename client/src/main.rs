@@ -38,6 +38,8 @@ fn main() {
     if let Err(why) = client::linux_integration::register_appimage_from_env() {
         warn!("no se pudo registrar el AppImage en el escritorio: {why}");
     }
+    // Tema y demás preferencias: antes del primer fotograma, para que no se vea cambiar.
+    app.insert_resource(client::settings::PreferencesRes::from_system());
     // Proyectos: la aplicación arranca en la lista. En escritorio, con el almacén en su
     // carpeta; en la web, con el almacén del navegador (OPFS, o memoria con un aviso
     // rojo permanente si el navegador no lo ofrece).

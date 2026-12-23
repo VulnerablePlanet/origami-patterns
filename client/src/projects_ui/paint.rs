@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::editor_panels::{CLOSE_ICON, MORE_ACTIONS_ICON};
+use crate::icons;
 use crate::keyboard::{grid_move, NavKey, Stop};
 use crate::projects_view::visible_range;
 use crate::toasts::{Toast, ToastAction};
@@ -19,9 +20,6 @@ const CARD_WIDTH: f32 = 220.0;
 const CARD_HEIGHT: f32 = 178.0;
 const THUMB_HEIGHT: f32 = 112.0;
 const GAP: f32 = 12.0;
-
-const WARNING: egui::Color32 = egui::Color32::from_rgb(220, 170, 60);
-const ERROR: egui::Color32 = egui::Color32::from_rgb(220, 90, 80);
 
 /// Pinta y anota lo pedido; no ejecuta nada.
 pub fn paint_projects(ctx: &egui::Context, state: &mut ProjectsScreenRes, now: UtcMillis) {
@@ -47,9 +45,9 @@ fn paint_notices(ui: &mut egui::Ui, state: &ProjectsScreenRes, out: &mut Vec<Int
     for (i, notice) in state.notices().iter().enumerate() {
         ui.horizontal_wrapped(|ui| {
             let color = match notice.level {
-                Level::Info => egui::Color32::LIGHT_GRAY,
-                Level::Warning => WARNING,
-                Level::Error => ERROR,
+                Level::Info => crate::theme::of(ui.ctx()).text,
+                Level::Warning => crate::theme::of(ui.ctx()).warning,
+                Level::Error => crate::theme::of(ui.ctx()).error,
             };
             ui.colored_label(color, &notice.text);
             if let Some(id) = notice.open {
@@ -81,12 +79,19 @@ fn paint_list(
     let cards = state.cards(now);
     let busy = state.is_busy();
     let focus = std::mem::take(&mut state.focus_pending);
-    ui.heading("Tus proyectos");
+    ui.horizontal(|ui| {
+        ui.heading("Tus proyectos");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icons::button(ui, icons::SETTINGS, "Ajustes (Ctrl+,)", false).clicked() {
+                requested.push(Intent::OpenSettings);
+            }
+        });
+    });
     ui.add_space(8.0);
     let has_resume = cards.first().is_some_and(|c| c.kind == CardKind::Resume);
     let mut stop: Option<Stop> = None;
     ui.horizontal(|ui| {
-        let new = ui.add_enabled(!busy, egui::Button::new("+ Nuevo proyecto"));
+        let new = ui.add_enabled(!busy, icons::primary(ui, icons::ADD, "Nuevo proyecto"));
         if new.has_focus() {
             stop = Some(Stop::NewProject);
         }
@@ -97,7 +102,8 @@ fn paint_list(
             requested.push(Intent::New);
         }
         ui.weak("Ctrl+N");
-        let import = ui.add_enabled(!busy, egui::Button::new("Importar…"));
+        let import =
+            ui.add_enabled(!busy, egui::Button::new(icons::with_text(icons::IMPORT, "Importar…")));
         if import.has_focus() {
             stop = Some(Stop::Import);
         }
@@ -107,7 +113,7 @@ fn paint_list(
         // Solo escritorio: la web no tiene carpeta de proyectos que elegir.
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let folder = ui.button("Carpeta de proyectos…");
+            let folder = ui.button(icons::with_text(icons::PROJECTS, "Carpeta de proyectos…"));
             if folder.has_focus() {
                 stop = Some(Stop::FolderSettings);
             }
@@ -117,7 +123,7 @@ fn paint_list(
         }
         let in_trash = state.trash_count();
         let label = if in_trash > 0 { format!("Papelera ({in_trash})") } else { "Papelera".into() };
-        let trash = ui.button(label);
+        let trash = ui.button(icons::with_text(icons::DELETE, &label));
         if trash.has_focus() {
             stop = Some(Stop::Trash);
         }
@@ -149,7 +155,7 @@ fn paint_list(
             }
             None if state.load_failed() => {
                 ui.colored_label(
-                    egui::Color32::from_rgb(210, 70, 60),
+                    crate::theme::of(ui.ctx()).error,
                     "No se pudo cargar tu lista de proyectos.",
                 );
                 if ui.button("Reintentar").clicked() {
@@ -413,7 +419,7 @@ fn paint_card(
         if response.hovered() { visuals.widgets.hovered.bg_fill } else { visuals.faint_bg_color };
     painter.rect_filled(rect, 6.0, fill);
     if card.highlighted {
-        let stroke = egui::Stroke::new(2.0_f32, egui::Color32::from_rgb(90, 160, 220));
+        let stroke = egui::Stroke::new(2.0_f32, crate::theme::of(ui.ctx()).accent);
         painter.rect_stroke(rect, 6.0, stroke, egui::StrokeKind::Inside);
     }
     if response.has_focus() {
@@ -494,14 +500,18 @@ fn paint_card(
 
 /// El hueco de la miniatura de un proyecto dañado: el error, a la vista y sin diálogo.
 fn paint_damaged_body(painter: &egui::Painter, area: egui::Rect, reason: &str) {
-    painter.rect_filled(area, 4.0, egui::Color32::from_rgb(60, 30, 30));
+    painter.rect_filled(area, 4.0, crate::theme::of(painter.ctx()).raised);
     let galley = painter.layout(
         format!("No se puede abrir: {reason}"),
         egui::FontId::proportional(12.0),
-        ERROR,
+        crate::theme::of(painter.ctx()).error,
         area.width() - 12.0,
     );
-    painter.with_clip_rect(area).galley(area.min + egui::vec2(6.0, 4.0), galley, ERROR);
+    painter.with_clip_rect(area).galley(
+        area.min + egui::vec2(6.0, 4.0),
+        galley,
+        crate::theme::of(painter.ctx()).error,
+    );
 }
 
 /// El hueco de la miniatura: la imagen ajustada, o un papel mientras no hay.
@@ -578,7 +588,11 @@ fn paint_trash(
         for row in &rows {
             ui.horizontal(|ui| {
                 ui.strong(&row.name);
-                let color = if row.days_left == 0 { WARNING } else { egui::Color32::GRAY };
+                let color = if row.days_left == 0 {
+                    crate::theme::of(ui.ctx()).warning
+                } else {
+                    crate::theme::of(ui.ctx()).text_weak
+                };
                 ui.colored_label(color, &row.label);
                 if ui.button("Restaurar").clicked() {
                     requested.push(Intent::Restore(row.id));
@@ -748,7 +762,7 @@ fn paint_root_problem(ctx: &egui::Context, state: &mut ProjectsScreenRes, proble
         ui.add_space(8.0);
         ui.label(&problem.message);
         if let Some(note) = state.root_note() {
-            ui.colored_label(WARNING, note);
+            ui.colored_label(crate::theme::of(ui.ctx()).warning, note);
         }
         ui.add_space(4.0);
         egui::CollapsingHeader::new("Detalles").show(ui, |ui| {

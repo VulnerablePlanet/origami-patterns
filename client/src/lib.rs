@@ -61,6 +61,7 @@ pub mod folder_settings;
 pub mod generators_ui;
 pub mod gizmo_arc;
 pub mod history;
+pub mod icons;
 pub mod import_alert;
 pub mod input_gate;
 pub mod input_map;
@@ -95,9 +96,12 @@ pub mod read_only;
 pub mod refinement_policy;
 pub mod rename;
 pub mod selection;
+pub mod settings;
 #[cfg(test)]
 mod text_guards;
+pub mod theme;
 pub mod toasts;
+pub mod tool_palette;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod track_disk_cache;
 pub mod track_layers;

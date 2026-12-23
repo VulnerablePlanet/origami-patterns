@@ -115,32 +115,8 @@ const BORDER_OVERLAP_RATIO: f64 = 1e-6;
 /// en escorzo sigue siendo la que mejor lee un papel doblado.
 const DEFAULT_FOLDED_PITCH: f32 = -0.6;
 
-const PAPER_OUTLINE_COLOR: Color = Color::srgb(0.88, 0.88, 0.90);
-const GRID_COLOR: Color = Color::srgb(0.22, 0.22, 0.25);
-/// Diagonales 45° de la rejilla (7.1): aún más tenues que la rejilla H/V para
-/// no competir con los pliegues.
-const GRID_DIAGONAL_COLOR: Color = Color::srgb(0.17, 0.17, 0.20);
-/// Convención de colores de ORIPA (7.2): montaña ROJO, valle AZUL, auxiliar
-/// GRIS, selección VERDE, corte en PÚRPURA (como la "cross-line" de ORIPA). El
-/// rojo/azul se conservan (ya coincidían con el 3D, `fold_model`).
-const MOUNTAIN_COLOR: Color = Color::srgb(0.85, 0.25, 0.20);
-const VALLEY_COLOR: Color = Color::srgb(0.20, 0.45, 0.90);
-const MOUNTAIN_PREVIEW_COLOR: Color = Color::srgb(1.0, 0.55, 0.50);
-const VALLEY_PREVIEW_COLOR: Color = Color::srgb(0.55, 0.72, 1.0);
-/// Líneas de REFERENCIA/auxiliares (6.1): geometría de construcción, nunca
-/// pliegue — GRIS neutro (convención ORIPA), distinguible de montaña/valle.
-const REFERENCE_COLOR: Color = Color::srgb(0.55, 0.55, 0.58);
-/// CORTES kirigami (6.2): PÚRPURA (7.2, como la cross-line de ORIPA), con
-/// preview aclarado como las plumas.
-const CUT_COLOR: Color = Color::srgb(0.62, 0.35, 0.85);
-const CUT_PREVIEW_COLOR: Color = Color::srgb(0.80, 0.58, 0.98);
-/// Selección (6.3 → 7.2): VERDE para el elemento seleccionado (convención
-/// ORIPA), más claro para el hover; handles de extremo en el mismo verde.
-const SELECTED_COLOR: Color = Color::srgb(0.25, 0.85, 0.40);
-const HOVER_COLOR: Color = Color::srgb(0.55, 0.85, 0.60);
+/// Radio de los tiradores de extremo de un trazo seleccionado.
 const HANDLE_RADIUS_RENDER: f32 = 0.025;
-/// Rectángulo elástico del rubber-band.
-const RUBBER_BAND_COLOR: Color = Color::srgb(0.55, 0.75, 0.95);
 /// Crosshair del foco del diálogo de violaciones: CIAN (el rosa de antes se perdía entre los
 /// marcadores rojos y ámbar; el cian no es de ninguna marca ni de ningún pliegue).
 const FOCUS_COLOR: Color = Color::srgb(0.10, 0.95, 1.0);
@@ -2585,6 +2561,8 @@ pub struct EditorOverlay<'w> {
     pub mv: Res<'w, crate::mv_assign_ui::MvAssignRes>,
     /// «Ver marcas».
     pub marks: Res<'w, crate::final_figure_ui::MarksVisibleRes>,
+    /// Los colores del papel, la rejilla y los pliegues.
+    pub theme: Res<'w, crate::theme::ThemeRes>,
 }
 
 /// Escena del modo editor con gizmos (mismo camino de render que la vista 2D
@@ -2615,7 +2593,11 @@ pub fn draw_editor(
     mut gizmos: Gizmos,
     stage: Res<EditorStageRes>,
 ) {
-    let EditorOverlay { focus, grid_view, view, mv, marks } = overlay;
+    let EditorOverlay { focus, grid_view, view, mv, marks, theme } = overlay;
+    let p = theme.palette();
+    let ink = crate::theme::scene;
+    // Las señales (foco, imán, guías, vértices) son claras: sobre una hoja clara se oscurecen.
+    let mark = |c: Color| if p.dark { c } else { c.mix(&Color::BLACK, 0.45) };
     if !mode.0 {
         return;
     }
@@ -2652,11 +2634,11 @@ pub fn draw_editor(
             }
         };
         for (a, b) in editor::grid_lines_layout_extent(extent, steps.vertical, steps.horizontal) {
-            pintar(a, b, GRID_COLOR);
+            pintar(a, b, ink(p.grid));
         }
         if let Some(sd) = steps.diag45 {
             for (a, b) in editor::grid_diagonals_layout_extent(extent, sd) {
-                pintar(a, b, GRID_DIAGONAL_COLOR);
+                pintar(a, b, ink(p.grid_faint()));
             }
         }
     }
@@ -2664,8 +2646,8 @@ pub fn draw_editor(
     // el trazado aún no planariza (ver la decisión documentada en los
     // colores del módulo).
     let outline_color = match live.state {
-        LiveValidation::NotPlanar { .. } => PAPER_OUTLINE_NOT_PLANAR_COLOR,
-        LiveValidation::Planar { .. } => PAPER_OUTLINE_COLOR,
+        LiveValidation::NotPlanar { .. } => mark(PAPER_OUTLINE_NOT_PLANAR_COLOR),
+        LiveValidation::Planar { .. } => ink(p.sheet_edge),
     };
     let corners: Vec<_> =
         document.0.paper_outline().into_iter().map(editor::paper_point_to_render).collect();
@@ -2691,12 +2673,13 @@ pub fn draw_editor(
         let Some((radius, color)) = vertex_marker_style(marker, unassigned, marks.0) else {
             continue;
         };
-        gizmos.sphere(editor::paper_point_to_render(marker.position), radius, color);
+        gizmos.sphere(editor::paper_point_to_render(marker.position), radius, mark(color));
     }
     // El borde (franjas y abanicos rotos): una franja es un segmento con un punto en cada
     // extremo; un abanico, un punto. Los pinta el mismo overlay, bajo el mismo interruptor.
     for border in live.state.border_markers() {
         let Some((radius, color)) = border_marker_style(border, marks.0) else { continue };
+        let color = mark(color);
         let (a, b) =
             (editor::paper_point_to_render(border.from), editor::paper_point_to_render(border.to));
         gizmos.sphere(a, radius, color);
@@ -2717,21 +2700,21 @@ pub fn draw_editor(
         // Selección/hover (6.3) mandan sobre el color base del elemento.
         let selected = selection.0.is_selected(element.id);
         let color = if selected {
-            SELECTED_COLOR
+            ink(p.selected)
         } else if selection.0.hovered() == Some(element.id) {
-            HOVER_COLOR
+            ink(p.preview(p.selected))
         } else {
             match element.kind {
                 ElementKind::Crease { assignment: SegmentAssignment::Mountain, .. } => {
-                    MOUNTAIN_COLOR
+                    ink(p.mountain)
                 }
-                ElementKind::Crease { assignment: SegmentAssignment::Valley, .. } => VALLEY_COLOR,
-                ElementKind::Crease { assignment: SegmentAssignment::Cut, .. } => CUT_COLOR,
+                ElementKind::Crease { assignment: SegmentAssignment::Valley, .. } => ink(p.valley),
+                ElementKind::Crease { assignment: SegmentAssignment::Cut, .. } => ink(p.cut),
                 // «Sin plegar» no entra al documento (lo rechaza la integridad); gris por si acaso.
                 ElementKind::Crease { assignment: SegmentAssignment::Unfolded, .. } => {
-                    REFERENCE_COLOR
+                    ink(p.reference)
                 }
-                ElementKind::Reference { .. } => REFERENCE_COLOR,
+                ElementKind::Reference { .. } => ink(p.reference),
             }
         };
         gizmos.line(
@@ -2745,8 +2728,8 @@ pub fn draw_editor(
         if selected {
             // Handles de extremo: los puntos que la herramienta Seleccionar
             // puede agarrar para mover.
-            gizmos.sphere(editor::paper_point_to_render(p1), HANDLE_RADIUS_RENDER, SELECTED_COLOR);
-            gizmos.sphere(editor::paper_point_to_render(p2), HANDLE_RADIUS_RENDER, SELECTED_COLOR);
+            gizmos.sphere(editor::paper_point_to_render(p1), HANDLE_RADIUS_RENDER, ink(p.selected));
+            gizmos.sphere(editor::paper_point_to_render(p2), HANDLE_RADIUS_RENDER, ink(p.selected));
         }
     }
     // Guías (6.4): líneas que cruzan el papel entero.
@@ -2765,7 +2748,7 @@ pub fn draw_editor(
             gizmos.line(
                 editor::paper_point_to_render(a) + sink,
                 editor::paper_point_to_render(b) + sink,
-                GUIDE_COLOR,
+                mark(GUIDE_COLOR),
             );
         }
         // NOTA (no volver a añadirlos): aquí había TICKS de regla dibujados
@@ -2789,7 +2772,7 @@ pub fn draw_editor(
             gizmos.line(
                 editor::paper_point_to_render(corners[i]),
                 editor::paper_point_to_render(corners[(i + 1) % 4]),
-                RUBBER_BAND_COLOR,
+                ink(p.accent),
             );
         }
     }
@@ -2806,17 +2789,17 @@ pub fn draw_editor(
         gizmos.line(
             c + Vec3::new(-r * 1.6, 0.0, 0.0),
             c + Vec3::new(r * 1.6, 0.0, 0.0),
-            FOCUS_COLOR,
+            mark(FOCUS_COLOR),
         );
         gizmos.line(
             c + Vec3::new(0.0, 0.0, -r * 1.6),
             c + Vec3::new(0.0, 0.0, r * 1.6),
-            FOCUS_COLOR,
+            mark(FOCUS_COLOR),
         );
         // Doble anillo en el plano del papel: se lee como «aquí», no como otra marca.
         let flat = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
-        gizmos.circle(Isometry3d::new(c, flat), r, FOCUS_COLOR);
-        gizmos.circle(Isometry3d::new(c, flat), r * 0.55, FOCUS_COLOR);
+        gizmos.circle(Isometry3d::new(c, flat), r, mark(FOCUS_COLOR));
+        gizmos.circle(Isometry3d::new(c, flat), r * 0.55, mark(FOCUS_COLOR));
     }
     // Preview del arrastre en curso, ya snapeado (lo que se guardará), con
     // indicador visual del snap capturado cuando NO es rejilla (6.1): el
@@ -2825,17 +2808,17 @@ pub fn draw_editor(
         let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
         if let Some((a, b, kind)) = snapped_stroke(&document.0, g, ctrl) {
             let color = match pen.0 {
-                SegmentAssignment::Mountain => MOUNTAIN_PREVIEW_COLOR,
-                SegmentAssignment::Valley => VALLEY_PREVIEW_COLOR,
-                SegmentAssignment::Cut => CUT_PREVIEW_COLOR,
-                SegmentAssignment::Unfolded => REFERENCE_COLOR,
+                SegmentAssignment::Mountain => ink(p.preview(p.mountain)),
+                SegmentAssignment::Valley => ink(p.preview(p.valley)),
+                SegmentAssignment::Cut => ink(p.preview(p.cut)),
+                SegmentAssignment::Unfolded => ink(p.reference),
             };
             gizmos.line(editor::paper_point_to_render(a), editor::paper_point_to_render(b), color);
             if !matches!(kind, SnapKind::Grid | SnapKind::Raw) {
                 gizmos.sphere(
                     editor::paper_point_to_render(b),
                     SNAP_INDICATOR_RADIUS,
-                    SNAP_INDICATOR_COLOR,
+                    mark(SNAP_INDICATOR_COLOR),
                 );
             }
         }
@@ -2851,7 +2834,7 @@ pub fn draw_editor(
                         gizmos.sphere(
                             editor::paper_point_to_render(*p),
                             AXIOM_PICK_RADIUS,
-                            AXIOM_PICK_COLOR,
+                            mark(AXIOM_PICK_COLOR),
                         );
                     }
                     axiom_tool::Pick::Line(l) => {
@@ -2859,7 +2842,7 @@ pub fn draw_editor(
                             gizmos.line(
                                 editor::paper_point_to_render(a),
                                 editor::paper_point_to_render(b),
-                                AXIOM_PICK_COLOR,
+                                mark(AXIOM_PICK_COLOR),
                             );
                         }
                     }
