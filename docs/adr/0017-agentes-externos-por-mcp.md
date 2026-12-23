@@ -49,10 +49,18 @@
 - Cada petición DESPIERTA el bucle de la ventana, que dormita con el foco en la terminal.
 - Lecturas resumidas y paginadas (100 trazos por defecto, 500 como mucho).
 - Cálculos pesados: dos a la vez y 45 s como máximo, por debajo de los 60 s con los que
-  Codex abandona. Se cancelan si el agente se va, salvo el diseño desde un árbol, que no
-  sabe parar: se limita a 24 nodos y sigue ocupando su plaza hasta acabar.
+  Codex abandona. Todos se cancelan si vence el plazo o el agente se va.
 - `validate` hace solo las comprobaciones locales: la completa tarda más de un minuto con
   886 pliegues.
+
+## Diseñar una figura
+
+`design_from_tree` recibe PARTES con nombre («cabeza de 2, sale del cuello», «patas de 3, por
+parejas»), no coordenadas: un modelo de lenguaje describe bien un esqueleto y calcula mal
+posiciones, y con coordenadas a ojo ni las longitudes salen enteras ni los lados iguales.
+`editor_core::tree_parts` dibuja el árbol y el patrón sale por el mismo camino que «Generar patrón
+2D». El árbol queda en el documento: el usuario lo retoca en la pestaña Árbol y el agente puede
+diseñar otra vez a partir de él, sin `parts`.
 
 ## Seguridad
 

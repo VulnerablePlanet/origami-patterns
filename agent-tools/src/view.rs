@@ -51,6 +51,9 @@ pub struct Region {
 pub struct DocumentView {
     pub paper: PaperView,
     pub counts: Counts,
+    /// El árbol del que sale el patrón; solo con los trazos y si hay uno.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tree: Option<TreeView>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub elements: Vec<ElementView>,
     /// Cuántos trazos cumplen el filtro.
@@ -58,6 +61,33 @@ pub struct DocumentView {
     /// Por dónde seguir; ausente si no queda nada.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_offset: Option<usize>,
+}
+
+/// Los huesos del árbol dibujado. El nodo 0 es el cuerpo.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct TreeView {
+    pub tips: usize,
+    pub bones: Vec<BoneView>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct BoneView {
+    pub from: usize,
+    pub to: usize,
+    pub length: f64,
+}
+
+fn tree_view(doc: &EditorDocument) -> Option<TreeView> {
+    let tree = doc.tree();
+    let bones = tree.edges().iter().enumerate().map(|(i, e)| BoneView {
+        from: e.a,
+        to: e.b,
+        length: (1e3 * tree.edge_length(i).unwrap_or(0.0)).round() / 1e3,
+    });
+    (!tree.is_empty()).then(|| TreeView {
+        tips: (0..tree.nodes().len()).filter(|&i| tree.degree(i) == 1).count(),
+        bones: bones.collect(),
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -178,6 +208,7 @@ pub fn document_view(
     Ok(DocumentView {
         paper: PaperView { width, height, outline },
         counts,
+        tree: if wanted { tree_view(doc) } else { None },
         next_offset: (wanted && end < matching.len()).then_some(end),
         matching: matching.len(),
         elements,

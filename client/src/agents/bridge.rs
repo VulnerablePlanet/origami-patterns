@@ -15,12 +15,14 @@ use crate::editor::BuildFeedback;
 use crate::editor_ui::{
     view_after_history, EditorDocumentRes, EditorFeedbackRes, EditorGestureRes,
     EditorGuideGestureRes, EditorHistoryRes, EditorModeRes, EditorSelectGestureRes,
-    EditorSelectionRes, EditorViewRes,
+    EditorSelectionRes, EditorStageRes, EditorViewRes,
 };
 use crate::project_session::ProjectSessionRes;
+use crate::tree_view::EditorTreeRes;
 use crate::ui::UiActionMsg;
 use crate::ui_panel::UiAction;
 use editor_core::document::EditorDocument;
+use editor_core::stage::DesignStage;
 
 /// Peticiones por fotograma: una ráfaga no debe congelar la ventana.
 const PER_FRAME: usize = 16;
@@ -50,6 +52,8 @@ pub struct Editor<'w> {
     draw: Res<'w, EditorGestureRes>,
     select: Res<'w, EditorSelectGestureRes>,
     guide: Res<'w, EditorGuideGestureRes>,
+    tree: Res<'w, EditorTreeRes>,
+    stage: ResMut<'w, EditorStageRes>,
     simulation: ResMut<'w, SimulationRequestRes>,
     actions: MessageWriter<'w, UiActionMsg>,
 }
@@ -76,7 +80,10 @@ impl Editor<'_> {
 
     fn in_gesture(&self) -> bool {
         self.in_editor()
-            && (self.draw.0.is_some() || self.select.0.is_some() || self.guide.0.is_some())
+            && (self.draw.0.is_some()
+                || self.select.0.is_some()
+                || self.guide.0.is_some()
+                || self.tree.in_gesture())
     }
 
     fn serve(&mut self, request: Request) -> Result<Snapshot, ToolError> {
@@ -89,8 +96,12 @@ impl Editor<'_> {
         match request {
             Request::Read => {}
             Request::Commit(commit) => {
-                let Commit { base, next } = *commit;
+                let Commit { base, mut next } = *commit;
                 self.writable(&base)?;
+                // Un patrón con otra rejilla se deja como al generarlo desde el editor.
+                if next.grid_families() != self.document.0.grid_families() {
+                    crate::file_io::ensure_usable_grid(&mut next);
+                }
                 self.show(next);
                 self.history.0.push_if_changed(self.document.0.clone());
             }
@@ -143,6 +154,12 @@ impl Editor<'_> {
         self.view.0 =
             view_after_history(self.view.0, self.document.0.paper_extent(), next.paper_extent());
         self.selection.0.retain_existing(|id| next.element(id).is_some());
+        // Con la pestaña Árbol delante no se verían los pliegues nuevos.
+        if self.stage.0.current() == DesignStage::Tree
+            && next.elements() != self.document.0.elements()
+        {
+            self.stage.0.go(DesignStage::Pattern);
+        }
         self.document.0 = next;
         self.feedback.0 = BuildFeedback::Idle;
         // El 3D enseña el patrón que se construyó, no este: sin volver al editor el usuario no
@@ -260,6 +277,26 @@ mod tests {
         assert_eq!(undone.document, start);
         let err = ask(&mut app, Request::Undo { base: Box::new(start) }).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
+    }
+
+    /// GARANTIZA que con la pestaña Árbol delante un patrón nuevo se VE, que un cambio solo del
+    /// árbol no mueve al usuario de sitio, y que la rejilla del patrón se puede usar.
+    #[test]
+    fn un_patron_nuevo_pasa_a_su_pestana() {
+        let mut app = app();
+        let stage = |app: &App| app.world().resource::<EditorStageRes>().0.current();
+        app.world_mut().resource_mut::<EditorStageRes>().0.go(DesignStage::Tree);
+        let start = doc(&app);
+        let mut tree_only = start.clone();
+        tree_only.set_tree(editor_core::tree_templates::TreeTemplate::Star(4).build());
+        assert_eq!(commit(&mut app, start, tree_only.clone()), None);
+        assert_eq!(stage(&app), DesignStage::Tree);
+        let mut next = with_fold(tree_only.clone(), 0.5);
+        next.set_grid_divisions(4 * crate::file_io::MAX_PRACTICAL_GRID_DIVISIONS).unwrap();
+        assert_eq!(commit(&mut app, tree_only, next), None);
+        assert_eq!(stage(&app), DesignStage::Pattern);
+        let now = doc(&app).grid_divisions();
+        assert!(now <= crate::file_io::MAX_PRACTICAL_GRID_DIVISIONS, "{now}");
     }
 
     /// GARANTIZA que el agente no pisa lo que el usuario dibujó mientras tanto.

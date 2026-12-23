@@ -166,6 +166,11 @@ impl Default for EditorTreeRes {
 }
 
 impl EditorTreeRes {
+    /// Hay un arrastre a medias: el árbol del documento está cambiando.
+    pub fn in_gesture(&self) -> bool {
+        self.gesture.is_some()
+    }
+
     fn only(&self) -> Option<usize> {
         match self.selected[..] {
             [i] => Some(i),

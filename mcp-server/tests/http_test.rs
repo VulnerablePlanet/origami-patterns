@@ -251,6 +251,49 @@ fn un_agente_dibuja_valida_y_deshace() {
     assert_eq!(rig.call("history", undo).unwrap_err()["code"], "conflict");
 }
 
+/// GARANTIZA el recorrido de una figura por la red: se describe, se diseña, se lee el árbol y
+/// generar otra cosa no lo borra.
+#[test]
+fn un_agente_disena_una_figura_con_palabras() {
+    let rig = Rig::new();
+    let bird = json!({"figure": {"parts": [
+        {"name": "head", "length": 3},
+        {"name": "tail", "length": 2},
+        {"name": "wings", "length": 4, "pair": true}
+    ]}});
+    let made = rig.call("design_from_tree", bird).unwrap();
+    assert_eq!(made["design"]["tips"], 4);
+    assert_eq!(made["design"]["symmetric"], true);
+    assert_eq!(rig.call("validate", json!({})).unwrap()["locally_flat_foldable"], true);
+    let tree = |rig: &Rig| rig.call("get_document", json!({})).unwrap()["tree"].clone();
+    assert_eq!(tree(&rig)["bones"].as_array().unwrap().len(), 4);
+    let again = rig.call("design_from_tree", json!({})).unwrap();
+    assert_eq!(again["revision"], made["revision"], "mismo árbol, mismo patrón");
+    rig.call(
+        "generate_pattern",
+        json!({"pattern": {"type": "waterbomb", "cells": 1, "cell_size": 1}}),
+    )
+    .unwrap();
+    assert_eq!(tree(&rig)["tips"], 4);
+    let err = rig.call("design_from_tree", json!({"figure": {"parts": []}})).unwrap_err();
+    assert_eq!((&err["code"], &err["retryable"]), (&json!("invalid_input"), &json!(false)));
+}
+
+/// GARANTIZA que un diseño largo se corta en el plazo y suelta su plaza: el siguiente cálculo entra.
+#[test]
+fn un_diseno_que_pasa_del_plazo_se_cancela_de_verdad() {
+    let rig = Rig::with(|c| c.compute_timeout = Duration::from_millis(1));
+    let parts: Vec<Value> = (0..8)
+        .map(|i| json!({"name": format!("p{i}"), "length": 3 + i % 3, "pair": true}))
+        .collect();
+    for _ in 0..4 {
+        let err = rig.call("design_from_tree", json!({"figure": {"parts": parts}})).unwrap_err();
+        assert_eq!(err["code"], "timeout", "{err}");
+        std::thread::sleep(Duration::from_millis(1500));
+    }
+    assert_eq!(rig.window.lock().unwrap().commits, 0);
+}
+
 /// GARANTIZA que quien escribe sobre algo que ya cambió se entera y no pisa nada.
 #[test]
 fn una_revision_vieja_es_un_conflicto_y_no_escribe() {

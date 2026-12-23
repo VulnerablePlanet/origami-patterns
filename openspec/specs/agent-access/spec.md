@@ -52,6 +52,26 @@ Cada escritura MUST ser una entrada de deshacer. En solo lectura MUST poderse le
 - WHEN el usuario pulsa Ctrl+Z
 - THEN vuelve el dibujo anterior
 
+### Requirement: diseñar una figura descrita con palabras
+
+`design_from_tree` MUST aceptar partes con nombre, longitud y pareja, sin coordenadas, y MUST dejar en el documento el árbol del que sale el patrón. Sin partes MUST usar el árbol dibujado. El resultado MUST decir si salió simétrico y cuánto se aparta de las longitudes pedidas. El cálculo MUST poder cancelarse. [P]
+
+#### Scenario: un cuadrúpedo
+- GIVEN una hoja en blanco
+- WHEN el agente describe cabeza, cadera, cola y dos pares de patas
+- THEN el patrón pliega plano, es simétrico y tiene seis puntas
+- AND el árbol aparece en la pestaña Árbol
+
+#### Scenario: el usuario retoca el árbol
+- GIVEN un patrón diseñado por el agente y una pata alargada después por el usuario
+- WHEN el agente diseña sin partes
+- THEN el patrón sale del árbol del usuario
+
+#### Scenario: pestaña Árbol delante
+- GIVEN el usuario en la pestaña Árbol
+- WHEN un agente cambia los pliegues
+- THEN la ventana pasa a la pestaña del patrón
+
 ### Requirement: la ventana no se bloquea
 
 El cálculo MUST ocurrir fuera del hilo de la ventana, con plazo y como mucho dos a la vez. Las lecturas MUST ir paginadas. [P]

@@ -5,15 +5,14 @@
 use editor_core::assign_apply::{apply_assignment, crease_elements};
 use editor_core::assign_plan::{assign_plan, Recalc};
 use editor_core::document::EditorDocument;
-use editor_core::generators::{self, GeneratorError};
-use editor_core::tree_sketch::TreeSketch;
+use editor_core::generators::{self, GeneratorError, TreePatternJob};
+use editor_core::tree_parts::{sketch_from_parts, Part};
 use engine::border_fold::border_defects;
 use engine::flat_fold::local_flat_foldability_check;
 use engine::kawasaki::kawasaki_check;
 use engine::maekawa::maekawa_check;
 use engine::validate::ValidationConfig;
 use figure_protocol::{run_assign, AssignRequest, AssignVerdict, Culprit, CulpritGeom};
-use nalgebra::Point2;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -113,37 +112,110 @@ fn generator_error(e: GeneratorError) -> ToolError {
     ToolError::new(code, e.to_string())
 }
 
-/// A stick figure: the engine derives a crease pattern whose folded base has one flap per leaf.
+/// One bone of a stick figure. If nothing grows from it, it is a tip and becomes a paper flap.
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 #[schemars(inline)]
-pub struct TreeRequest {
-    /// Joints and tips. Only the distances between connected nodes matter.
-    pub nodes: Vec<Pt>,
-    /// Pairs of node indices (0-based). Must form a tree: connected, without cycles.
-    pub edges: Vec<[usize; 2]>,
-    /// Side of the square paper.
-    pub paper_size: f64,
+pub struct PartSpec {
+    /// Unique name, e.g. "head".
+    pub name: String,
+    /// The part it grows from; must come earlier in the list. Default: "body", the central point.
+    pub from: Option<String>,
+    /// Relative length. Use small whole numbers: they are kept exactly.
+    pub length: f64,
+    /// true = one on each side, left and right (legs, wings, ears). Whatever grows from a pair is
+    /// on both sides too.
+    #[serde(default)]
+    pub pair: bool,
 }
 
-/// Nodos de un árbol: el empaquetado crece muy deprisa y no se puede cancelar.
-const MAX_TREE_NODES: usize = 24;
+/// The figure to design: a stick figure seen from above, tips are the points of the folded model.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields, default)]
+#[schemars(inline)]
+pub struct FigureRequest {
+    /// The bones. Omit it to use the tree the user has drawn (see "tree" in get_document).
+    pub parts: Option<Vec<PartSpec>>,
+    /// Side of the square paper. Default: the size of the current sheet.
+    pub paper_size: Option<f64>,
+    /// Look for a left-right symmetric pattern when the figure allows it (default true).
+    pub symmetric: Option<bool>,
+}
 
-pub fn design_from_tree(req: &TreeRequest) -> Result<EditorDocument, ToolError> {
-    if req.nodes.len() > MAX_TREE_NODES {
-        return Err(ToolError::invalid(format!("un árbol admite hasta {MAX_TREE_NODES} nodos")));
+/// Cómo salió el diseño, para que el agente se lo cuente al usuario y sepa qué ajustar.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DesignSummary {
+    pub tips: usize,
+    /// Lado del papel en unidades de longitud: cuanto menor, más grande sale la figura.
+    pub grid: u32,
+    /// Ausente si no se pidió simetría o la figura no la tiene.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symmetric: Option<bool>,
+    /// Lo que más se aparta un hueso de lo pedido, en tanto por ciento.
+    pub length_error_percent: f64,
+}
+
+/// Tope de nodos. El plazo corta los cálculos largos; esto, los disparates.
+const MAX_TREE_NODES: usize = 64;
+
+/// De la figura al patrón, por el mismo camino que «Generar patrón 2D». El árbol queda en el
+/// documento: el usuario lo ve y lo retoca en la pestaña Árbol.
+pub fn design_from_tree(
+    doc: &EditorDocument,
+    req: &FigureRequest,
+    mut keep_going: impl FnMut() -> bool,
+) -> Result<(EditorDocument, DesignSummary), ToolError> {
+    let sketch = match &req.parts {
+        Some(parts) => {
+            let parts: Vec<Part> = parts
+                .iter()
+                .map(|p| Part {
+                    name: p.name.clone(),
+                    from: p.from.clone(),
+                    length: p.length,
+                    pair: p.pair,
+                })
+                .take(MAX_TREE_NODES + 1)
+                .collect();
+            sketch_from_parts(&parts).map_err(ToolError::invalid)?
+        }
+        None if doc.tree().is_empty() => {
+            return Err(ToolError::invalid(
+                "no hay ningún árbol dibujado: describe la figura en parts",
+            ));
+        }
+        None => doc.tree().clone(),
+    };
+    if sketch.nodes().len() > MAX_TREE_NODES {
+        return Err(ToolError::invalid(format!("una figura admite hasta {MAX_TREE_NODES} nodos")));
     }
-    if req.nodes.iter().any(|p| !p.x.is_finite() || !p.y.is_finite()) {
-        return Err(ToolError::invalid("hay nodos con coordenadas no finitas"));
-    }
-    let mut sketch = TreeSketch::new();
-    for p in &req.nodes {
-        sketch.add_node(Point2::new(p.x, p.y));
-    }
-    for [a, b] in &req.edges {
-        sketch.connect(*a, *b).map_err(|e| ToolError::invalid(e.to_string()))?;
-    }
-    generators::tree_design_from_sketch(&sketch, req.paper_size).map_err(generator_error)
+    let paper = req.paper_size.unwrap_or_else(|| doc.paper_size());
+    // Un árbol a medias o un papel imposible: cosa de los argumentos, no de la geometría.
+    let mut job = TreePatternJob::new(&sketch, paper, req.symmetric.unwrap_or(true))
+        .map_err(|e| ToolError::invalid(e.to_string()))?;
+    let outcome = loop {
+        if !keep_going() {
+            return Err(ToolError::new(ErrorCode::Timeout, "cálculo cancelado; no se cambió nada"));
+        }
+        if let Some(outcome) = job.step(&mut keep_going) {
+            break outcome;
+        }
+    };
+    let made = match outcome {
+        Err(_) if !keep_going() => {
+            return Err(ToolError::new(ErrorCode::Timeout, "cálculo cancelado; no se cambió nada"));
+        }
+        other => other.map_err(generator_error)?,
+    };
+    let summary = DesignSummary {
+        tips: (0..sketch.nodes().len()).filter(|&i| sketch.degree(i) == 1).count(),
+        grid: made.grid,
+        symmetric: made.symmetric,
+        length_error_percent: (1000.0 * made.length_error).round() / 10.0,
+    };
+    let mut next = made.document;
+    next.set_tree(sketch);
+    Ok((next, summary))
 }
 
 /// Un problema del patrón, con su sitio en el papel cuando lo tiene.

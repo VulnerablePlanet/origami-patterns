@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_tools::compute::{self, GenerateRequest, TreeRequest};
+use agent_tools::compute::{self, FigureRequest, GenerateRequest};
 use agent_tools::edit::{apply_edits, EditOp};
 use agent_tools::view::{document_view, revision, DocumentQuery};
 use agent_tools::{ErrorCode, ToolError};
@@ -28,8 +28,11 @@ rounded coordinates are fine.\n\
 - Send many edits in ONE edit_document call: it is atomic and a single undo step.\n\
 - Pass expected_revision when an edit depends on what you read. On a conflict error, read again \
 and redo it: the user or another agent changed the pattern.\n\
-- To design a figure: design_from_tree or generate_pattern, then validate, then simulate_3d. If \
-folds have no valid mountain/valley, call assign_folds.\n\
+- To design a figure (animal, insect, person): describe its skeleton to design_from_tree. The \
+result already has mountains and valleys and folds flat. The user can then adjust the same tree \
+in the Tree tab; call design_from_tree without parts to use their version.\n\
+- For tessellations use generate_pattern. For patterns you draw yourself: edit_document, then \
+assign_folds, then validate. simulate_3d folds any of them in the user's window.\n\
 - An error with retryable=false will fail again with the same arguments.";
 
 /// Cálculos pesados a la vez, entre todos los agentes: el resto de la máquina es del usuario.
@@ -74,7 +77,8 @@ struct GenerateArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 struct DesignArgs {
-    tree: TreeRequest,
+    #[serde(default)]
+    figure: FigureRequest,
     /// Fail with a conflict unless the document still has this revision.
     #[serde(default)]
     expected_revision: Option<String>,
@@ -151,7 +155,12 @@ impl Tools {
         let pattern = args.pattern;
         answer(async {
             let (saved, ()) = self
-                .replace(args.expected_revision, move |_, _| Ok((compute::generate(&pattern)?, ())))
+                .replace(args.expected_revision, move |from, _| {
+                    let mut next = compute::generate(&pattern)?;
+                    // Como en el editor: generar cambia los pliegues, no el árbol del usuario.
+                    next.set_tree(from.tree().clone());
+                    Ok((next, ()))
+                })
                 .await?;
             Ok(changed(&saved))
         })
@@ -159,18 +168,20 @@ impl Tools {
     }
 
     #[tool(
-        description = "Replace the pattern with one computed from a stick figure: each tip becomes a flap of that length. Up to 24 nodes. The previous pattern can be undone.",
+        description = "Design an origami base from a stick figure: name the parts (neck, head, legs as a pair...) with their lengths and get a complete, flat-foldable crease pattern with one flap per tip, symmetric when the figure is. Replaces the current pattern (undoable). Usually takes seconds; above 10 tips it can take 10 to 30 s (limit: 45 s).",
         annotations(title = "Design from tree", destructive_hint = false, open_world_hint = false)
     )]
     async fn design_from_tree(&self, Parameters(args): Parameters<DesignArgs>) -> Answer {
-        let tree = args.tree;
+        let figure = args.figure;
         answer(async {
-            let (saved, ()) = self
-                .replace(args.expected_revision, move |_, _| {
-                    Ok((compute::design_from_tree(&tree)?, ()))
+            let (saved, summary) = self
+                .replace(args.expected_revision, move |doc, cancelled| {
+                    compute::design_from_tree(&doc, &figure, || !cancelled.load(Ordering::Relaxed))
                 })
                 .await?;
-            Ok(changed(&saved))
+            let mut out = changed(&saved);
+            out["design"] = value(summary);
+            Ok(out)
         })
         .await
     }

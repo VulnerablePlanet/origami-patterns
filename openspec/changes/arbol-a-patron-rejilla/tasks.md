@@ -26,8 +26,9 @@
 
 ## Fase 5: editor y MCP
 - [x] Conectar la pestaña Árbol, en segundo plano y cancelable
-- [ ] Probarlo a mano en la aplicación real
-- [ ] Herramienta MCP `design_from_tree` (rama `feat/servidor-mcp-agentes`)
+- [x] Probarlo a mano en la aplicación real
+- [x] Herramienta MCP `design_from_tree` con partes en palabras (rama `feat/mcp-arbol-a-patron`)
+- [ ] Probar la herramienta en la aplicación real con un agente
 
 ## Fase 6: animación 3D
 - [x] La barra llega al 100 % en los 16 patrones medidos

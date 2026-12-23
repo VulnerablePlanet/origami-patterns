@@ -1,6 +1,6 @@
 //! El contrato que ve un agente externo (ADR-0017).
 
-use agent_tools::compute::{self, GenerateRequest, TreeRequest};
+use agent_tools::compute::{self, FigureRequest, GenerateRequest};
 use agent_tools::edit::{apply_edits, EditOp, FoldKind, LineKind, Pt};
 use agent_tools::view::{document_view, revision, DocumentQuery};
 use agent_tools::ErrorCode;
@@ -177,18 +177,61 @@ fn los_generadores_producen_patrones_que_cierran() {
     assert_eq!(compute::generate(&huge).unwrap_err().code, ErrorCode::InvalidInput);
 }
 
-/// GARANTIZA el camino de la FORMA al patrón y que un ciclo se explica.
+fn figure(json: serde_json::Value) -> FigureRequest {
+    serde_json::from_value(json).unwrap()
+}
+
+/// GARANTIZA el camino de la FORMA al patrón: un cuadrúpedo descrito con palabras da un patrón
+/// que pliega plano (certificado aparte), simétrico y con las longitudes pedidas; el árbol queda
+/// en el documento para que el usuario lo retoque, y diseñar otra vez sin `parts` lo usa.
 #[test]
-fn un_arbol_da_un_patron_y_un_ciclo_se_rechaza() {
-    let nodes: Vec<Pt> = [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0), (0.0, -1.0)]
-        .map(|(x, y)| Pt { x, y })
-        .to_vec();
-    let star = TreeRequest {
-        nodes: nodes.clone(),
-        edges: vec![[0, 1], [0, 2], [0, 3], [0, 4]],
-        paper_size: 2.0,
-    };
-    assert!(compute::validate(&compute::design_from_tree(&star).unwrap()).closes);
-    let cycle = TreeRequest { nodes, edges: vec![[0, 1], [1, 2], [2, 0]], paper_size: 2.0 };
-    assert_eq!(compute::design_from_tree(&cycle).unwrap_err().code, ErrorCode::InvalidInput);
+fn una_figura_con_palabras_da_un_patron_simetrico_que_pliega_plano() {
+    use engine::flat_diagnosis::{diagnose_flat, FlatVerdict};
+    let deer = figure(json!({"parts": [
+        {"name": "head", "length": 2},
+        {"name": "hip", "from": "body", "length": 3},
+        {"name": "tail", "from": "hip", "length": 1},
+        {"name": "front legs", "length": 3, "pair": true},
+        {"name": "hind legs", "from": "hip", "length": 3, "pair": true}
+    ]}));
+    let (doc, summary) = compute::design_from_tree(&sheet(), &deer, || true).unwrap();
+    assert_eq!((summary.tips, summary.symmetric), (6, Some(true)));
+    assert_eq!(summary.length_error_percent, 0.0);
+    assert_eq!(doc.paper_extent(), (2.0, 2.0), "la hoja que ya había");
+    let cp = doc.to_crease_pattern().unwrap();
+    assert_eq!(diagnose_flat(&cp, &Default::default()).verdict, FlatVerdict::Flat);
+    assert!(compute::validate(&doc).locally_flat_foldable);
+
+    let view = document_view(&doc, &DocumentQuery::default()).unwrap();
+    let tree = view.tree.unwrap();
+    assert_eq!((tree.tips, tree.bones.len()), (6, 7));
+    assert_eq!(tree.bones[1].length, 3.0);
+    let summary_only = DocumentQuery { elements: Some(false), ..Default::default() };
+    assert!(document_view(&doc, &summary_only).unwrap().tree.is_none());
+
+    let again = figure(json!({"paper_size": 5, "symmetric": false}));
+    let (other, summary) = compute::design_from_tree(&doc, &again, || true).unwrap();
+    assert_eq!((other.tree(), other.paper_size()), (doc.tree(), 5.0));
+    assert_eq!(summary.symmetric, None);
+}
+
+/// GARANTIZA que cada error dice qué corregir, que se puede cancelar y que un campo mal escrito
+/// no se ignora.
+#[test]
+fn una_figura_imposible_se_explica_y_el_calculo_se_cancela() {
+    let fail = |json| compute::design_from_tree(&sheet(), &figure(json), || true).unwrap_err();
+    let err = fail(json!({}));
+    assert!(err.code == ErrorCode::InvalidInput && err.message.contains("parts"), "{err}");
+    let err = fail(json!({"parts": [{"name": "leg", "from": "hip", "length": 1}]}));
+    assert!(err.code == ErrorCode::InvalidInput && err.message.contains("«hip»"), "{err}");
+    let one = json!([{"name": "leg", "length": 1}]);
+    assert_eq!(fail(json!({"parts": one, "paper_size": 0})).code, ErrorCode::InvalidInput);
+    let many: Vec<_> = (0..200).map(|i| json!({"name": format!("{i}"), "length": 1})).collect();
+    assert_eq!(fail(json!({"parts": many})).code, ErrorCode::InvalidInput);
+
+    let star = figure(json!({"parts": [{"name": "arm", "length": 1, "pair": true}]}));
+    let err = compute::design_from_tree(&sheet(), &star, || false).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Timeout);
+    let typo = json!({"parts": [{"name": "arm", "length": 1, "paired": true}]});
+    assert!(serde_json::from_value::<FigureRequest>(typo).is_err());
 }

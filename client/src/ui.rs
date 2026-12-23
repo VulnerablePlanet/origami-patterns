@@ -115,8 +115,8 @@ pub fn workspace_ui(
     mut contexts: EguiContexts,
     inference: Res<InferenceStateRes>,
     editor_feedback: Res<EditorFeedbackRes>,
-    editor_mode: Res<EditorModeRes>,
-    stage: Res<crate::editor_ui::EditorStageRes>,
+    // En una tupla porque Bevy admite 16 parámetros.
+    (editor_mode, stage): (Res<EditorModeRes>, Res<crate::editor_ui::EditorStageRes>),
     pen: Res<EditorPenRes>,
     cursor: Res<EditorCursorRes>,
     file_status: Res<crate::file_io::FileStatusRes>,

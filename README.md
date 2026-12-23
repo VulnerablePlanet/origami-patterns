@@ -256,7 +256,8 @@ edita el proyecto abierto, y ves cada cambio en el lienzo (ADR-0017).
 1. Abre un proyecto y pulsa **«Agentes»** en la barra. Marca «Permitir agentes en este equipo»
    (viene apagado).
 2. Pulsa «Copiar» junto a tu herramienta y pega el texto donde indica. Solo hace falta una vez.
-3. Pídele, por ejemplo: «dibuja un Miura de 3×3 y compruébalo» o «calcula montes y valles».
+3. Pídele, por ejemplo: «diseña un ciervo con cuernos», «dibuja un Miura de 3×3 y compruébalo» o
+   «calcula montes y valles». El esqueleto de la figura queda en la pestaña Árbol para retocarlo.
 
 Cada llamada es UN Ctrl+Z. El agente puede leer (`get_document`), dibujar y editar
 (`edit_document`), generar (`generate_pattern`, `design_from_tree`), asignar montes y valles
