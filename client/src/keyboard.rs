@@ -61,10 +61,9 @@ pub fn neighbor_after_removal(removed: usize, remaining: usize) -> Option<usize>
 /// Los puestos de la pantalla de proyectos que el pintado anota cuando tienen el foco.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Stop {
+    Settings,
     NewProject,
     Import,
-    /// Solo escritorio.
-    FolderSettings,
     Trash,
     Search,
     Sort,
@@ -145,23 +144,24 @@ pub(crate) mod tests {
 
     /// El orden de Tab que debe seguir el pintado de la lista de proyectos (lo
     /// comprueba el test de pintado con teclas reales): de arriba abajo y las
-    /// tarjetas al final. `desktop` añade «Carpeta de proyectos…».
-    pub(crate) fn tab_order(desktop: bool, cards: usize) -> Vec<Stop> {
-        let mut order = vec![Stop::NewProject, Stop::Import];
-        if desktop {
-            order.push(Stop::FolderSettings);
-        }
-        order.extend([Stop::Trash, Stop::Search, Stop::Sort]);
+    /// tarjetas al final.
+    pub(crate) fn tab_order(cards: usize) -> Vec<Stop> {
+        let mut order = vec![
+            Stop::Settings,
+            Stop::NewProject,
+            Stop::Import,
+            Stop::Trash,
+            Stop::Search,
+            Stop::Sort,
+        ];
         order.extend((0..cards).map(Stop::Card));
         order
     }
 
     #[test]
     fn el_orden_de_tab_va_de_arriba_abajo_y_las_tarjetas_al_final() {
-        let order = tab_order(true, 2);
-        assert_eq!(order[0], Stop::NewProject);
-        assert_eq!(order[2], Stop::FolderSettings);
+        let order = tab_order(2);
+        assert_eq!(order[..2], [Stop::Settings, Stop::NewProject]);
         assert_eq!(order.last(), Some(&Stop::Card(1)));
-        assert!(!tab_order(false, 0).contains(&Stop::FolderSettings), "la web no la tiene");
     }
 }

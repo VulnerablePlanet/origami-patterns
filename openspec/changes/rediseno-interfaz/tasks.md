@@ -8,4 +8,5 @@
 - [x] Barra superior con pestañas e iconos; engranaje en la lista de proyectos
 - [x] Capturas sin ventana para revisar el diseño (`client/tests/screens.rs`)
 - [ ] Prueba manual en la aplicación real (escritorio y web)
-- [ ] Temas creados por el usuario
+- [x] Temas creados por el usuario (`theme::custom`, `settings::themes`)
+- [x] «Carpeta de proyectos…» fuera de la lista: vive en los ajustes

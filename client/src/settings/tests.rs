@@ -3,7 +3,7 @@ use super::*;
 fn press(
     ctx: &egui::Context,
     events: Vec<egui::Event>,
-    section: &mut Section,
+    view: &mut View,
     values: &mut Preferences,
 ) -> (bool, egui::FullOutput) {
     let mut keep = true;
@@ -12,7 +12,7 @@ fn press(
         events,
         ..Default::default()
     };
-    let out = ctx.run(input, |ctx| keep = window(ctx, section, values, |_, _| {}));
+    let out = ctx.run(input, |ctx| keep = window(ctx, view, values, |_, _| {}));
     (keep, out)
 }
 
@@ -29,9 +29,9 @@ fn place(out: &egui::FullOutput, needle: &str) -> Option<egui::Pos2> {
     out.shapes.iter().find_map(|s| walk(&s.shape, needle))
 }
 
-fn click(ctx: &egui::Context, needle: &str, section: &mut Section, values: &mut Preferences) {
-    press(ctx, vec![], section, values);
-    let (_, out) = press(ctx, vec![], section, values);
+fn click(ctx: &egui::Context, needle: &str, view: &mut View, values: &mut Preferences) {
+    press(ctx, vec![], view, values);
+    let (_, out) = press(ctx, vec![], view, values);
     let pos = place(&out, needle).unwrap_or_else(|| panic!("no se ve «{needle}»"));
     let button = |pressed| egui::Event::PointerButton {
         pos,
@@ -39,15 +39,16 @@ fn click(ctx: &egui::Context, needle: &str, section: &mut Section, values: &mut 
         pressed,
         modifiers: egui::Modifiers::default(),
     };
-    press(ctx, vec![egui::Event::PointerMoved(pos)], section, values);
-    press(ctx, vec![button(true)], section, values);
-    press(ctx, vec![button(false)], section, values);
+    press(ctx, vec![egui::Event::PointerMoved(pos)], view, values);
+    press(ctx, vec![button(true)], view, values);
+    press(ctx, vec![button(false)], view, values);
 }
 
 #[test]
 fn what_is_saved_comes_back_and_a_broken_file_does_not_break_the_app() {
     let chosen = Preferences {
-        theme: ThemeId::Paper,
+        theme: ThemeChoice::BuiltIn(ThemeId::Paper),
+        custom: Vec::new(),
         size: UiSize::Large,
         tree_snap: false,
         tree_lengths: false,
@@ -66,9 +67,12 @@ fn preferences_are_written_once_per_change() {
     let mut prefs = PreferencesRes::load(Store::File(path.clone()));
     prefs.save_if_changed();
     assert!(!path.exists(), "sin cambios no se escribe nada");
-    prefs.values.theme = ThemeId::Light;
+    prefs.values.theme = ThemeChoice::BuiltIn(ThemeId::Light);
     prefs.save_if_changed();
-    assert_eq!(PreferencesRes::load(Store::File(path)).values.theme, ThemeId::Light);
+    assert_eq!(
+        PreferencesRes::load(Store::File(path)).values.theme,
+        ThemeChoice::BuiltIn(ThemeId::Light)
+    );
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -76,13 +80,13 @@ fn preferences_are_written_once_per_change() {
 fn a_click_on_a_theme_chooses_it_and_escape_closes() {
     let ctx = egui::Context::default();
     ctx.set_fonts(theme::fonts());
-    let (mut section, mut values) = (Section::Appearance, Preferences::default());
-    click(&ctx, "Pizarra", &mut section, &mut values);
-    assert_eq!(values.theme, ThemeId::Slate);
-    click(&ctx, "Grande", &mut section, &mut values);
+    let (mut view, mut values) = (View::default(), Preferences::default());
+    click(&ctx, "Pizarra", &mut view, &mut values);
+    assert_eq!(values.theme, ThemeChoice::BuiltIn(ThemeId::Slate));
+    click(&ctx, "Grande", &mut view, &mut values);
     assert_eq!(values.size, UiSize::Large);
-    click(&ctx, "Acerca de", &mut section, &mut values);
-    assert_eq!(section, Section::About);
+    click(&ctx, "Acerca de", &mut view, &mut values);
+    assert_eq!(view.section, Section::About);
     let esc = egui::Event::Key {
         key: egui::Key::Escape,
         physical_key: None,
@@ -90,7 +94,75 @@ fn a_click_on_a_theme_chooses_it_and_escape_closes() {
         repeat: false,
         modifiers: egui::Modifiers::default(),
     };
-    assert!(!press(&ctx, vec![esc], &mut section, &mut values).0);
+    assert!(!press(&ctx, vec![esc], &mut view, &mut values).0);
+}
+
+fn key(key: egui::Key) -> egui::Event {
+    egui::Event::Key {
+        key,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::default(),
+    }
+}
+
+/// Crear, cambiar un color escribiendo su código, volver y borrar, con clics de verdad.
+#[test]
+fn a_theme_can_be_created_edited_and_deleted() {
+    let ctx = egui::Context::default();
+    ctx.set_fonts(theme::fonts());
+    let (mut view, mut values) = (View::default(), Preferences::default());
+    click(&ctx, "Crear un tema a partir de este", &mut view, &mut values);
+    assert!(view.editing);
+    assert_eq!(values.custom.len(), 1);
+    assert_eq!(values.palette(), *ThemeId::Graphite.palette(), "parte del que estaba en uso");
+
+    // El código del acento, seleccionado entero y sustituido.
+    click(&ctx, "#3F75B5", &mut view, &mut values);
+    let all = egui::Event::Key {
+        key: egui::Key::A,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::COMMAND,
+    };
+    let input = egui::RawInput {
+        modifiers: egui::Modifiers::COMMAND,
+        events: vec![all],
+        ..Default::default()
+    };
+    let _ = ctx.run(input, |ctx| {
+        window(ctx, &mut view, &mut values, |_, _| {});
+    });
+    press(&ctx, vec![egui::Event::Text("#8A4FC0".into())], &mut view, &mut values);
+    assert_eq!(values.palette().accent, egui::Color32::from_rgb(0x8A, 0x4F, 0xC0));
+
+    // Escape vuelve a la galería sin cerrar los ajustes.
+    assert!(press(&ctx, vec![key(egui::Key::Escape)], &mut view, &mut values).0);
+    assert!(!view.editing);
+
+    click(&ctx, "Eliminar", &mut view, &mut values);
+    assert_eq!(values.custom.len(), 1, "primero pregunta");
+    click(&ctx, crate::icons::DELETE, &mut view, &mut values);
+    assert!(values.custom.is_empty());
+    assert_eq!(values.theme, ThemeChoice::BuiltIn(ThemeId::Graphite));
+}
+
+#[test]
+fn own_themes_are_saved_and_a_lost_one_falls_back() {
+    let mut values = Preferences::default();
+    themes::create(&mut values);
+    themes::create(&mut values);
+    assert_eq!(values.custom[1].name, "Mi tema 2");
+    values.custom[1].palette.accent = egui::Color32::RED;
+    let back = Preferences::from_json(&values.to_json());
+    assert_eq!(back, values);
+    assert_eq!(back.palette().accent, egui::Color32::RED);
+
+    let mut lost = values.clone();
+    lost.custom.pop();
+    assert_eq!(Preferences::from_json(&lost.to_json()).theme, ThemeChoice::default());
 }
 
 /// Los ajustes mandan al arrancar; después, F1-F3 también se recuerdan.

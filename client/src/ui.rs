@@ -868,7 +868,7 @@ fn status_bar(
                 .show(ui, |ui| {
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(text).color(kind.color(theme::of(ui.ctx()))),
+                            egui::RichText::new(text).color(kind.color(&theme::of(ui.ctx()))),
                         )
                         .wrap(),
                     );

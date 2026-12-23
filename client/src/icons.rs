@@ -6,7 +6,7 @@
 use bevy_egui::egui;
 use egui_phosphor::regular as ph;
 
-use crate::theme::{self, Palette};
+use crate::theme;
 use crate::ui_panel::UiAction;
 
 pub const TREE: &str = ph::TREE_STRUCTURE;
@@ -27,6 +27,7 @@ pub const MARKS: &str = ph::MAP_PIN;
 pub const MOUNTAIN: &str = ph::CARET_UP;
 pub const VALLEY: &str = ph::CARET_DOWN;
 pub const CUT: &str = ph::SCISSORS;
+pub const BACK: &str = ph::ARROW_LEFT;
 pub const UNDO: &str = ph::ARROW_U_UP_LEFT;
 pub const REDO: &str = ph::ARROW_U_UP_RIGHT;
 pub const SETTINGS: &str = ph::GEAR_SIX;
@@ -86,6 +87,7 @@ const ALL: &[&str] = &[
     MARKS,
     MOUNTAIN,
     VALLEY,
+    BACK,
     CUT,
     UNDO,
     REDO,
@@ -188,7 +190,7 @@ pub fn painted_button(
         egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), on.is_some(), label)
     });
     if ui.is_rect_visible(rect) {
-        let p: &Palette = theme::of(ui.ctx());
+        let p = theme::of(ui.ctx());
         let hot = response.hovered() || response.has_focus();
         let (fill, mut ink) = match (on, hot) {
             (Some(colors), _) => colors,

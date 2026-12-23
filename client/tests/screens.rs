@@ -9,8 +9,10 @@
 use bevy::gizmos::AppGizmoBuilder;
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiInput, EguiPostUpdateSet, EguiPreUpdateSet, EguiRenderOutput};
+use client::app_screen::{AppScreen, AppScreenRes};
 use client::settings::{PreferencesRes, Section, SettingsRes};
-use client::theme::{self, ThemeId};
+use client::theme::custom::{self, CustomTheme, ThemeChoice};
+use client::theme::ThemeId;
 use client::ui::UiActionMsg;
 use client::ui_panel::UiAction;
 use editor_core::tree_templates::TreeTemplate;
@@ -158,7 +160,7 @@ fn shoot(app: &mut App, name: &str) {
     for _ in 0..12 {
         app.update();
     }
-    let back = app.world().resource::<PreferencesRes>().values.theme.palette().canvas;
+    let back = app.world().resource::<PreferencesRes>().values.palette().canvas;
     let captured = app.world().resource::<Captured>();
     assert!(!captured.jobs.is_empty(), "{name}: egui no pintó nada");
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/screens");
@@ -183,8 +185,7 @@ fn tree(app: &mut App) {
 }
 
 fn theme(app: &mut App, id: ThemeId) {
-    app.world_mut().resource_mut::<PreferencesRes>().values.theme = id;
-    assert_eq!(theme::ThemeId::from_key(id.key()), Some(id));
+    app.world_mut().resource_mut::<PreferencesRes>().values.theme = ThemeChoice::BuiltIn(id);
 }
 
 #[test]
@@ -227,4 +228,41 @@ fn settings_screens() {
         app.world_mut().resource_mut::<SettingsRes>().open_at(section);
         shoot(&mut app, name);
     }
+}
+
+/// El editor de temas sobre el árbol, con un tema propio claro y otro que no se lee.
+#[test]
+#[ignore = "saca capturas para mirarlas, no comprueba nada"]
+fn theme_editor_screens() {
+    let mut app = app();
+    tree(&mut app);
+    for (panel, text, name) in
+        [("#E9F0EC", "#1D2B26", "tema-propio"), ("#6F7F78", "#7F8F88", "tema-ilegible")]
+    {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut theme = CustomTheme::from_json(&serde_json::json!({
+            "id": id,
+            "name": "Bosque",
+            "colors": { "panel": panel, "text": text, "accent": "#2F7D5B", "canvas": "#D5E0DA" },
+        }))
+        .unwrap();
+        custom::derive(&mut theme.palette);
+        {
+            let mut prefs = app.world_mut().resource_mut::<PreferencesRes>();
+            prefs.values.theme = ThemeChoice::Custom(theme.id);
+            prefs.values.custom = vec![theme];
+        }
+        app.world_mut().resource_mut::<SettingsRes>().open_at(Section::Appearance);
+        shoot(&mut app, &format!("{name}-galeria"));
+        app.world_mut().resource_mut::<SettingsRes>().edit_theme();
+        shoot(&mut app, name);
+    }
+}
+
+#[test]
+#[ignore = "saca capturas para mirarlas, no comprueba nada"]
+fn project_list_screen() {
+    let mut app = app();
+    app.insert_resource(AppScreenRes::starting_at(AppScreen::Projects));
+    shoot(&mut app, "proyectos");
 }

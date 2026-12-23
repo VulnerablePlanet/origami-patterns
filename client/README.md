@@ -9,7 +9,7 @@ flotante a la izquierda del lienzo y las propiedades a la derecha. `Ctrl+,` abre
 (tema, tamaño, carpeta de proyectos y agentes), `Ctrl+K` busca cualquier acción y `?` muestra
 los atajos. Cada botón dispara EXACTAMENTE el mismo camino de código que su atajo (catálogo
 puro en `src/ui_panel.rs`, adaptador Bevy en `src/ui.rs`). Los colores salen siempre del tema
-(`src/theme.rs`) y los iconos de `src/icons.rs`.
+(`src/theme.rs`; los propios, `src/theme/custom.rs`) y los iconos de `src/icons.rs`.
 
 Para revisar el diseño sin abrir la aplicación, `cargo test -p client --test screens --
 --ignored` deja capturas de cada pantalla en `target/screens/` (solo la interfaz: el papel y el

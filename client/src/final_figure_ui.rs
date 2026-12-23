@@ -599,7 +599,7 @@ fn pattern_error_ui(
         return notice_ui(ui, title, tone, &failure.summary, &failure.items, true);
     }
     ui.colored_label(
-        tone_color(Tone::Warning, crate::theme::of(ui.ctx())),
+        tone_color(Tone::Warning, &crate::theme::of(ui.ctx())),
         egui::RichText::new(NEEDS_ASSIGNMENT_TITLE).strong(),
     );
     ui.label(NEEDS_ASSIGNMENT);
@@ -670,7 +670,7 @@ fn notice_ui(
     view_button: bool,
 ) -> Option<PanelAction> {
     ui.colored_label(
-        tone_color(tone, crate::theme::of(ui.ctx())),
+        tone_color(tone, &crate::theme::of(ui.ctx())),
         egui::RichText::new(title).strong(),
     );
     // La frase llana se ve; el detalle técnico (si lo hay) solo al pasar el ratón.

@@ -727,7 +727,7 @@ fn template_card(ui: &mut egui::Ui, template: TreeTemplate) -> egui::Response {
     let p = theme::of(ui.ctx());
     paint_bones(&painter, &sketch, picture, camera, 2.0, p.bone);
     for (i, node) in sketch.nodes().iter().enumerate() {
-        painter.circle_filled(camera.to_screen(picture, *node), 3.0, node_color(&sketch, i, p));
+        painter.circle_filled(camera.to_screen(picture, *node), 3.0, node_color(&sketch, i, &p));
     }
     painter.text(
         rect.center_bottom() - egui::vec2(0.0, 8.0),
@@ -1272,7 +1272,7 @@ fn paint(
     let step = if camera.zoom >= 16.0 { 1.0 } else { 5.0 };
     let (lo, hi) =
         (camera.to_tree(rect, rect.left_bottom()), camera.to_tree(rect, rect.right_top()));
-    let stroke = egui::Stroke::new(1.0_f32, p.grid);
+    let stroke = egui::Stroke::new(1.0_f32, p.canvas_grid());
     for k in (lo.x / step).ceil() as i64..=(hi.x / step).floor() as i64 {
         painter.vline(at(Point2::new(k as f64 * step, 0.0)).x, rect.y_range(), stroke);
     }
@@ -1301,7 +1301,7 @@ fn paint(
     for (i, node) in sketch.nodes().iter().enumerate() {
         let c = at(*node);
         let radius = if i == BODY { 10.0 } else { 7.0 };
-        painter.circle_filled(c, radius, node_color(sketch, i, p));
+        painter.circle_filled(c, radius, node_color(sketch, i, &p));
         if i == BODY {
             painter.circle_filled(c, 4.0, p.canvas);
         }
@@ -1316,7 +1316,7 @@ fn paint(
         for (k, e) in sketch.edges().iter().enumerate() {
             let middle = nalgebra::center(&sketch.nodes()[e.a], &sketch.nodes()[e.b]);
             if let Some(l) = sketch.edge_length(k) {
-                tag(&painter, at(middle), &number(l), p);
+                tag(&painter, at(middle), &number(l), &p);
             }
         }
     }
@@ -1337,7 +1337,7 @@ fn paint(
             }
             ghost(&painter, at(from), at(to), p.preview(p.bone));
             let above = at(to) + egui::vec2(0.0, -20.0);
-            tag(&painter, above, &number((to - from).norm()), p);
+            tag(&painter, above, &number((to - from).norm()), &p);
         }
     } else if let Some(q) = cursor {
         // Dónde empezaría la línea si se pulsara ahora.

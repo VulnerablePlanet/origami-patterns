@@ -243,7 +243,7 @@ con «Ver la versión» y «No avisar de esta»; no caduca solo (si llega con el
 abierto, espera a que vuelvas a la lista) y cerrarlo con la X solo lo oculta hasta el
 próximo arranque. **En una primera ejecución, sin
 configuración guardada, el aviso está activo** y hay esa petición. Para desactivarlo:
-la casilla **«Avisar de versiones nuevas»** del panel «Carpeta de proyectos…», o
+la casilla **«Avisar de versiones nuevas»** de Ajustes, «Proyectos», o
 `ORIGAMI_NO_UPDATE_CHECK=1` (cualquier valor la apaga salvo vacío, `0` o `false`).
 Si no hay red o la respuesta no es válida, no se avisa de nada. La web no lo
 incluye. La descarga verificada y la autoactualización firmada (etapas 2 y 3) están

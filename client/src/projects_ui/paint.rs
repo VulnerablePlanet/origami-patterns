@@ -79,17 +79,21 @@ fn paint_list(
     let cards = state.cards(now);
     let busy = state.is_busy();
     let focus = std::mem::take(&mut state.focus_pending);
+    let mut stop: Option<Stop> = None;
     ui.horizontal(|ui| {
         ui.heading("Tus proyectos");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if icons::button(ui, icons::SETTINGS, "Ajustes (Ctrl+,)", false).clicked() {
+            let settings = icons::button(ui, icons::SETTINGS, "Ajustes (Ctrl+,)", false);
+            if settings.has_focus() {
+                stop = Some(Stop::Settings);
+            }
+            if settings.clicked() {
                 requested.push(Intent::OpenSettings);
             }
         });
     });
     ui.add_space(8.0);
     let has_resume = cards.first().is_some_and(|c| c.kind == CardKind::Resume);
-    let mut stop: Option<Stop> = None;
     ui.horizontal(|ui| {
         let new = ui.add_enabled(!busy, icons::primary(ui, icons::ADD, "Nuevo proyecto"));
         if new.has_focus() {
@@ -109,17 +113,6 @@ fn paint_list(
         }
         if import.clicked() {
             requested.push(Intent::Import);
-        }
-        // Solo escritorio: la web no tiene carpeta de proyectos que elegir.
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let folder = ui.button(icons::with_text(icons::PROJECTS, "Carpeta de proyectos…"));
-            if folder.has_focus() {
-                stop = Some(Stop::FolderSettings);
-            }
-            if folder.clicked() {
-                requested.push(Intent::OpenFolderSettings);
-            }
         }
         let in_trash = state.trash_count();
         let label = if in_trash > 0 { format!("Papelera ({in_trash})") } else { "Papelera".into() };

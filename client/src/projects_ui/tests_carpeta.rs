@@ -1,17 +1,17 @@
 //! La pantalla de proyectos y el ajuste «Carpeta de proyectos…» (T18.2 / T18.5):
-//! el botón que abre el panel, el cambio de raíz y «Elegir otra».
+//! los ajustes, el cambio de raíz y «Elegir otra».
 
 use super::tests::{client, existing, listed};
 use super::*;
 use bevy_egui::egui;
 
 #[test]
-fn el_intent_de_carpeta_de_proyectos_se_atiende_una_sola_vez() {
+fn los_ajustes_se_piden_una_sola_vez() {
     let (mut state, mut c) = (ProjectsScreenRes::default(), client());
-    assert!(!state.take_folder_request());
-    state.apply_intent(Intent::OpenFolderSettings, 0.0, &mut c);
-    assert!(state.take_folder_request());
-    assert!(!state.take_folder_request(), "una sola vez");
+    assert!(!state.take_settings_request());
+    state.apply_intent(Intent::OpenSettings, 0.0, &mut c);
+    assert!(state.take_settings_request());
+    assert!(!state.take_settings_request(), "una sola vez");
 }
 
 /// Al cambiar de carpeta lo que se sabía de la anterior no vale, y la lista se pide
@@ -88,21 +88,21 @@ fn pulsar(pos: egui::Pos2) -> Vec<egui::Event> {
     vec![egui::Event::PointerMoved(pos), boton(true), boton(false)]
 }
 
-/// En escritorio la lista ofrece «Carpeta de proyectos…» y el botón abre el panel.
-#[cfg(not(target_arch = "wasm32"))]
+/// La carpeta se cambia en los ajustes: la lista no repite el botón, y el engranaje los pide.
 #[test]
-fn la_lista_ofrece_carpeta_de_proyectos_y_el_boton_lo_pide() {
+fn la_carpeta_vive_en_los_ajustes_y_el_engranaje_los_pide() {
     let (mut state, mut c) = (ProjectsScreenRes::default(), client());
     existing(&mut c, "Grulla");
     listed(&mut state, &mut c);
     let ctx = egui::Context::default();
+    ctx.set_fonts(crate::theme::fonts());
     frame(&ctx, &mut state, 0.0, vec![]);
     let full = frame(&ctx, &mut state, 0.1, vec![]);
-    assert!(texts(&full.shapes).iter().any(|t| t.contains("Carpeta de proyectos")));
-    let pos = posicion_de(&full.shapes, "Carpeta de proyectos");
+    assert!(!texts(&full.shapes).iter().any(|t| t.contains("Carpeta de proyectos")));
+    let pos = posicion_de(&full.shapes, crate::icons::SETTINGS);
     frame(&ctx, &mut state, 0.2, pulsar(pos));
     frame(&ctx, &mut state, 0.3, vec![]);
-    assert!(state.take_intents().contains(&Intent::OpenFolderSettings));
+    assert!(state.take_intents().contains(&Intent::OpenSettings));
 }
 
 fn con_problema() -> ProjectsScreenRes {

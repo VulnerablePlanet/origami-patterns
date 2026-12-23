@@ -1,7 +1,7 @@
 //! TEMAS de la aplicación: todos los colores salen de una [`Palette`].
 //!
 //! Un tema son DATOS, no código: la interfaz, el lienzo del árbol y el del patrón leen la
-//! misma paleta. Dejar que el usuario cree el suyo será rellenar otra `Palette`.
+//! misma paleta. Los que crea el usuario ([`custom`]) son otra `Palette` más.
 //!
 //! Los sistemas de Bevy leen [`ThemeRes`]; el código de egui, [`of`], que la recoge del propio
 //! contexto y así no hay que pasarla por cada función.
@@ -9,6 +9,8 @@
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 use egui::{Color32, CornerRadius, Stroke};
+
+pub mod custom;
 
 /// Los temas que trae la aplicación.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -124,6 +126,11 @@ impl Palette {
     /// El color de algo que todavía no está hecho (un trazo a medio dibujar).
     pub fn preview(&self, color: Color32) -> Color32 {
         Palette::mix(color, self.text, 0.4)
+    }
+
+    /// La rejilla del árbol, que va sobre el lienzo y no sobre el papel.
+    pub fn canvas_grid(&self) -> Color32 {
+        Palette::mix(self.canvas, self.text, 0.13)
     }
 
     /// Las diagonales de la rejilla: más calladas que el resto.
@@ -316,15 +323,15 @@ impl UiSize {
 }
 
 /// El tema en uso.
-#[derive(Resource, Debug, Clone, Copy, PartialEq, Default)]
+#[derive(Resource, Debug, Clone, Copy, PartialEq)]
 pub struct ThemeRes {
-    pub id: ThemeId,
+    pub palette: Palette,
     pub size: UiSize,
 }
 
-impl ThemeRes {
-    pub fn palette(&self) -> &'static Palette {
-        self.id.palette()
+impl Default for ThemeRes {
+    fn default() -> Self {
+        ThemeRes { palette: *ThemeId::default().palette(), size: UiSize::default() }
     }
 }
 
@@ -338,8 +345,8 @@ fn slot() -> egui::Id {
 }
 
 /// La paleta con la que se está pintando.
-pub fn of(ctx: &egui::Context) -> &'static Palette {
-    ctx.data(|d| d.get_temp::<ThemeId>(slot())).unwrap_or_default().palette()
+pub fn of(ctx: &egui::Context) -> Palette {
+    ctx.data(|d| d.get_temp(slot())).unwrap_or(*ThemeId::default().palette())
 }
 
 /// Las fuentes de egui más la de los iconos.
@@ -351,8 +358,23 @@ pub fn fonts() -> egui::FontDefinitions {
 
 /// Viste un contexto de egui con un tema.
 pub fn apply(ctx: &egui::Context, theme: ThemeRes) {
-    ctx.data_mut(|d| d.insert_temp(slot(), theme.id));
-    ctx.set_style(style(theme.palette(), theme.size));
+    ctx.data_mut(|d| d.insert_temp(slot(), theme.palette));
+    ctx.set_style(style(&theme.palette, theme.size));
+}
+
+/// Pinta algo que tiene que leerse SIEMPRE: con un tema propio ilegible, `paint` ve sus colores
+/// corregidos. Sin esto, los ajustes que lo arreglan tampoco se podrían leer.
+pub fn readable<R>(ctx: &egui::Context, size: UiSize, paint: impl FnOnce() -> R) -> R {
+    let palette = of(ctx);
+    if custom::hard_to_read(&palette).is_empty() {
+        return paint();
+    }
+    let mut fixed = palette;
+    custom::fix_contrast(&mut fixed);
+    apply(ctx, ThemeRes { palette: fixed, size });
+    let out = paint();
+    apply(ctx, ThemeRes { palette, size });
+    out
 }
 
 fn style(p: &Palette, size: UiSize) -> egui::Style {
@@ -441,17 +463,17 @@ pub fn apply_to_scene(
     mut background: ResMut<ClearColor>,
     sheets: Query<&MeshMaterial3d<StandardMaterial>, With<crate::app::EditorPaperSurface>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
-    mut applied: Local<Option<ThemeId>>,
+    mut applied: Local<Option<Palette>>,
 ) {
-    if *applied == Some(theme.id) {
+    if *applied == Some(theme.palette) {
         return;
     }
-    let p = theme.palette();
+    let p = theme.palette;
     background.0 = scene(p.canvas);
     for sheet in &sheets {
         if let Some(material) = materials.get_mut(&sheet.0) {
             material.base_color = scene(p.sheet);
-            *applied = Some(theme.id);
+            *applied = Some(p);
         }
     }
 }
@@ -460,53 +482,15 @@ pub fn apply_to_scene(
 mod tests {
     use super::*;
 
-    /// Contraste WCAG 2 entre dos colores opacos.
-    fn contrast(a: Color32, b: Color32) -> f32 {
-        let luminance = |c: Color32| {
-            let l = egui::Rgba::from(c);
-            0.2126 * l.r() + 0.7152 * l.g() + 0.0722 * l.b()
-        };
-        let (a, b) = (luminance(a), luminance(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
-    }
-
     /// GARANTIZA que en todos los temas se puede leer (WCAG AA: 4,5 el texto, 3 lo gráfico).
     #[test]
     fn every_theme_is_readable() {
         for id in ThemeId::ALL {
-            let p = id.palette();
-            let text = [
-                ("texto/panel", p.text, p.panel),
-                ("texto/ventana", p.text, p.raised),
-                ("texto/control", p.text, p.control),
-                ("texto/encima", p.text, p.control_hover),
-                ("suave/panel", p.text_weak, p.panel),
-                ("suave/ventana", p.text_weak, p.raised),
-                ("sobre acento", p.on_accent, p.accent),
-                ("aviso", p.warning, p.panel),
-                ("error", p.error, p.panel),
-                ("bien", p.ok, p.panel),
-            ];
-            let marks = [
-                ("montaña", p.mountain, p.sheet),
-                ("valle", p.valley, p.sheet),
-                ("corte", p.cut, p.sheet),
-                ("referencia", p.reference, p.sheet),
-                ("selección", p.selected, p.sheet),
-                ("borde", p.sheet_edge, p.canvas),
-                ("hueso", p.bone, p.canvas),
-                ("punta", p.tip, p.canvas),
-                ("articulación", p.joint, p.canvas),
-                ("eje", p.axis, p.canvas),
-            ];
-            let checks = text.map(|t| (t, 4.5)).into_iter().chain(marks.map(|m| (m, 3.0)));
-            for ((what, a, b), least) in checks {
-                let c = contrast(a, b);
-                assert!(c >= least, "{}: {what} {c:.2} < {least}", id.label());
-            }
+            let hard = custom::hard_to_read(id.palette());
+            assert!(hard.is_empty(), "{}: {hard:?}", id.label());
         }
         let p = ThemeId::HighContrast.palette();
-        assert!(contrast(p.text_weak, p.panel) >= 7.0);
+        assert!(custom::contrast(p.text_weak, p.panel) >= 7.0);
     }
 
     #[test]
@@ -521,11 +505,24 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_theme_is_fixed_only_while_painting_what_must_be_read() {
+        let ctx = egui::Context::default();
+        let mut palette = *ThemeId::Graphite.palette();
+        palette.text = palette.panel;
+        apply(&ctx, ThemeRes { palette, size: UiSize::Normal });
+        readable(&ctx, UiSize::Normal, || {
+            assert!(custom::hard_to_read(&of(&ctx)).is_empty());
+            assert_eq!(ctx.style().visuals.widgets.inactive.fg_stroke.color, of(&ctx).text);
+        });
+        assert_eq!(of(&ctx), palette, "el tema del usuario no cambia");
+    }
+
+    #[test]
     fn the_context_remembers_its_theme() {
         let ctx = egui::Context::default();
-        assert_eq!(of(&ctx), ThemeId::Graphite.palette(), "sin vestir, el de por defecto");
-        apply(&ctx, ThemeRes { id: ThemeId::Paper, size: UiSize::Large });
-        assert_eq!(of(&ctx), ThemeId::Paper.palette());
+        assert_eq!(of(&ctx), *ThemeId::Graphite.palette(), "sin vestir, el de por defecto");
+        apply(&ctx, ThemeRes { palette: *ThemeId::Paper.palette(), size: UiSize::Large });
+        assert_eq!(of(&ctx), *ThemeId::Paper.palette());
         assert_eq!(ctx.style().visuals.panel_fill, ThemeId::Paper.palette().panel);
     }
 }

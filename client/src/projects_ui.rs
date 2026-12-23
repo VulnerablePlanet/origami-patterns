@@ -274,8 +274,6 @@ pub enum Intent {
     BeginRename(ProjectId),
     RenameConfirm,
     RenameCancel,
-    /// «Carpeta de proyectos…» (solo escritorio).
-    OpenFolderSettings,
     /// Los ajustes de la aplicación (los atiende `settings`).
     OpenSettings,
     /// Lleva el foco a una tarjeta (flechas, o tras eliminar la que lo tenía).
@@ -444,8 +442,6 @@ pub struct ProjectsScreenRes {
     root_choice: Option<RootChoice>,
     /// Lo que se añade a «No se encuentra tu carpeta»: por qué no sirvió la elegida.
     root_note: Option<String>,
-    /// Se pulsó «Carpeta de proyectos…» (lo atiende `folder_settings`).
-    folder_requested: bool,
     settings_requested: bool,
     /// El ajuste de carpeta está moviendo proyectos: nada de abrir ni crear.
     folder_busy: bool,
@@ -515,7 +511,6 @@ impl Default for ProjectsScreenRes {
             root_problem: None,
             root_choice: None,
             root_note: None,
-            folder_requested: false,
             settings_requested: false,
             folder_busy: false,
             focus_target: None,
@@ -748,11 +743,6 @@ impl ProjectsScreenRes {
 
     pub fn set_root_note(&mut self, note: Option<String>) {
         self.root_note = note;
-    }
-
-    /// ¿Se pidió abrir «Carpeta de proyectos…»? (una sola vez)
-    pub fn take_folder_request(&mut self) -> bool {
-        std::mem::take(&mut self.folder_requested)
     }
 
     /// ¿Se pidieron los ajustes? (una sola vez)
@@ -1868,7 +1858,6 @@ impl ProjectsScreenRes {
             }
             Intent::RenameConfirm => self.confirm_rename(client),
             Intent::RenameCancel => self.cancel_rename(),
-            Intent::OpenFolderSettings => self.folder_requested = true,
             Intent::OpenSettings => self.settings_requested = true,
             Intent::FocusCard(id) => self.focus_target = Some(id),
             Intent::FocusSearch => self.search_focus_pending = true,

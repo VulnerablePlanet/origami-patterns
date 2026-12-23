@@ -2594,7 +2594,7 @@ pub fn draw_editor(
     stage: Res<EditorStageRes>,
 ) {
     let EditorOverlay { focus, grid_view, view, mv, marks, theme } = overlay;
-    let p = theme.palette();
+    let p = theme.palette;
     let ink = crate::theme::scene;
     // Las señales (foco, imán, guías, vértices) son claras: sobre una hoja clara se oscurecen.
     let mark = |c: Color| if p.dark { c } else { c.mix(&Color::BLACK, 0.45) };

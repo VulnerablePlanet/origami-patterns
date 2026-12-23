@@ -13,14 +13,19 @@ use bevy_egui::{egui, EguiContexts};
 use crate::app::PresetRes;
 use crate::icons;
 use crate::input_map::InputPreset;
+use crate::theme::custom::{CustomTheme, ThemeChoice};
 use crate::theme::{self, Palette, ThemeId, ThemeRes, UiSize};
 use crate::ui::UiActionMsg;
 use crate::ui_panel::{self, UiAction};
 
+mod themes;
+
 /// Lo que el usuario ha elegido.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Preferences {
-    pub theme: ThemeId,
+    pub theme: ThemeChoice,
+    /// Los temas creados por el usuario, en el orden en que los creó.
+    pub custom: Vec<CustomTheme>,
     pub size: UiSize,
     /// Dibujar el árbol con longitudes enteras y ángulos de 15 grados.
     pub tree_snap: bool,
@@ -32,7 +37,8 @@ pub struct Preferences {
 impl Default for Preferences {
     fn default() -> Self {
         Preferences {
-            theme: ThemeId::default(),
+            theme: ThemeChoice::default(),
+            custom: Vec::new(),
             size: UiSize::default(),
             tree_snap: true,
             tree_lengths: true,
@@ -52,8 +58,21 @@ impl Preferences {
     pub fn from_json(text: &str) -> Preferences {
         let v: serde_json::Value = serde_json::from_str(text).unwrap_or_default();
         let base = Preferences::default();
+        let custom: Vec<CustomTheme> = v["themes"]
+            .as_array()
+            .map(|all| all.iter().filter_map(CustomTheme::from_json).collect())
+            .unwrap_or_default();
         Preferences {
-            theme: v["theme"].as_str().and_then(ThemeId::from_key).unwrap_or(base.theme),
+            // Un tema propio que ya no está deja el de por defecto.
+            theme: v["theme"]
+                .as_str()
+                .and_then(ThemeChoice::from_key)
+                .filter(|t| match t {
+                    ThemeChoice::Custom(id) => custom.iter().any(|c| c.id == *id),
+                    ThemeChoice::BuiltIn(_) => true,
+                })
+                .unwrap_or(base.theme),
+            custom,
             size: v["size"].as_str().and_then(UiSize::from_key).unwrap_or(base.size),
             tree_snap: v["tree_snap"].as_bool().unwrap_or(base.tree_snap),
             tree_lengths: v["tree_lengths"].as_bool().unwrap_or(base.tree_lengths),
@@ -68,12 +87,29 @@ impl Preferences {
         let mouse = PRESETS.iter().find(|p| p.0 == self.mouse).map_or("blender", |p| p.1);
         serde_json::json!({
             "theme": self.theme.key(),
+            "themes": self.custom.iter().map(CustomTheme::to_json).collect::<Vec<_>>(),
             "size": self.size.key(),
             "tree_snap": self.tree_snap,
             "tree_lengths": self.tree_lengths,
             "mouse": mouse,
         })
         .to_string()
+    }
+
+    /// Los colores en uso.
+    pub fn palette(&self) -> Palette {
+        self.palette_of(self.theme)
+    }
+
+    fn palette_of(&self, choice: ThemeChoice) -> Palette {
+        match choice {
+            ThemeChoice::BuiltIn(id) => *id.palette(),
+            ThemeChoice::Custom(id) => self
+                .custom
+                .iter()
+                .find(|c| c.id == id)
+                .map_or(*ThemeId::default().palette(), |c| c.palette),
+        }
     }
 }
 
@@ -162,7 +198,7 @@ impl PreferencesRes {
 
     fn load(store: Store) -> Self {
         let values = store.read().map(|t| Preferences::from_json(&t)).unwrap_or_default();
-        PreferencesRes { values, store, saved: values }
+        PreferencesRes { saved: values.clone(), values, store }
     }
 
     fn save_if_changed(&mut self) {
@@ -170,7 +206,7 @@ impl PreferencesRes {
             return;
         }
         // Si no se puede escribir, se avisa una vez y el cambio vale para esta sesión.
-        self.saved = self.values;
+        self.saved = self.values.clone();
         if let Err(why) = self.store.write(&self.values.to_json()) {
             warn!("no se pudieron guardar las preferencias: {why}");
         }
@@ -220,7 +256,17 @@ impl Section {
 #[derive(Resource, Default)]
 pub struct SettingsRes {
     open: bool,
+    view: View,
+}
+
+/// Qué enseña la ventana.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct View {
     section: Section,
+    /// Se está editando el tema propio elegido.
+    editing: bool,
+    /// Se pidió borrar ese tema y falta confirmarlo.
+    deleting: bool,
 }
 
 impl SettingsRes {
@@ -233,8 +279,14 @@ impl SettingsRes {
         self.open = true;
     }
 
+    /// Abre el editor del tema propio en uso.
+    pub fn edit_theme(&mut self) {
+        self.view = View { editing: true, ..View::default() };
+        self.open = true;
+    }
+
     pub fn open_at(&mut self, section: Section) {
-        self.section = section;
+        self.view = View { section, ..View::default() };
         self.open = true;
     }
 }
@@ -276,19 +328,22 @@ pub fn settings_ui(
         }
         return Ok(());
     }
-    let (mut section, mut values) = (settings.section, prefs.values);
+    let (mut view, mut values) = (settings.view, prefs.values.clone());
     let mut done = false;
-    let keep = window(ctx, &mut section, &mut values, |ui, section| {
-        done |= desktop_section(ui, section, &mut desktop);
+    let keep = theme::readable(ctx, values.size, || {
+        window(ctx, &mut view, &mut values, |ui, section| {
+            done |= desktop_section(ui, section, &mut desktop);
+        })
     });
     if prefs.values != values {
         prefs.values = values;
     }
-    if settings.section != section {
-        settings.section = section;
+    if settings.view != view {
+        settings.view = view;
     }
     if !keep || done {
         settings.open = false;
+        settings.view = View { section: view.section, ..View::default() };
     }
     Ok(())
 }
@@ -342,12 +397,18 @@ fn desktop_section(_: &mut egui::Ui, _: Section, _: &mut DesktopParams) -> bool 
 /// dependen de la plataforma.
 fn window(
     ctx: &egui::Context,
-    section: &mut Section,
+    view: &mut View,
     values: &mut Preferences,
     mut extra: impl FnMut(&mut egui::Ui, Section),
 ) -> bool {
+    // El editor de temas deja ver la aplicación: se cambia un color y se mira el resultado.
+    if view.editing {
+        return themes::editor_window(ctx, view, values);
+    }
+    let section = &mut view.section;
+    let (editing, deleting) = (&mut view.editing, &mut view.deleting);
     let screen = ctx.content_rect().size();
-    let size = egui::vec2((screen.x - 80.0).clamp(300.0, 780.0), (screen.y - 100.0).min(520.0));
+    let size = egui::vec2((screen.x - 80.0).clamp(300.0, 780.0), (screen.y - 100.0).min(560.0));
     let mut close = false;
     let modal = egui::Modal::new(egui::Id::new("ajustes"))
         .frame(egui::Frame::window(&ctx.style()))
@@ -381,7 +442,7 @@ fn window(
                         .id_salt(section.label().1)
                         .auto_shrink([false, false])
                         .show(ui, |ui| match *section {
-                            Section::Appearance => appearance(ui, values),
+                            Section::Appearance => appearance(ui, values, editing, deleting),
                             Section::Editor => editor(ui, values),
                             Section::Shortcuts => {
                                 let rows: Vec<_> =
@@ -418,16 +479,13 @@ fn title(ui: &mut egui::Ui, text: &str) {
     ui.add_space(2.0);
 }
 
-fn appearance(ui: &mut egui::Ui, values: &mut Preferences) {
-    title(ui, "Tema");
-    ui.horizontal_wrapped(|ui| {
-        for id in ThemeId::ALL {
-            if theme_card(ui, id, values.theme == id).clicked() {
-                values.theme = id;
-            }
-        }
-    });
-    ui.weak("Cambia toda la aplicación, también el lienzo. No cambia tus proyectos.");
+fn appearance(
+    ui: &mut egui::Ui,
+    values: &mut Preferences,
+    editing: &mut bool,
+    deleting: &mut bool,
+) {
+    themes::gallery(ui, values, editing, deleting);
     title(ui, "Tamaño de los textos y botones");
     choices(ui, &UiSize::ALL.map(|s| (s, s.label())), &mut values.size);
 }
@@ -466,68 +524,9 @@ fn about(ui: &mut egui::Ui) {
     ui.label("Bevy, egui y los iconos de Phosphor (licencia MIT).");
 }
 
-/// Un tema en miniatura: su lienzo, su panel y dos pliegues, con sus colores de verdad.
-fn theme_card(ui: &mut egui::Ui, id: ThemeId, chosen: bool) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(150.0, 112.0), egui::Sense::click());
-    response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::RadioButton, true, chosen, id.label())
-    });
-    let now = theme::of(ui.ctx());
-    let painter = ui.painter_at(rect);
-    let picture = rect.with_max_y(rect.max.y - 26.0).shrink(3.0);
-    paint_miniature(&painter, picture, id.palette());
-    let (width, color) = if chosen {
-        (2.5_f32, now.accent)
-    } else if response.hovered() || response.has_focus() {
-        (1.5, now.text)
-    } else {
-        (1.0, now.line)
-    };
-    let stroke = egui::Stroke::new(width, color);
-    painter.rect_stroke(picture, 7.0, stroke, egui::StrokeKind::Outside);
-    let label = if chosen { icons::with_text(icons::CHECK, id.label()) } else { id.label().into() };
-    painter.text(
-        egui::pos2(rect.center().x, rect.max.y - 12.0),
-        egui::Align2::CENTER_CENTER,
-        label,
-        egui::TextStyle::Body.resolve(ui.style()),
-        now.text,
-    );
-    response
-}
-
-fn paint_miniature(painter: &egui::Painter, area: egui::Rect, p: &Palette) {
-    let corner = egui::CornerRadius::same(7);
-    painter.rect_filled(area, corner, p.canvas);
-    let bar = area.with_max_y(area.top() + 13.0);
-    painter.rect_filled(bar, egui::CornerRadius { sw: 0, se: 0, ..corner }, p.panel);
-    painter.rect_filled(
-        egui::Rect::from_center_size(bar.center(), egui::vec2(30.0, 6.0)),
-        3.0,
-        p.accent,
-    );
-    let side = egui::Rect::from_min_max(egui::pos2(area.right() - 38.0, bar.bottom()), area.max);
-    painter.rect_filled(side, egui::CornerRadius { nw: 0, sw: 0, ne: 0, ..corner }, p.panel);
-    for (k, color) in [p.text, p.text_weak, p.text_weak].into_iter().enumerate() {
-        let y = side.top() + 10.0 + 9.0 * k as f32;
-        let line = [egui::pos2(side.left() + 7.0, y), egui::pos2(side.right() - 7.0, y)];
-        painter.line_segment(line, egui::Stroke::new(2.0_f32, color));
-    }
-    let middle =
-        egui::pos2((area.left() + side.left()) / 2.0, (bar.bottom() + area.bottom()) / 2.0);
-    let sheet = egui::Rect::from_center_size(middle, egui::Vec2::splat(52.0));
-    let edge = egui::Stroke::new(1.0_f32, p.sheet_edge);
-    painter.rect(sheet, 0.0, p.sheet, edge, egui::StrokeKind::Inside);
-    let mountain = egui::Stroke::new(1.5_f32, p.mountain);
-    let valley = egui::Stroke::new(1.5_f32, p.valley);
-    painter.line_segment([sheet.left_top(), sheet.right_bottom()], mountain);
-    painter.line_segment([sheet.right_top(), sheet.left_bottom()], mountain);
-    painter.line_segment([sheet.left_center(), sheet.right_center()], valley);
-}
-
 /// El tema de la aplicación es el de las preferencias.
 fn sync_theme(prefs: Res<PreferencesRes>, mut theme: ResMut<ThemeRes>) {
-    let wanted = ThemeRes { id: prefs.values.theme, size: prefs.values.size };
+    let wanted = ThemeRes { palette: prefs.values.palette(), size: prefs.values.size };
     if *theme != wanted {
         *theme = wanted;
     }
@@ -551,10 +550,16 @@ fn sync_mouse(
     }
 }
 
-fn save_preferences(mut prefs: ResMut<PreferencesRes>) {
-    if prefs.is_changed() {
-        prefs.save_if_changed();
+/// Guarda al soltar el ratón: arrastrar por un selector de color no debe escribir en el disco
+/// en cada fotograma.
+fn save_preferences(
+    mut prefs: ResMut<PreferencesRes>,
+    mouse: Option<Res<ButtonInput<MouseButton>>>,
+) {
+    if mouse.is_some_and(|m| m.pressed(MouseButton::Left)) || prefs.values == prefs.saved {
+        return;
     }
+    prefs.bypass_change_detection().save_if_changed();
 }
 
 /// La acción «Ajustes» del catálogo (paleta de comandos) y el engranaje de la lista.

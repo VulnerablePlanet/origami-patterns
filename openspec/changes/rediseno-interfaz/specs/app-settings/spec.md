@@ -20,3 +20,20 @@ Tema, tamaño, ayudas al dibujo y ratón del 3D DEBEN conservarse entre arranque
 - GIVEN un `preferences.json` ilegible
 - WHEN se abre la aplicación
 - THEN arranca con los valores por defecto
+
+### Requirement: Temas propios
+Se DEBE poder crear un tema a partir del que está en uso, ponerle nombre, cambiar cualquiera de sus colores (con selector o código `#RRGGBB`), duplicarlo y eliminarlo con confirmación. Los cambios se ven al momento en la aplicación y se recuerdan.
+
+#### Scenario: Colores que no se leen
+- GIVEN un tema propio con el texto casi del color del panel
+- WHEN se edita
+- THEN se dice qué cuesta leer y «Corregir el contraste» lo arregla
+- AND los ajustes se siguen leyendo en todo momento
+
+#### Scenario: Eliminar el tema en uso
+- GIVEN un tema propio elegido
+- WHEN se elimina y se confirma
+- THEN se pasa a un tema de serie igual de claro u oscuro
+
+### Requirement: Carpeta de proyectos en los ajustes
+La carpeta de proyectos DEBE cambiarse desde los ajustes, y la lista de proyectos NO DEBE repetir ese botón.

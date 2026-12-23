@@ -592,7 +592,7 @@ fn constraints_panel(
     for i in 0..document.constraints().len() {
         let c = document.constraints()[i];
         ui.horizontal(|ui| {
-            let (glyph, color) = status_badge(state.statuses.get(i).copied(), theme::of(ui.ctx()));
+            let (glyph, color) = status_badge(state.statuses.get(i).copied(), &theme::of(ui.ctx()));
             ui.colored_label(color, glyph);
             ui.label(c.label());
             if ui.small_button("×").on_hover_text("eliminar").clicked() {
