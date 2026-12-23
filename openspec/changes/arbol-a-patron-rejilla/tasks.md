@@ -28,3 +28,8 @@
 - [x] Conectar la pestaña Árbol, en segundo plano y cancelable
 - [ ] Probarlo a mano en la aplicación real
 - [ ] Herramienta MCP `design_from_tree` (rama `feat/servidor-mcp-agentes`)
+
+## Fase 6: animación 3D
+- [x] La barra llega al 100 % en los 16 patrones medidos
+- [ ] Menos papel atravesado: posturas intermedias a partir del plegado conocido
+- [ ] Repetir el banco de la comunidad con sus archivos

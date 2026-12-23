@@ -39,7 +39,7 @@ Constantes, sin variables de entorno:
 | Constante | Valor | De dónde sale |
 |---|---|---|
 | `RESCUE_KF_SCALE` | 100 | H4: barrido ×10/×100/×1000. El curvado baja de forma monótona; el traspaso de Bookman es igual en los tres (94–96 %). |
-| `RESCUE_STRAIN_MAX` | 0,1 | El tope de estirado de M en la prueba (`SPIKE_MUELLE`). El peor rescate aceptado medido es el del dragón: 0,093. |
+| `RESCUE_STRAIN_MAX` (retirada el 2026-12-22) | 0,1 | El tope de estirado de M en la prueba (`SPIKE_MUELLE`). El peor rescate aceptado medido es el del dragón: 0,093. |
 | Escalones del muelle | malla < `RESCUE_COARSE_NODES`: desde el escalón 0, de uno en uno (`d0s1`). Malla ≥ `RESCUE_COARSE_NODES`: desde el 6, de dos en dos (`d6s2`). | Así se midió Mf: `d0s1` en los seis patrones de H4 (≤ 1 453 nodos) y `d6s2` en el dragón (2 778 nodos, I5). La parte E midió que `d6s2` estira 2–3 veces más en los colapsos pequeños. |
 | `RESCUE_COARSE_NODES` | 2 000 | Entre los dos tamaños medidos (1 453 y 2 778). Es un umbral de UN solo patrón por encima; queda como riesgo. |
 | `RESCUE_UNITS_CAP` | 400 000 | Tope propio de un rescate (ver Presupuesto). |
@@ -53,8 +53,8 @@ Al terminar el rescate (`finish_frames`), con el estirado propio p99 del movimie
 | Resultado | Condición | Qué sale |
 |---|---|---|
 | **Certificada** | `strain ≤ APPROACH_STRAIN_MAX` (5e-3), `end_rms ≤ FLAT_RMS_MAX`, `disp_max ≤ CONTINUITY_MAX` | Etapa física, SIN marca. Es el mismo criterio que ya certifica un acercamiento. |
-| **Candidata** | `strain ≤ RESCUE_STRAIN_MAX`, `end_rms ≤ FLAT_RMS_MAX`, `disp_max ≤ CONTINUITY_MAX` | Sigue siendo APROXIMADA. Compite con la interpolación de hoy y se queda la que menos estire. |
-| **Respaldo** | lo demás (no llega, salta o estira más de 0,1) | La interpolación de hoy, sin cambios. |
+| **Candidata** | `strain` finito, `end_rms ≤ FLAT_RMS_MAX`, `disp_max ≤ CONTINUITY_MAX` | Sigue siendo APROXIMADA. Compite con la interpolación de hoy y se queda la que menos estire. |
+| **Respaldo** | lo demás (no llega o salta) | La interpolación de hoy, sin cambios. |
 
 Lo que no se certifica sigue marcado como aproximado (`ApproxSegment`), con la causa del fallo físico ORIGINAL: tope, bloqueo o salto de la marcha, no la del rescate. `by_face` es `false` en un tramo que sale por el rescate. El protocolo y el formato de la pista no cambian.
 

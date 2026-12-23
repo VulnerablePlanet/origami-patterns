@@ -77,3 +77,31 @@ Los bancos solo tenían longitudes enteras. Con longitudes al azar entre 1 y 4, 
 | Cuadrúpedo | sí, al instante | **solo el tramo final (del 75 % al 100 %)** | 77 s |
 
 La figura final es fiable; el movimiento, no. Es el problema que ya trata el cambio `menos-etapas-aproximadas`.
+
+### Arreglado el mismo día: la barra llega siempre
+
+Dos defectos del motor, no del patrón:
+
+- **Un tramo aproximado que saltaba se tiraba con todo lo anterior.** Ahora se conserva y el salto se cubre con un puente al armar la pista, como ya se hacía entre etapas.
+- **Un movimiento físico que llegaba bien se descartaba por estirar más del 10 %**, y se cambiaba por una interpolación peor. En el cuadrúpedo, 10,3 % frente a 35 % con saltos. Ahora compite siempre y gana el que menos estira. Además, la interpolación ya no se calcula entera si una muestra de 24 pasos estira más.
+
+Medido con el medidor de la prueba (perfil dev, seis patrones a la vez, límite de 240 s), con el primer arreglo ya puesto y luego con los dos:
+
+| | Primer arreglo | Los dos |
+|---|---|---|
+| Llegan al 100 % | 11 de 14 (3 cortados por tiempo) | 16 de 16 |
+| Cuadrúpedo: estirado | 35 % | 10 % |
+| Cuadrúpedo: tiempo | 178 s | 40 s |
+| Estrella 5 | 20 s | 8 s |
+| Pájaro | 51 s | 26 s |
+
+En la primera columna, los otros 2 no llegaron a medirse.
+
+Lo que sigue pendiente, sobre los 16:
+
+- **Entre el 45 % y el 100 % de la barra es aproximado.** 15 de los 16 estiran un 10 % o menos; el insecto, un 17 %.
+- **El papel se atraviesa en 14 de los 16**, y en la mayoría durante casi todo el movimiento. Se libran las estrellas de 4 y 5.
+- **Causa:** el patrón se pliega como uno o pocos colapsos con casi todos los pliegues a la vez, y el resolvedor no sabe de capas.
+- **Por probar:** usar el plegado que la rejilla ya conoce (acordeón y orden de capas) para dar posturas intermedias.
+
+Los patrones de la comunidad (dragón, GenericMan16, Bookman) NO se han vuelto a medir: sus archivos no están en este equipo. El cambio solo puede afectar a un rescate que estire más del 10 %, y en la última medición ninguno de los aceptados pasaba del 9,3 %.

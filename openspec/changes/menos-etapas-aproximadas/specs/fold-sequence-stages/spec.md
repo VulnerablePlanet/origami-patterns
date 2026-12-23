@@ -67,12 +67,12 @@ Una etapa que no llega a su hito por la marcha normal (tope por etapa agotado, o
 - THEN la etapa sale como física, sin marca de aproximado
 
 #### Scenario: el rescate mejora pero no certifica
-- GIVEN una etapa cuyo rescate llega al hito estirando entre 5e-3 y 0,1, y menos que la interpolación
+- GIVEN una etapa cuyo rescate llega al hito estirando más de 5e-3 y menos que la interpolación
 - WHEN se construye la pista
 - THEN el tramo sale con el movimiento del rescate, MARCADO como aproximado y con la causa del fallo físico original
 
 #### Scenario: respaldo si el rescate no mejora
-- GIVEN una etapa cuyo rescate no llega, salta, estira más de 0,1 o estira más que la interpolación
+- GIVEN una etapa cuyo rescate no llega, salta o estira más que la interpolación
 - WHEN se construye la pista
 - THEN el tramo es exactamente la interpolación de hoy
 

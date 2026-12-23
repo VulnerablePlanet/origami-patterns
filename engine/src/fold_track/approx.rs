@@ -59,6 +59,8 @@ const RIGID_LEVELS: &[f64] = &[1.0, 0.5, 0.0];
 const RIGID_FADE: f64 = 8.0;
 /// Paso objetivo entre fotogramas, como fracción de `dmax` (el tope admitido es 0,9·`dmax`).
 const STEP_TARGET: f64 = 0.7;
+/// Pasos de la primera pasada de un tramo, la que mide cuántos hacen falta.
+const FIRST_STEPS: usize = 24;
 /// Tope de fotogramas de un tramo aproximado.
 const MAX_STEPS: usize = 4096;
 /// Un giro de más de esta fracción de π puede darse por los dos lados.
@@ -519,6 +521,43 @@ fn frames_with(mv: &Mover, n: usize, go: &dyn Fn() -> bool) -> Option<Vec<Frame>
     Some(out)
 }
 
+/// El mayor estirado propio p99 de los fotogramas intermedios, o `None` si `go` dice que se
+/// canceló.
+fn worst_strain(mesh: &SimMesh, frames: &[Frame], go: &dyn Fn() -> bool) -> Option<f64> {
+    let power = Params::staged().power;
+    let mut strain = 0.0f64;
+    for f in frames.iter().filter(|f| f.t > 0.0 && f.t < 1.0) {
+        if !go() {
+            return None;
+        }
+        strain = f64::max(strain, strain_motion_p99(mesh, &f.x, f.t, power, 1e-3));
+    }
+    Some(strain)
+}
+
+/// Unidades de trabajo de una pasada de `n` pasos.
+fn pass_units(mesh: &SimMesh, n: usize) -> u64 {
+    let n_nodes = mesh.paper.len() as u64;
+    let n_edges = mesh.edges.len() as u64;
+    1 + (n_nodes * (2 + PBD_ITERS as u64 + 2 * RIGID_ITERS as u64) + n_edges * PBD_ITERS as u64)
+        / ITEMS_PER_UNIT
+        * (n as u64 + 1)
+}
+
+/// Muestra del tramo aproximado que cuesta una sola pasada: lo que estira la variante por caras
+/// (o `only`) con [`FIRST_STEPS`] pasos, y su trabajo. 0 si no hay tramo o se canceló. Sirve para
+/// no generarlo entero cuando ya hay un movimiento que estira menos.
+pub(super) fn sample_strain(
+    mesh: &SimMesh,
+    only: Option<Variant>,
+    go: &dyn Fn() -> bool,
+) -> (f64, u64) {
+    let strain = Mover::new(mesh, only.unwrap_or(Variant::FaceRigid), RIGID_LEVELS[0])
+        .and_then(|mv| frames_with(&mv, FIRST_STEPS, go))
+        .and_then(|frames| worst_strain(mesh, &frames, go));
+    (strain.unwrap_or(0.0), pass_units(mesh, FIRST_STEPS))
+}
+
 /// Una variante del tramo, o `None` si no hay hito menos plegado o si `go` dice que se canceló.
 fn generate_variant(
     mesh: &SimMesh,
@@ -528,10 +567,9 @@ fn generate_variant(
 ) -> Option<Approximation> {
     let mv = Mover::new(mesh, variant, rigid)?;
     let dmax = Params::staged().dmax;
-    let n_nodes = mesh.paper.len() as u64;
     let n_edges = mesh.edges.len() as u64;
     // número de pasos: el desplazamiento por paso (medido) no pasa de 0,9·dmax
-    let mut n = 24usize;
+    let mut n = FIRST_STEPS;
     let mut frames = frames_with(&mv, n, go)?;
     let mut passes = 1u64;
     let disp = |fs: &[Frame]| {
@@ -547,19 +585,8 @@ fn generate_variant(
         passes += 1;
         d = disp(&frames);
     }
-    let power = Params::staged().power;
-    // el mismo pliegue (`fold` con `f64::max`, en orden) con la cancelación por fotograma
-    let mut strain = 0.0f64;
-    for f in frames.iter().filter(|f| f.t > 0.0 && f.t < 1.0) {
-        if !go() {
-            return None;
-        }
-        strain = f64::max(strain, strain_motion_p99(mesh, &f.x, f.t, power, 1e-3));
-    }
-    let per_pass = 1
-        + (n_nodes * (2 + PBD_ITERS as u64 + 2 * RIGID_ITERS as u64) + n_edges * PBD_ITERS as u64)
-            / ITEMS_PER_UNIT
-            * (n as u64 + 1);
+    let strain = worst_strain(mesh, &frames, go)?;
+    let per_pass = pass_units(mesh, n);
     let units = passes * per_pass + (n as u64 + 1) * (1 + n_edges / ITEMS_PER_UNIT);
     Some(Approximation { frames, variant, strain, disp_max: d, units })
 }
