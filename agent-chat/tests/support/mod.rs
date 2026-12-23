@@ -131,7 +131,7 @@ impl Rig {
     }
 
     pub fn send(&self, text: &str) {
-        self.send_to(text, Route::default());
+        self.send_to(text, claude("claude-opus-5-6"));
     }
 
     pub fn send_to(&self, text: &str, route: Route) {

@@ -54,7 +54,6 @@ pub struct ChatView {
     pub(super) reading: bool,
     /// Un aviso sobre lo que se está escribiendo.
     pub(super) hint: Option<String>,
-    pub(super) key_draft: String,
     /// Llevar el cursor al campo de texto en el próximo fotograma.
     pub(super) focus: bool,
     /// Tenía el cursor en el fotograma anterior.
@@ -155,7 +154,6 @@ impl ChatView {
                 self.last_model = Some(route.model.label().to_string());
                 self.busy = true;
             }
-            Command::SaveKey { .. } => self.key_draft.clear(),
             _ => {}
         }
     }
@@ -258,6 +256,10 @@ mod tests {
     use super::*;
     use agent_chat::Route;
 
+    fn claude() -> Route {
+        Provider::anthropic().first().unwrap()
+    }
+
     fn ready() -> ChatView {
         ChatView::default()
     }
@@ -271,7 +273,7 @@ mod tests {
     }
 
     fn ask(view: &mut ChatView, text: &str) {
-        view.sent(&Command::Send { text: text.into(), files: vec![], route: Route::default() });
+        view.sent(&Command::Send { text: text.into(), files: vec![], route: claude() });
     }
 
     fn started(name: &str) -> Event {
@@ -316,7 +318,7 @@ mod tests {
         let shown = Entry::Problem { problem: problem("Sin red."), retry: true };
         assert_eq!(view.entries(), [user("a"), shown]);
         assert!(view.can_retry());
-        view.sent(&Command::Retry { route: Route::default() });
+        view.sent(&Command::Retry { route: claude() });
         assert_eq!(view.entries(), [user("a")]);
         assert!(view.busy());
     }
@@ -351,7 +353,7 @@ mod tests {
         let mut view = ready();
         ask(&mut view, "a");
         view.apply(Event::Ended(End::Done));
-        let mut route = Route::default();
+        let mut route = claude();
         let state = KeyState::Ready { unsaved: None };
         view.apply(Event::Key { account: route.provider.account(), state });
         assert!(view.usable(&route.provider));

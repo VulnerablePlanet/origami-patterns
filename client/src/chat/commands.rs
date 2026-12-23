@@ -72,7 +72,7 @@ pub const ALL: [Slash; 10] = [
     slash("adjuntar", "", "Añade imágenes o patrones", Act::Attach),
     slash("reintentar", "", "Repite lo último que falló", Act::Retry),
     slash("nueva", "", "Empieza otra conversación", Act::New),
-    slash("ajustes", "", "Servicios, claves y modelos", Act::Settings),
+    slash("ajustes", "", "Proveedores, claves y modelos", Act::Settings),
 ];
 
 /// En minúsculas y sin acentos: se escribe «disenar» o «diseñar».

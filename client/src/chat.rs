@@ -13,6 +13,7 @@
 
 pub mod commands;
 pub mod files;
+mod gate;
 pub mod models;
 pub mod panel;
 pub mod picker;
@@ -59,8 +60,12 @@ pub struct ChatRes {
     source: serde_json::Value,
     /// Las cuentas cuya clave ya se ha mandado buscar.
     watched: HashSet<String>,
-    /// El servicio que se está añadiendo o cambiando en los ajustes.
+    /// El proveedor que se está añadiendo o cambiando en los ajustes.
     form: Option<models::Form>,
+    /// El que se ha pedido eliminar y falta confirmarlo.
+    deleting: Option<String>,
+    /// El panel se veía en el fotograma anterior.
+    shown: bool,
     files: files::Files,
 }
 
@@ -79,7 +84,7 @@ impl ChatRes {
         }
     }
 
-    /// Pone al día los servicios con las preferencias y busca las claves que falten.
+    /// Pone al día los proveedores con las preferencias y busca las claves que falten.
     pub fn sync(&mut self, prefs: &Preferences) {
         if self.source != prefs.chat_providers {
             self.source = prefs.chat_providers.clone();
@@ -104,14 +109,10 @@ impl ChatRes {
         &self.providers
     }
 
-    /// El modelo elegido; si ya no está, el primero.
-    pub fn route(&self, prefs: &Preferences) -> Route {
-        let chosen = prefs.chat_model.as_deref().map(ModelRef::parse);
-        chosen.and_then(|m| self.providers.route(&m)).unwrap_or_else(|| {
-            let provider = self.providers.all()[0].clone();
-            let model = provider.models[0].clone();
-            Route { provider, model }
-        })
+    /// El modelo elegido. Si ya no está NO se pone otro: mandaría la conversación, y el gasto, a
+    /// quien el usuario no ha elegido.
+    pub fn route(&self, prefs: &Preferences) -> Option<Route> {
+        self.providers.route(&ModelRef::parse(prefs.chat_model.as_deref()?))
     }
 
     pub fn send(&mut self, command: Command) {
@@ -205,7 +206,15 @@ fn chat_ui(
     proxy: Option<Res<EventLoopProxyWrapper>>,
 ) -> Result {
     if !status.open {
+        if chat.shown {
+            chat.shown = false;
+        }
         return Ok(());
+    }
+    if !chat.shown {
+        // Se abre listo para escribir.
+        chat.shown = true;
+        chat.view.focus = true;
     }
     let ctx = contexts.ctx_mut()?;
     let proxy = proxy.as_deref();
@@ -216,7 +225,7 @@ fn chat_ui(
         chat.route(&prefs.values)
     };
     let chat = &mut *chat;
-    for ask in panel::show(ctx, &mut chat.view, &chat.providers, &route) {
+    for ask in panel::show(ctx, &mut chat.view, &chat.providers, route.as_ref()) {
         match ask {
             panel::Ask::Do(command) => chat.send(command),
             panel::Ask::New => chat.reset(),
@@ -226,8 +235,14 @@ fn chat_ui(
             }
             panel::Ask::Paste => chat.files.paste(waker(proxy)),
             panel::Ask::Settings => settings.open_at(Section::Models),
-            panel::Ask::Edit(id) => settings.open_page(Section::Models, chat.edit(&id)),
-            panel::Ask::AddService => settings.open_page(Section::Models, chat.add_service()),
+            panel::Ask::Edit(id) => {
+                chat.edit(&id);
+                settings.open_at(Section::Models);
+            }
+            panel::Ask::AddProvider => {
+                chat.add_provider();
+                settings.open_at(Section::Models);
+            }
             panel::Ask::Close => status.open = false,
         }
     }

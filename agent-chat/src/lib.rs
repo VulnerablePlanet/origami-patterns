@@ -5,7 +5,7 @@
 //! hasta que termina. Todo ocurre en el hilo de [`Chat`]; la ventana manda [`Command`] y recoge
 //! [`Event`] entre fotogramas. Este crate NO conoce Bevy.
 //!
-//! El modelo lo pone el usuario (ADR-0019): Claude, cualquier servicio compatible con OpenAI o con
+//! El modelo lo pone el usuario (ADR-0019): un proveedor del catálogo, cualquier servicio compatible con OpenAI o con
 //! Anthropic, o uno que corra en su equipo. [`provider`] dice con quién se habla y los módulos
 //! `claude` y `openai`, cómo.
 //!

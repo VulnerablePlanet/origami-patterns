@@ -251,7 +251,26 @@ fn chat_screens() {
     };
     let key = |p: &Provider, state| Event::Key { account: p.account(), state };
     let claude = Provider::anthropic();
-    let bad = KeyState::Rejected("Claude no reconoce esta clave. Cópiala otra vez.".into());
+    let set = |app: &mut App, all: &Providers, model: Option<&str>| {
+        let mut prefs = app.world_mut().resource_mut::<client::settings::PreferencesRes>();
+        prefs.values.chat_providers = all.to_json();
+        prefs.values.chat_model = model.map(str::to_string);
+    };
+    shoot(&mut app, "chat-sin-proveedor");
+    app.world_mut().resource_mut::<SettingsRes>().open_at(Section::Models);
+    shoot(&mut app, "ajustes-sin-proveedor");
+    app.world_mut().resource_mut::<ChatRes>().add_custom();
+    shoot(&mut app, "proveedor-propio");
+    app.world_mut().resource_mut::<ChatRes>().add_provider();
+    shoot(&mut app, "proveedor-nuevo");
+    let mut one = Providers::default();
+    one.put(claude.clone());
+    set(&mut app, &one, Some("anthropic:claude-opus-5-6"));
+    app.update();
+    app.world_mut().resource_mut::<ChatRes>().edit("anthropic");
+    shoot(&mut app, "proveedor-editar");
+    app.insert_resource(SettingsRes::default());
+    let bad = KeyState::Rejected("Anthropic no reconoce esta clave. Cópiala otra vez.".into());
     say(&mut app, vec![key(&claude, bad)], "chat-sin-clave");
 
     let named = |id: &str, name: &str| ModelInfo { name: name.into(), ..ModelInfo::new(id) };
@@ -263,15 +282,15 @@ fn chat_screens() {
         models,
     };
     let gemini = service(
-        "gemini",
+        "googlegemini",
         "Google Gemini",
         "https://generativelanguage.googleapis.com/v1beta/openai",
         vec![named("gemini-a", "Gemini Pro"), named("gemini-b", "Gemini Flash")],
     );
     let ollama = service(
-        "ollama",
-        "Ollama",
-        "http://localhost:11434/v1",
+        "casa",
+        "Servidor de casa",
+        "http://nas:11434/v1",
         vec![ModelInfo::new("qwen3:8b"), ModelInfo::new("gemma3:12b")],
     );
     let deepseek = service(
@@ -281,9 +300,8 @@ fn chat_screens() {
         vec![ModelInfo::new("deepseek-chat")],
     );
     let mut all = Providers::default();
-    [&gemini, &ollama, &deepseek].into_iter().for_each(|p| all.put(p.clone()));
-    app.world_mut().resource_mut::<client::settings::PreferencesRes>().values.chat_providers =
-        all.to_json();
+    [&claude, &gemini, &ollama, &deepseek].into_iter().for_each(|p| all.put(p.clone()));
+    set(&mut app, &all, Some("anthropic:claude-opus-5-6"));
     let ready = || KeyState::Ready { unsaved: None };
     let keys = vec![
         key(&claude, ready()),
@@ -309,7 +327,7 @@ fn chat_screens() {
     app.world_mut().resource_mut::<ChatRes>().send(Command::Send {
         text: "Diseña un zorro con la cola larga y las orejas en punta".into(),
         files: vec![agent_chat::Attachment::read("zorro.cp", b"1 0 0 1 1").unwrap()],
-        route: default(),
+        route: claude.first().unwrap(),
     });
     let tool = |name: &str| Event::ToolStarted { name: name.into() };
     say(
@@ -324,7 +342,7 @@ fn chat_screens() {
             Event::ToolFinished { ok: true },
             Event::Spent(Usage { tokens: 18_400, dollars: 0.043, unpriced: 0 }),
             Event::Retrying {
-                why: "Claude está saturado o tiene un problema.".into(),
+                why: "Anthropic está saturado o tiene un problema.".into(),
                 attempt: 1,
                 of: 3,
             },
@@ -339,20 +357,18 @@ fn chat_screens() {
             tool("validate"),
             Event::ToolFinished { ok: true },
             Event::Ended(End::Failed(Problem {
-                text: "Tu cuenta de Claude no tiene saldo. Añádelo en su página.".into(),
+                text: "Tu cuenta de Anthropic no tiene saldo. Añádelo en su página.".into(),
                 detail: Some("Your credit balance is too low to access the Anthropic API.".into()),
                 fix: Fix::OtherModel,
             })),
         ],
         "chat-fallo",
     );
+    app.insert_resource(ChatRes::default());
     app.world_mut().resource_mut::<SettingsRes>().open_at(Section::Models);
-    shoot(&mut app, "ajustes-modelos");
-    for (id, name) in [("", "servicio-nuevo"), ("ollama", "servicio-editar")] {
-        let title = app.world_mut().resource_mut::<ChatRes>().edit(id);
-        app.world_mut().resource_mut::<SettingsRes>().open_page(Section::Models, title);
-        shoot(&mut app, name);
-    }
+    let bad = KeyState::Rejected("DeepSeek no reconoce esta clave. Cópiala otra vez.".into());
+    let keys = vec![key(&claude, ready()), key(&gemini, ready()), key(&deepseek, bad)];
+    say(&mut app, keys, "ajustes-modelos");
 }
 
 /// El editor de temas sobre el árbol, con un tema propio claro y otro que no se lee.

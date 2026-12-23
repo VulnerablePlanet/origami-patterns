@@ -14,6 +14,31 @@ impl ApiKey {
         ok.then(|| ApiKey(text.to_string()))
     }
 
+    /// Lo que hay escrito en un campo: `None` si está vacío, o por qué no puede ser una clave.
+    /// Lo que se pega mal suele ser la línea entera de un archivo de configuración.
+    pub fn typed(text: &str) -> Result<Option<ApiKey>, &'static str> {
+        if text.is_empty() {
+            return Ok(None);
+        }
+        let line = text.trim();
+        if line.is_empty() {
+            return Err("La clave está en blanco.");
+        }
+        let quoted = line.len() > 1
+            && ['"', '\'', '`'].iter().any(|q| line.starts_with(*q) && line.ends_with(*q));
+        // «ABCD==» es una clave que acaba así, no una asignación.
+        let assigned = line.split_once('=').is_some_and(|(name, value)| {
+            name.starts_with(|c: char| c.is_ascii_uppercase())
+                && name.bytes().all(|b| matches!(b, b'A'..=b'Z' | b'0'..=b'9' | b'_'))
+                && !value.is_empty()
+                && !value.starts_with('=')
+        });
+        match ApiKey::new(line).filter(|_| !quoted && !assigned) {
+            Some(key) => Ok(Some(key)),
+            None => Err("Eso no parece una clave. Copia solo la clave, sin comillas ni espacios."),
+        }
+    }
+
     pub(crate) fn expose(&self) -> &str {
         &self.0
     }
@@ -85,6 +110,20 @@ mod tests {
         assert!(!format!("{key:?}").contains("prueba"));
         for bad in ["", "   ", "dos palabras", "clavé", "a\nb"] {
             assert_eq!(ApiKey::new(bad), None, "{bad:?}");
+        }
+    }
+
+    /// GARANTIZA que se avisa de lo que se pega mal sin rechazar claves raras pero buenas.
+    #[test]
+    fn se_avisa_de_una_clave_mal_pegada() {
+        assert_eq!(ApiKey::typed(""), Ok(None));
+        for bad in
+            ["  ", "OPENAI_API_KEY=sk-1", "\"sk-1\"", "'a'", "Bearer sk-1", "sk-1\nsk-2", "ñ"]
+        {
+            assert!(ApiKey::typed(bad).is_err(), "{bad}");
+        }
+        for good in [" sk-1 \n", "ABCD==", "sk-a=b", "x"] {
+            assert_eq!(ApiKey::typed(good), Ok(ApiKey::new(good)), "{good}");
         }
     }
 }

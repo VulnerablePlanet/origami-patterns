@@ -1,12 +1,10 @@
 //! El panel del chat.
 
-use agent_chat::{
-    ApiKey, Attachment, Command, Fix, KeyState, ModelRef, Problem, Provider, Providers, Route,
-    Usage,
-};
+use agent_chat::{Attachment, Command, Fix, KeyState, ModelRef, Problem, Providers, Route, Usage};
 use bevy_egui::egui;
 
 use super::commands::{self, Act, Parsed, Slash};
+use super::gate::{self, Block};
 use super::picker;
 use super::view::{tool_label, ChatView, Entry, ToolState};
 use crate::icons;
@@ -23,9 +21,9 @@ pub enum Ask {
     /// Adjuntar lo que haya en el portapapeles, si no es texto.
     Paste,
     Settings,
-    /// El formulario de un servicio.
+    /// El formulario de un proveedor.
     Edit(String),
-    AddService,
+    AddProvider,
     Close,
 }
 
@@ -35,13 +33,11 @@ const IDEAS: [&str; 3] = [
     "Comprueba si este patrón se pliega y explícame qué falla",
 ];
 
-const KEYS_URL: &str = "https://platform.claude.com/settings/keys";
-
 pub fn show(
     ctx: &egui::Context,
     view: &mut ChatView,
     providers: &Providers,
-    route: &Route,
+    route: Option<&Route>,
 ) -> Vec<Ask> {
     let mut asks = Vec::new();
     let frame =
@@ -55,11 +51,9 @@ pub fn show(
             ui.separator();
             if let Some(why) = &view.broken {
                 ui.colored_label(theme::of(ui.ctx()).warning, why);
-            } else if view.usable(&route.provider) || !view.is_empty() {
-                composer(ui, view, providers, route, &mut asks);
-                messages(ui, view, route, &mut asks);
             } else {
-                welcome(ui, view, providers, route, &mut asks);
+                composer(ui, view, providers, route, &mut asks);
+                messages(ui, view, providers, route, &mut asks);
             }
         });
     asks
@@ -72,7 +66,7 @@ fn header(ui: &mut egui::Ui, view: &ChatView, asks: &mut Vec<Ask>) {
             if icons::button(ui, icons::REMOVE, "Cerrar el chat", false).clicked() {
                 asks.push(Ask::Close);
             }
-            if icons::button(ui, icons::SETTINGS, "Servicios y modelos", false).clicked() {
+            if icons::button(ui, icons::SETTINGS, "Proveedores y modelos", false).clicked() {
                 asks.push(Ask::Settings);
             }
             ui.add_enabled_ui(!view.is_empty(), |ui| {
@@ -82,94 +76,6 @@ fn header(ui: &mut egui::Ui, view: &ChatView, asks: &mut Vec<Ask>) {
             });
         });
     });
-}
-
-/// Sin nada con lo que hablar todavía.
-fn welcome(
-    ui: &mut egui::Ui,
-    view: &mut ChatView,
-    providers: &Providers,
-    route: &Route,
-    asks: &mut Vec<Ask>,
-) {
-    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        ui.label(
-            "Pide un cambio o una figura con tus palabras y el modelo lo dibuja en el patrón \
-             abierto. Cada cambio se deshace con Ctrl+Z.",
-        );
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label("Modelo");
-            asks.extend(picker::show(ui, view, providers, route, "chat"));
-        });
-        ui.add_space(6.0);
-        asks.extend(key_form(ui, view, &route.provider));
-        ui.add_space(12.0);
-        ui.separator();
-        ui.label("También puedes usar OpenAI, Gemini, DeepSeek o un modelo de tu propio equipo.");
-        if ui.button(icons::with_text(icons::ADD, "Añadir un servicio")).clicked() {
-            asks.push(Ask::AddService);
-        }
-    });
-}
-
-/// Pide la clave del servicio elegido.
-fn key_form(ui: &mut egui::Ui, view: &mut ChatView, provider: &Provider) -> Option<Ask> {
-    let wait = match view.key(provider) {
-        None => Some("Buscando la clave guardada".to_string()),
-        Some(KeyState::Checking) => Some(format!("Comprobando la clave con {}", provider.name)),
-        _ => None,
-    };
-    if let Some(text) = wait {
-        ui.horizontal(|ui| {
-            ui.add(egui::Spinner::new().size(14.0));
-            ui.weak(text);
-        });
-        return None;
-    }
-    let mut ask = None;
-    if provider.official() {
-        ui.label(
-            "Hace falta una clave de API de Anthropic. Se paga aparte según el uso: no es la \
-             suscripción de claude.ai.",
-        );
-        ui.hyperlink_to("Crear una clave", KEYS_URL);
-    } else {
-        ui.label(format!("Hace falta tu clave de {}.", provider.name));
-    }
-    ui.add_space(4.0);
-    let field = ui.add(
-        egui::TextEdit::singleline(&mut view.key_draft)
-            .password(true)
-            .hint_text("Pega aquí la clave")
-            .desired_width(f32::INFINITY),
-    );
-    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-    if let Some(KeyState::Rejected(why)) = view.key(provider) {
-        ui.add(egui::Label::new(warning(ui, why)).wrap());
-    }
-    let key = ApiKey::new(&view.key_draft);
-    let save = icons::primary(ui, icons::KEY, "Guardar la clave");
-    let clicked = ui.add_enabled(key.is_some(), save).clicked();
-    if let Some(key) = key.filter(|_| clicked || enter) {
-        ask = Some(Ask::Do(Command::SaveKey { provider: provider.clone(), key }));
-    }
-    ui.add_space(4.0);
-    ui.weak(privacy_text(provider));
-    ask
-}
-
-pub(super) fn privacy_text(provider: &Provider) -> String {
-    let keeps = if provider.official() {
-        " Con Claude Opus 5.6, Anthropic los conserva 30 días."
-    } else {
-        ""
-    };
-    format!(
-        "La clave se guarda en el almacén de credenciales de tu sistema, no en tus proyectos. Lo \
-         que escribas, lo que adjuntes y el patrón abierto se envían a {}.{keeps}",
-        provider.host()
-    )
 }
 
 pub(super) fn unsaved_text(why: &str) -> String {
@@ -184,7 +90,7 @@ fn composer(
     ui: &mut egui::Ui,
     view: &mut ChatView,
     providers: &Providers,
-    route: &Route,
+    route: Option<&Route>,
     asks: &mut Vec<Ask>,
 ) {
     let frame = egui::Frame::new().inner_margin(egui::Margin { top: 8, ..Default::default() });
@@ -192,6 +98,10 @@ fn composer(
         let menu = view.slash_menu();
         let chosen = slash_keys(ui, view, &menu).or(slash_rows(ui, view, &menu));
         attachments(ui, view, route);
+        let gate = gate::check(view, providers, route);
+        if let Err(block) = &gate {
+            asks.extend(blocked(ui, view, block));
+        }
         if let Some(hint) = &view.hint {
             ui.add(egui::Label::new(warning(ui, hint)).wrap());
         }
@@ -263,9 +173,13 @@ fn composer(
                 let something = !view.draft.trim().is_empty() || !view.files.is_empty();
                 let ready = something && !view.reading;
                 let send = icons::primary(ui, icons::SEND, "Enviar");
+                // Los comandos que no gastan funcionan siempre: `say` vuelve a comprobarlo.
+                let open = gate.is_ok() || view.draft.trim_start().starts_with('/');
+                let why = gate.as_ref().err().map_or("Escribe algo para enviarlo", Block::text);
                 let clicked = ui
-                    .add_enabled(ready, send)
+                    .add_enabled(ready && open, send)
                     .on_hover_text("Intro envía; Mayús e Intro, otra línea")
+                    .on_disabled_hover_text(why)
                     .clicked();
                 if (clicked || enter) && ready {
                     submit(view, providers, route, asks);
@@ -275,10 +189,41 @@ fn composer(
         let spent = view.spent();
         if spent.tokens > 0 {
             ui.weak(spent_text(spent)).on_hover_text(
-                "Aproximado, de esta conversación. Lo que vale es la factura de cada servicio.",
+                "Aproximado, de esta conversación. Lo que vale es la factura de cada proveedor.",
             );
         }
     });
+}
+
+/// Por qué no se puede enviar todavía, con lo que lo arregla al lado. Lo escrito se conserva.
+fn blocked(ui: &mut egui::Ui, view: &mut ChatView, block: &Block) -> Option<Ask> {
+    let p = theme::of(ui.ctx());
+    let mut ask = None;
+    egui::Frame::new().fill(p.control).corner_radius(6).inner_margin(8).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        if let Block::Wait(text) = block {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0));
+                ui.add(egui::Label::new(egui::RichText::new(text).weak()).truncate());
+            });
+            return;
+        }
+        ui.add(egui::Label::new(block.text()).wrap());
+        let (icon, text) = match block {
+            Block::NoProvider => (icons::ADD, "Añadir proveedor"),
+            Block::NoModel => (icons::MODELS, "Elegir modelo"),
+            _ => (icons::KEY, "Revisar la clave"),
+        };
+        if ui.add(icons::primary(ui, icon, text)).clicked() {
+            match block {
+                Block::NoProvider => ask = Some(Ask::AddProvider),
+                Block::Key { provider, .. } => ask = Some(Ask::Edit(provider.clone())),
+                _ => view.open_picker = true,
+            }
+        }
+    });
+    ui.add_space(4.0);
+    ask
 }
 
 /// El menú de «/» con el teclado. Va ANTES del campo de texto, que si no se queda las teclas.
@@ -359,7 +304,7 @@ fn pick_slash(
     slash: &'static Slash,
     run: bool,
     providers: &Providers,
-    route: &Route,
+    route: Option<&Route>,
     asks: &mut Vec<Ask>,
 ) {
     let needs = matches!(slash.act, Act::Say(_)) && !slash.arg.is_empty() && view.files.is_empty();
@@ -376,7 +321,7 @@ fn run_slash(
     slash: &'static Slash,
     arg: &str,
     providers: &Providers,
-    route: &Route,
+    route: Option<&Route>,
     asks: &mut Vec<Ask>,
 ) {
     let mut keep = false;
@@ -392,9 +337,7 @@ fn run_slash(
                 keep = true;
             }
         },
-        Act::Retry if view.can_retry() => {
-            asks.push(Ask::Do(Command::Retry { route: route.clone() }));
-        }
+        Act::Retry if view.can_retry() => retry(view, providers, route, asks),
         Act::Retry => view.hint = Some("No hay nada que reintentar.".into()),
         Act::Say(text) => {
             let arg = match arg {
@@ -407,7 +350,7 @@ fn run_slash(
                 }
                 arg => arg,
             };
-            return say(view, text.replace("{}", arg), route, asks);
+            return say(view, text.replace("{}", arg), providers, route, asks);
         }
     }
     if !keep {
@@ -416,10 +359,10 @@ fn run_slash(
 }
 
 /// Lo escrito: un comando o un mensaje.
-fn submit(view: &mut ChatView, providers: &Providers, route: &Route, asks: &mut Vec<Ask>) {
+fn submit(view: &mut ChatView, providers: &Providers, route: Option<&Route>, asks: &mut Vec<Ask>) {
     let draft = view.draft.trim().to_string();
     match commands::parse(&draft) {
-        Parsed::Text => say(view, draft, route, asks),
+        Parsed::Text => say(view, draft, providers, route, asks),
         Parsed::Run(slash, arg) => run_slash(view, slash, arg, providers, route, asks),
         Parsed::Unknown(name) => {
             view.hint = Some(format!("No hay ningún comando «/{name}»."));
@@ -428,11 +371,21 @@ fn submit(view: &mut ChatView, providers: &Providers, route: &Route, asks: &mut 
     view.focus = true;
 }
 
-fn say(view: &mut ChatView, text: String, route: &Route, asks: &mut Vec<Ask>) {
-    if !view.usable(&route.provider) {
-        view.hint = Some(format!("Falta la clave de {}.", route.provider.name));
-        return;
+fn retry(view: &ChatView, providers: &Providers, route: Option<&Route>, asks: &mut Vec<Ask>) {
+    if let Ok(route) = gate::check(view, providers, route) {
+        asks.push(Ask::Do(Command::Retry { route: route.clone() }));
     }
+}
+
+fn say(
+    view: &mut ChatView,
+    text: String,
+    providers: &Providers,
+    route: Option<&Route>,
+    asks: &mut Vec<Ask>,
+) {
+    // El motivo ya está a la vista, encima de lo escrito.
+    let Ok(route) = gate::check(view, providers, route) else { return };
     if !route.model.images && view.files.iter().any(Attachment::is_image) {
         view.hint = Some(blind_text(route));
         return;
@@ -447,7 +400,7 @@ fn blind_text(route: &Route) -> String {
 }
 
 /// Lo que se va a mandar con el mensaje.
-fn attachments(ui: &mut egui::Ui, view: &mut ChatView, route: &Route) {
+fn attachments(ui: &mut egui::Ui, view: &mut ChatView, route: Option<&Route>) {
     if view.files.is_empty() && !view.reading {
         return;
     }
@@ -455,14 +408,14 @@ fn attachments(ui: &mut egui::Ui, view: &mut ChatView, route: &Route) {
     let mut remove = None;
     ui.horizontal_wrapped(|ui| {
         for (i, file) in view.files.iter().enumerate() {
-            let blind = file.is_image() && !route.model.images;
+            let blind = route.filter(|r| file.is_image() && !r.model.images);
             let chip = chip_text(file.is_image(), &file.name);
             let text = egui::RichText::new(icons::with_text(&chip, icons::REMOVE));
-            let text = if blind { text.color(p.warning) } else { text };
+            let text = if blind.is_some() { text.color(p.warning) } else { text };
             let button = ui.add(egui::Button::new(text).small());
             let button = button.on_hover_ui(|ui| {
                 ui.label(format!("Quitar {}", file.name));
-                if blind {
+                if let Some(route) = blind {
                     ui.label(blind_text(route));
                 }
             });
@@ -515,7 +468,13 @@ fn spent_text(spent: Usage) -> String {
     format!("Gastado: {cost} ({}){rest}", count(priced))
 }
 
-fn messages(ui: &mut egui::Ui, view: &mut ChatView, route: &Route, asks: &mut Vec<Ask>) {
+fn messages(
+    ui: &mut egui::Ui,
+    view: &mut ChatView,
+    providers: &Providers,
+    route: Option<&Route>,
+    asks: &mut Vec<Ask>,
+) {
     if view.is_empty() {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.label("Dile qué quieres plegar. El modelo ve el patrón abierto y lo cambia por ti.");
@@ -527,7 +486,8 @@ fn messages(ui: &mut egui::Ui, view: &mut ChatView, route: &Route, asks: &mut Ve
                     view.focus = true;
                 }
             }
-            if let Some(KeyState::Ready { unsaved: Some(why) }) = view.key(&route.provider) {
+            let key = route.and_then(|r| view.key(&r.provider));
+            if let Some(KeyState::Ready { unsaved: Some(why) }) = key {
                 ui.add_space(8.0);
                 ui.colored_label(theme::of(ui.ctx()).warning, unsaved_text(why));
             }
@@ -541,11 +501,9 @@ fn messages(ui: &mut egui::Ui, view: &mut ChatView, route: &Route, asks: &mut Ve
             ui.push_id(i, |ui| act = act.or(paint_entry(ui, entry)));
         }
         match act {
-            Some(ProblemAct::Retry) => {
-                asks.push(Ask::Do(Command::Retry { route: route.clone() }));
-            }
+            Some(ProblemAct::Retry) => retry(view, providers, route, asks),
             Some(ProblemAct::Fix(Fix::Settings)) => {
-                asks.push(Ask::Edit(route.provider.id.clone()));
+                asks.push(route.map_or(Ask::Settings, |r| Ask::Edit(r.provider.id.clone())));
             }
             Some(ProblemAct::Fix(Fix::OtherModel)) => view.open_picker = true,
             Some(ProblemAct::Fix(Fix::NewChat)) => asks.push(Ask::New),
@@ -630,7 +588,7 @@ fn paint_problem(ui: &mut egui::Ui, problem: &Problem, retry: bool) -> Option<Pr
     ui.horizontal_wrapped(|ui| {
         let fix = match problem.fix {
             Fix::Retry => None,
-            Fix::Settings => Some((icons::KEY, "Revisar el servicio")),
+            Fix::Settings => Some((icons::KEY, "Revisar el proveedor")),
             Fix::OtherModel => Some((icons::MODELS, "Elegir otro modelo")),
             Fix::NewChat => Some((icons::NEW_CHAT, "Conversación nueva")),
         };

@@ -1,4 +1,4 @@
-//! El selector de modelos: todos los de todos los servicios, juntos.
+//! El selector de modelos: todos los de todos los proveedores, juntos.
 
 use agent_chat::{ModelRef, Providers, Route};
 use bevy_egui::egui;
@@ -11,25 +11,27 @@ use crate::theme;
 
 /// Con menos, buscar estorba.
 const SEARCH_FROM: usize = 8;
+const CHOOSE: &str = "Elige un modelo";
 
 /// `place` distingue el del chat del de los ajustes.
 pub fn show(
     ui: &mut egui::Ui,
     view: &mut ChatView,
     providers: &Providers,
-    route: &Route,
+    route: Option<&Route>,
     place: &str,
 ) -> Option<Ask> {
     let mut ask = None;
     // Con identificador propio: lo que cambie alrededor no debe cerrar el menú.
     let scope = egui::UiBuilder::new().id(egui::Id::new(("model_picker", place)));
     ui.scope_builder(scope, |ui| {
-        let name = format!("{} {}", short(route.model.label()), icons::MORE);
-        let button = ui.button(name).on_hover_text(format!(
-            "Modelo: {} ({})",
-            route.model.label(),
-            route.provider.name
-        ));
+        let (name, hint) = match route {
+            Some(Route { provider, model }) => {
+                (short(model.label()), format!("Modelo: {} ({})", model.label(), provider.name))
+            }
+            None => (CHOOSE.to_string(), "El modelo que contesta en el chat".to_string()),
+        };
+        let button = ui.button(format!("{name} {}", icons::MORE)).on_hover_text(hint);
         let id = egui::Popup::default_response_id(&button);
         let mut opened = button.clicked() && !egui::Popup::is_id_open(ui.ctx(), id);
         if place == "chat" && std::mem::take(&mut view.open_picker) {
@@ -63,9 +65,14 @@ fn menu(
     ui: &mut egui::Ui,
     view: &mut ChatView,
     providers: &Providers,
-    route: &Route,
+    route: Option<&Route>,
     opened: bool,
 ) -> Option<Ask> {
+    if providers.all().is_empty() {
+        ui.weak("Todavía no hay ningún proveedor.");
+        let add = ui.button(icons::with_text(icons::ADD, "Añadir proveedor"));
+        return add.clicked().then_some(Ask::AddProvider);
+    }
     let mut ask = None;
     let mut first = false;
     let total: usize = providers.all().iter().map(|p| p.models.len()).sum();
@@ -81,7 +88,7 @@ fn menu(
         first = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
         ui.add_space(2.0);
     }
-    let current = route.reference();
+    let current = route.map(Route::reference);
     let mut any = false;
     egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
         for provider in providers.all() {
@@ -108,7 +115,7 @@ fn menu(
             for model in models {
                 let to = ModelRef { provider: provider.id.clone(), model: model.id.clone() };
                 let mark = if model.images { icons::IMAGE } else { "" };
-                let row = egui::Button::selectable(to == current, model.label())
+                let row = egui::Button::selectable(current.as_ref() == Some(&to), model.label())
                     .right_text(egui::RichText::new(mark).color(theme::of(ui.ctx()).text_weak))
                     .min_size(egui::vec2(ui.available_width(), 0.0))
                     .truncate();
@@ -125,7 +132,7 @@ fn menu(
         ui.weak("Ninguno se llama así.");
     }
     ui.separator();
-    if ui.button(icons::with_text(icons::SETTINGS, "Servicios y modelos…")).clicked() {
+    if ui.button(icons::with_text(icons::SETTINGS, "Proveedores y modelos…")).clicked() {
         ask = Some(Ask::Settings);
     }
     ask

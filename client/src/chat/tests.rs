@@ -1,13 +1,17 @@
 //! El panel con egui de verdad, sin ventana.
 
 use super::*;
-use agent_chat::{End, Event, ModelInfo};
+use agent_chat::{End, Event, ModelInfo, Provider};
 
 struct Rig {
     ctx: egui::Context,
     view: ChatView,
     providers: Providers,
-    route: Route,
+    route: Option<Route>,
+}
+
+fn claude() -> Route {
+    Provider::anthropic().first().unwrap()
 }
 
 impl Rig {
@@ -17,16 +21,20 @@ impl Rig {
         view.apply(Event::Key { account, state: key });
         let ctx = egui::Context::default();
         ctx.set_fonts(theme::fonts());
-        Rig { ctx, view, providers: Providers::default(), route: Route::default() }
+        let mut providers = Providers::default();
+        providers.put(Provider::anthropic());
+        // Como al abrirlo.
+        view.focus = true;
+        Rig { ctx, view, providers, route: Some(claude()) }
     }
 
     fn frame(&mut self, events: Vec<egui::Event>) -> Vec<Ask> {
         let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
         let input = egui::RawInput { screen_rect: Some(screen), events, ..Default::default() };
         let mut asks = Vec::new();
-        let _ = self
-            .ctx
-            .run(input, |ctx| asks = show(ctx, &mut self.view, &self.providers, &self.route));
+        let _ = self.ctx.run(input, |ctx| {
+            asks = show(ctx, &mut self.view, &self.providers, self.route.as_ref())
+        });
         asks
     }
 
@@ -58,7 +66,7 @@ impl Rig {
 }
 
 fn send(text: &str) -> Command {
-    Command::Send { text: text.into(), files: vec![], route: Route::default() }
+    Command::Send { text: text.into(), files: vec![], route: claude() }
 }
 
 fn ready() -> Rig {
@@ -128,15 +136,30 @@ fn el_panel_no_crece_con_el_contenido() {
     assert_eq!(width(&rig), before);
 }
 
-/// GARANTIZA que sin clave se pide, y que no queda en el campo tras guardarla.
+/// GARANTIZA que el chat se abre directamente, y que sin proveedor, sin modelo o sin clave no
+/// se envía ni se pierde lo escrito, pero los comandos que no gastan siguen.
 #[test]
-fn la_clave_no_se_queda_en_pantalla() {
-    let mut rig = Rig::new(KeyState::Missing);
-    rig.view.key_draft = "sk-prueba".into();
-    rig.settle();
-    let key = ApiKey::new("sk-prueba").unwrap();
-    rig.view.sent(&Command::SaveKey { provider: Provider::anthropic(), key });
-    assert_eq!(rig.view.key_draft, "");
+fn sin_con_quien_hablar_se_escribe_pero_no_se_envia() {
+    let none = egui::Modifiers::NONE;
+    let mut no_model = ready();
+    no_model.route = None;
+    let mut no_provider = ready();
+    (no_provider.providers, no_provider.route) = (Providers::default(), None);
+    for mut rig in
+        [no_provider, no_model, Rig::new(KeyState::Missing), Rig::new(KeyState::Checking)]
+    {
+        rig.settle();
+        for text in ["una grulla", "/comprobar"] {
+            rig.view.draft.clear();
+            rig.write(text);
+            assert_eq!(rig.enter(none), []);
+            assert_eq!(rig.view.draft, text);
+            rig.settle();
+        }
+        rig.view.draft.clear();
+        rig.write("/ajustes");
+        assert_eq!(rig.enter(none), [Ask::Settings]);
+    }
 }
 
 /// GARANTIZA el menú de «/» con el teclado: se elige, se completa y Escape lo cierra sin perder
@@ -186,11 +209,11 @@ fn lo_que_no_serviria_no_se_envia() {
 
     rig.view.draft = "mira".into();
     rig.view.attached(Attachment::read("a.png", b"\x89PNG\r\n\x1a\n"));
-    rig.route.model.images = false;
+    rig.route.as_mut().unwrap().model.images = false;
     rig.settle();
     assert_eq!(rig.enter(egui::Modifiers::NONE), []);
     assert_eq!(rig.view.files.len(), 1);
-    rig.route.model.images = true;
+    rig.route.as_mut().unwrap().model.images = true;
     let asks = rig.enter(egui::Modifiers::NONE);
     assert!(matches!(&asks[..], [Ask::Do(Command::Send { files, .. })] if files.len() == 1));
     assert!(rig.view.files.is_empty());

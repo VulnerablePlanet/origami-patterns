@@ -12,7 +12,8 @@
    casi todos los demás (Gemini, DeepSeek, OpenRouter, Ollama, LM Studio…). Este va directo sobre
    `reqwest`, que ya traía el SDK.
 2. **Un proveedor es un dato, no código:** nombre, protocolo, dirección y modelos, en
-   `preferences.json`. Claude está siempre y su dirección no se puede cambiar.
+   `preferences.json`. Al principio no hay ninguno: Anthropic es uno más del catálogo
+   (`provider::CATALOG`), que trae nombre, protocolo, dirección y página de claves de los conocidos.
 3. **La conversación no es de ningún proveedor** (`agent_chat::conversation`); cada protocolo la
    traduce. Lo que solo entiende quien contestó (el razonamiento firmado de Claude, la firma de las
    llamadas de Gemini, el razonamiento de DeepSeek) vuelve solo a él y con la misma clave.
@@ -23,6 +24,12 @@
    contesta, se escriben a mano: preguntar nunca es obligatorio.
 6. **Los adjuntos viajan en el mensaje:** imágenes sin sus datos ocultos (una foto lleva dentro
    dónde se hizo) y patrones como texto, marcados como material y no como instrucciones.
+7. **Sin proveedor, modelo o clave no se envía** (`client::chat::gate`). El chat se abre igual, deja
+   escribir y dice qué falta con el botón que lo arregla. Si el modelo elegido desaparece no se pasa
+   a otro: la conversación y el gasto irían a quien nadie ha elegido.
+8. **El formulario comprueba antes de guardar:** nombre repetido, dirección, clave mal pegada (con
+   comillas, o la línea entera de un archivo de configuración) y al menos un modelo. Lo mal escrito
+   se dice al momento; lo vacío, al intentar guardar.
 
 ## Fallos
 
@@ -30,7 +37,7 @@
   respuesta cortada o en blanco. Hasta tres veces, esperando el doble cada vez o lo que pida el
   servicio (como mucho 30 segundos), y a la vista. Los reintentos del SDK están apagados para no
   multiplicarlos.
-- **Lo demás se explica** con lo que lo arregla al lado: revisar el servicio, elegir otro modelo o
+- **Lo demás se explica** con lo que lo arregla al lado: revisar el proveedor, elegir otro modelo o
   empezar otra conversación. El mensaje original va en «Detalles», sin la clave.
 - **Lo que no serviría no se envía:** un comando mal escrito, o una imagen a un modelo que no las ve.
 
@@ -41,6 +48,8 @@
 | Nivel de razonamiento por modelo | Cada servicio lo llama distinto; Claude va en el punto medio |
 | Perfiles de agente, complementos, terminal | No hay código que ejecutar: solo el patrón |
 | Guardar y resumir conversaciones | Es otro cambio; al llenarse, se ofrece empezar otra |
+| Claves de las variables de entorno | Una aplicación de escritorio no las recibe siempre, y usar una sin decirlo gastaría dinero de alguien |
+| Protocolo propio de Gemini | Google ofrece también el de OpenAI, que es el que se usa |
 | PDF en el chat | El editor ya los importa como patrón, que es para lo que sirven aquí |
 
 ## Consecuencias

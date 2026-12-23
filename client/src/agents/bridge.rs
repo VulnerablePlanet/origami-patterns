@@ -375,8 +375,8 @@ mod tests {
             app.world_mut().run_system_once(serve_agents).unwrap();
         };
         open(&mut app, a);
-        let ask =
-            agent_chat::Command::Send { text: "hola".into(), files: vec![], route: default() };
+        let route = agent_chat::Provider::anthropic().first().unwrap();
+        let ask = agent_chat::Command::Send { text: "hola".into(), files: vec![], route };
         app.world_mut().resource_mut::<ChatRes>().send(ask);
         open(&mut app, a);
         assert!(!app.world().resource::<ChatRes>().view.is_empty());

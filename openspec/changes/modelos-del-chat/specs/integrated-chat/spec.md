@@ -2,13 +2,26 @@
 
 ## ADDED Requirements
 
-### Requirement: Servicios propios
-El usuario DEBE poder añadir, cambiar y quitar servicios compatibles con OpenAI o con Anthropic, indicando dirección, clave y modelos. Buscar los modelos NO DEBE exigir guardar antes, y si falla DEBE poder escribirse su nombre a mano.
+### Requirement: Proveedores
+NO DEBE haber ningún proveedor puesto de antemano. El usuario DEBE poder añadir, cambiar y quitar los de un catálogo, con solo su clave, o servicios propios compatibles con OpenAI o con Anthropic, indicando dirección, clave y modelos. Buscar los modelos NO DEBE exigir guardar antes, y si falla DEBE poder escribirse su nombre a mano.
 
 #### Scenario: Un modelo del propio equipo
 - GIVEN un servicio en `localhost`
 - WHEN se añade sin clave
 - THEN se puede usar en el chat
+
+### Requirement: Nada se envía sin destino
+El chat DEBE abrirse siempre listo para escribir. Sin proveedor, sin modelo o sin una clave que valga NO DEBE enviar nada, y DEBE decir qué falta y ofrecer arreglarlo sin perder lo escrito.
+
+#### Scenario: Se elimina el proveedor en uso
+- GIVEN dos proveedores y un modelo elegido del primero
+- WHEN se elimina el primero
+- THEN no se elige ningún modelo del segundo hasta que lo haga el usuario
+
+#### Scenario: Una clave mal pegada
+- GIVEN el formulario de un proveedor
+- WHEN se pega `API_KEY=sk-…` o la clave entre comillas
+- THEN se avisa en el campo y no se guarda ni se envía
 
 ### Requirement: Una clave solo va a su servicio
 Una clave DEBE enviarse solo a la dirección para la que se guardó, sin seguir redirecciones, y cifrada salvo en el propio equipo o la red local.

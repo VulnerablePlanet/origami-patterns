@@ -4,7 +4,7 @@
 El chat solo hablaba con Claude. Quien ya paga otro servicio, o tiene un modelo en su equipo, no podía usarlo. Tampoco se podían adjuntar archivos.
 
 ## Qué cambia
-- Apartado «Modelos» en los ajustes: servicios conocidos o propios, su clave y sus modelos.
+- Apartado «Modelos» en los ajustes: proveedores de un catálogo o propios, su clave y sus modelos.
 - Selector de modelos en el chat, con todos los servicios juntos y sin perder la conversación.
 - Adjuntar imágenes y patrones: botón, soltar o pegar.
 - Comandos con «/» para este editor.

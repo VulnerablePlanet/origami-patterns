@@ -6,7 +6,7 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 
-use agent_chat::{Attachment, Command, End, Event, Fix, KeyState, Route};
+use agent_chat::{Attachment, Command, End, Event, Fix, KeyState};
 use serde_json::{json, Value};
 use support::*;
 
@@ -125,7 +125,7 @@ fn se_cambia_de_proveedor_a_mitad() {
         ]),
         "end_turn",
     ));
-    rig.send_to("¿Qué tal?", Route::default());
+    rig.send_to("¿Qué tal?", claude("claude-opus-5-6"));
     assert_eq!(rig.finish().1, End::Done);
     let sent = rig.body(0)["messages"].clone();
     assert_eq!(sent[1]["content"][1]["type"], "tool_use");
