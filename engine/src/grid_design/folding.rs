@@ -199,6 +199,12 @@ impl Folding {
         Ok(Folding { side, face_of, owner_of, cell_of, flipped, creases, flats })
     }
 
+    /// Los vértices en el papel del triángulo `t`.
+    pub(super) fn corners(&self, t: usize) -> [[i32; 2]; 3] {
+        let cell = (t / 2) as i32;
+        corners(cell % self.side, cell / self.side, t % 2)
+    }
+
     pub fn faces(&self) -> usize {
         self.flipped.len()
     }

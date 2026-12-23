@@ -21,7 +21,7 @@
 ## Fase 4: simetría, papel y longitudes no enteras
 - [x] Criterio 7: papel perdido, de 13 % a 8,7 % (A); el objetivo no es alcanzable con rejilla recta
 - [ ] Revisar ese objetivo con el usuario
-- [ ] Criterio 11: simetría
+- [x] Criterio 11: simetría, 63 de 63
 - [x] Criterio 6: longitudes a ojo aproximadas y error a la vista
 
 ## Fase 5: editor y MCP

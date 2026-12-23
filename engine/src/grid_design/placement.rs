@@ -5,6 +5,7 @@
 //! (Demaine, Fekete y Lang, 2010), así que esto es una búsqueda voraz con reintentos: prueba
 //! órdenes al azar en rejillas cada vez mayores y se queda con la primera que cabe.
 
+use super::symmetry::{fits, half_contour, Axis, Mirror};
 use super::{GridDesignError, GridTree};
 
 /// Repartos que se prueban en cada tamaño de rejilla antes de pasar al siguiente. Los del borde
@@ -66,6 +67,43 @@ pub fn place(
     seed: u64,
     keep_going: &mut dyn FnMut() -> bool,
 ) -> Result<Placement, GridDesignError> {
+    search(tree, style, from, seed, keep_going, |grid, random| match style {
+        Style::Compact => compact(tree, grid, random),
+        Style::Border => around(tree, grid, random),
+    })
+    .map(|(grid, tips)| Placement { grid, tips })
+}
+
+/// Como [`place`], con las puntas en espejo respecto a un eje del papel.
+pub fn place_mirrored(
+    tree: &GridTree,
+    mirror: &Mirror,
+    style: Style,
+    from: i32,
+    seed: u64,
+    keep_going: &mut dyn FnMut() -> bool,
+) -> Result<(Placement, Axis), GridDesignError> {
+    let twin = mirror.tips(tree);
+    search(tree, style, from, seed, keep_going, |grid, random| {
+        let axis = if random.below(2) == 0 { Axis::Middle } else { Axis::Diagonal };
+        let tips = match style {
+            Style::Compact => compact_mirrored(tree, &twin, axis, grid, random),
+            Style::Border => around_mirrored(tree, mirror, &twin, axis, grid, random),
+        };
+        Some((tips?, axis))
+    })
+    .map(|(grid, (tips, axis))| (Placement { grid, tips }, axis))
+}
+
+/// Prueba repartos en rejillas cada vez mayores hasta que uno cabe.
+fn search<T>(
+    tree: &GridTree,
+    style: Style,
+    from: i32,
+    seed: u64,
+    keep_going: &mut dyn FnMut() -> bool,
+    mut attempt: impl FnMut(i32, &mut Random) -> Option<T>,
+) -> Result<(i32, T), GridDesignError> {
     let mut random = Random::new(seed);
     let tries = match style {
         Style::Compact => COMPACT_TRIES,
@@ -77,12 +115,8 @@ pub fn place(
             if !keep_going() {
                 return Err(GridDesignError::Cancelled);
             }
-            let tips = match style {
-                Style::Compact => compact(tree, grid, &mut random),
-                Style::Border => around(tree, grid, &mut random),
-            };
-            if let Some(tips) = tips {
-                return Ok(Placement { grid, tips });
+            if let Some(found) = attempt(grid, &mut random) {
+                return Ok((grid, found));
             }
         }
     }
@@ -190,4 +224,110 @@ fn around(tree: &GridTree, grid: i32, random: &mut Random) -> Option<Vec<[i32; 2
         tips[i] = p;
     }
     Some(tips)
+}
+
+/// [`compact`] por parejas: cada punta y su reflejo a la vez.
+fn compact_mirrored(
+    tree: &GridTree,
+    twin: &[usize],
+    axis: Axis,
+    grid: i32,
+    random: &mut Random,
+) -> Option<Vec<[i32; 2]>> {
+    let mut order: Vec<usize> = (0..twin.len()).filter(|&i| i <= twin[i]).collect();
+    for i in (1..order.len()).rev() {
+        order.swap(i, random.below(i + 1));
+    }
+    let mut placed: Vec<(usize, [i32; 2])> = Vec::new();
+    let mut best = Vec::new();
+    for &i in &order {
+        best.clear();
+        let mut best_score = -1;
+        for x in 0..=grid {
+            for y in 0..=grid {
+                let (p, q) = ([x, y], axis.reflect([x, y], grid));
+                if (p == q) != (i == twin[i]) || !fits(tree, &placed, (i, p), (twin[i], q)) {
+                    continue;
+                }
+                let edges = i32::from(x == 0 || x == grid) + i32::from(y == 0 || y == grid);
+                let tight =
+                    placed.iter().filter(|(k, at)| chebyshev(p, *at) == tree.between[i][*k]);
+                let own = p != q && chebyshev(p, q) == tree.between[i][twin[i]];
+                let score = 2 * edges + tight.count() as i32 + i32::from(own);
+                if score > best_score {
+                    best_score = score;
+                    best.clear();
+                }
+                if score == best_score {
+                    best.push(p);
+                }
+            }
+        }
+        if best.is_empty() {
+            return None;
+        }
+        put(&mut placed, (i, twin[i]), best[random.below(best.len())], axis, grid);
+    }
+    Some(in_order(placed))
+}
+
+/// [`around`] por medio borde: la columna en el eje y, entre sus extremos, las ramas de un lado.
+fn around_mirrored(
+    tree: &GridTree,
+    mirror: &Mirror,
+    twin: &[usize],
+    axis: Axis,
+    grid: i32,
+    random: &mut Random,
+) -> Option<Vec<[i32; 2]>> {
+    let tip_at = |n: usize| tree.leaves.iter().position(|&l| l == n);
+    let ends = [mirror.spine.first(), mirror.spine.last()].map(|n| n.and_then(|&n| tip_at(n)));
+    let ends = if mirror.spine.len() == 1 { [ends[0], None] } else { ends };
+    let path = axis.half_border(grid, ends.iter().any(Option::is_some))?;
+    let inward = random.below(2) == 0;
+    let inset = |p: [i32; 2], random: &mut Random| {
+        if !inward || random.below(3) != 0 {
+            return p;
+        }
+        let inset = (1 + random.below(MAX_INSET) as i32).min(grid / 2);
+        p.map(|c| c.clamp(inset, grid - inset))
+    };
+    let mut placed: Vec<(usize, [i32; 2])> = Vec::new();
+    for (end, at) in ends.into_iter().zip([path[0], path[path.len() - 1]]) {
+        let Some(i) = end else { continue };
+        let p =
+            [inset(at, random), at].into_iter().find(|&p| fits(tree, &placed, (i, p), (i, p)))?;
+        placed.push((i, p));
+    }
+    let mut s = if random.below(2) == 0 { 0 } else { random.below(grid as usize) };
+    for i in half_contour(tree, mirror, &mut |n| random.below(n)) {
+        let ok = |p: [i32; 2], placed: &[(usize, [i32; 2])]| {
+            fits(tree, placed, (i, p), (twin[i], axis.reflect(p, grid)))
+        };
+        while !ok(*path.get(s)?, &placed) {
+            s += 1;
+        }
+        let q = inset(path[s], random);
+        let p = if ok(q, &placed) { q } else { path[s] };
+        put(&mut placed, (i, twin[i]), p, axis, grid);
+    }
+    Some(in_order(placed))
+}
+
+fn put(
+    placed: &mut Vec<(usize, [i32; 2])>,
+    (i, j): (usize, usize),
+    p: [i32; 2],
+    axis: Axis,
+    grid: i32,
+) {
+    placed.push((i, p));
+    if j != i {
+        placed.push((j, axis.reflect(p, grid)));
+    }
+}
+
+fn in_order(mut placed: Vec<(usize, [i32; 2])>) -> Vec<[i32; 2]> {
+    placed.sort_unstable();
+    placed.into_iter().map(|(_, p)| p).collect()
 }

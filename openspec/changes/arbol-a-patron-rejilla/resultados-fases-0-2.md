@@ -124,3 +124,15 @@ Los patrones de la comunidad (dragón, GenericMan16, Bookman) NO se han vuelto a
 - **Más posturas planas intermedias, más cruces** en estos tres.
 - **Movimiento directo en los 16 patrones:** media de fotogramas con cruces del 63 % al 64 % (4 mejoran, 4 empeoran, 8 igual), y el tiempo total baja de 1.025 a 311 s. No reduce cruces, pero es unas 3 veces más rápido. A cambio, toda la barra queda marcada como aproximada.
 - **Sin probar:** posturas intermedias NO planas construidas desde `Folding`. Lo probado aquí son los hitos planos que ya encuentra el motor y el orden de capas de la figura.
+
+# Simetría (criterio 11, 2026-12-22)
+
+**63 de 63 árboles simétricos dan un patrón simétrico** (20 del banco A y 43 del B), montes y valles incluidos, y todos pasan el certificado independiente. El objetivo era el 80 %.
+
+- **Qué cuenta como simétrico.** Que los nodos del eje formen una sola columna. Otros 166 árboles de los bancos tienen alguna rama repetida, pero obligarían a varias ramas distintas a ir sobre el eje y no se cuentan: salen por el camino libre. Una figura DIBUJADA simétrica cumple siempre la condición, porque dos ramas en el eje saliendo hacia el mismo lado se montarían.
+- **Cómo.** Puntas en espejo respecto a la vertical central o la diagonal, y la pila de capas invertida al reflejarla (`grid_design::symmetry`). Son igualdades: se funden antes de buscar.
+- **Papel** (B): de media un 1 % más de lado que sin simetría; mejora en 11 y empeora en 12 de 43. En el banco A el dragón baja de 20 a 18 y la estrella de 8 sin dibujar sube de 4 a 6.
+- **Tiempo** (B, de 11 a 16 puntas): p95 de 10 a 14 s, peor de 14 a 24 s.
+- **De paso**: el reparto compacto ya no se prueba si gasta más papel que el del borde. Sin simetría, mejora 7 de 200 y no empeora ninguno.
+- **Editor**: casilla «Patrón simétrico», activada. Usa las parejas del dibujo; si el dibujo no es simétrico, las que encuentre. Si no lo consigue, da uno asimétrico y lo dice. Las seis plantillas salen simétricas.
+- **3D**: 15 de los 16 patrones completan la barra dentro de los 240 s del medidor; el insecto, aparte, en 235 s. El cuadrúpedo y el pájaro pasan a 0 % aproximado, pero atraviesan más papel (216/339 y 198/394 fotogramas). El insecto empeora: estira un 33 % (antes 17 %).

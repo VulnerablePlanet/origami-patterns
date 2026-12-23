@@ -10,8 +10,8 @@ use engine::flat_diagnosis::{diagnose_flat, FlatVerdict};
 use engine::flat_fold::local_flat_foldability_check;
 use engine::flat_layers::job::{solve_flat_layers, FlatLayers, LayerParams};
 use engine::grid_design::{
-    design_on_grid, layers, place, Folding, GridDesign, GridDesignError, GridDesignOptions,
-    GridTree, LayerFailure, Placement, Style,
+    design_on_grid, layers, place, Axis, Folding, GridDesign, GridDesignError, GridDesignOptions,
+    GridDesigner, GridTree, LayerFailure, Mirror, Placement, Style,
 };
 use engine::kawasaki::kawasaki_check;
 use engine::maekawa::maekawa_check;
@@ -95,6 +95,92 @@ fn the_named_trees_give_a_certified_pattern() {
     }
 }
 
+/// El patrón, reflejado en su eje, es el mismo: cada pliegue con el suyo y del mismo tipo. Se mira
+/// el patrón terminado, sin usar nada de la búsqueda.
+fn looks_the_same_reflected(d: &GridDesign) -> Result<(), String> {
+    let axis = d.axis.ok_or("salió sin simetría")?;
+    let lines = |reflect: bool| {
+        let at = |v: usize| {
+            let p = d.pattern.vertices[v].position;
+            let (x, y) = match (reflect, axis) {
+                (false, _) => (p.x, p.y),
+                (true, Axis::Middle) => (1.0 - p.x, p.y),
+                (true, Axis::Diagonal) => (p.y, p.x),
+            };
+            [(x * 1e6).round() as i64, (y * 1e6).round() as i64]
+        };
+        let mut all: Vec<_> = d
+            .pattern
+            .creases
+            .iter()
+            .map(|c| {
+                let (a, b) = (at(c.v0), at(c.v1));
+                (a.min(b), a.max(b), format!("{:?}", c.assignment))
+            })
+            .collect();
+        all.sort();
+        all
+    };
+    if lines(false) == lines(true) {
+        Ok(())
+    } else {
+        Err(format!("el patrón no es simétrico respecto a {axis:?}"))
+    }
+}
+
+/// Criterio 11: todo árbol simétrico con nombre da un patrón simétrico y certificado; si se pide
+/// sin simetría, sale por el camino libre. (El banco A entero, en su propia prueba.)
+#[test]
+fn a_symmetric_tree_gives_a_symmetric_pattern() {
+    let mut seen = 0;
+    for case in bench_a().iter().take(8) {
+        let d = design(case);
+        if Mirror::find(&GridTree::new(&case.tree())).is_some() {
+            looks_the_same_reflected(&d).unwrap_or_else(|e| panic!("{}: {e}", case.name));
+            certify(&d).unwrap();
+            seen += 1;
+        }
+        let free = GridDesignOptions { symmetric: false, ..Default::default() };
+        let d = design_on_grid(&case.tree(), 1.0, &free, &mut || true).unwrap();
+        assert_eq!(d.axis, None);
+    }
+    assert_eq!(seen, 8);
+}
+
+/// Si ninguna colocación simétrica sirve, se sigue con las libres antes de rendirse.
+#[test]
+fn without_a_symmetric_answer_it_tries_the_free_ones() {
+    let count = |symmetric| {
+        let none =
+            GridDesignOptions { extra_grid: 0, conflicts: 0, symmetric, ..Default::default() };
+        match design_on_grid(&bench_a()[0].tree(), 1.0, &none, &mut || true) {
+            Err(GridDesignError::NoLayers { tried, .. }) => tried,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(count(true), 2 * count(false));
+}
+
+/// En una estrella hay muchas simetrías: manda la que se pide.
+#[test]
+fn the_requested_twins_are_the_ones_that_mirror() {
+    let tree = bench_a()[2].tree();
+    let twin = vec![0, 3, 2, 1, 5, 4];
+    let mut designer =
+        GridDesigner::new(&tree, 1.0, Default::default()).unwrap().with_twins(twin.clone());
+    let d = loop {
+        if let Some(d) = designer.step(&mut || true) {
+            break d.unwrap();
+        }
+    };
+    let at = |n: usize| d.tips.iter().find(|t| t.0 == n).unwrap().1;
+    for (n, &m) in twin.iter().enumerate().skip(1) {
+        let p = at(m);
+        let q = if d.axis == Some(Axis::Middle) { [1.0 - p.x, p.y] } else { [p.y, p.x] };
+        assert!((at(n) - Point2::from(q)).norm() < 1e-9, "{n} y {m}");
+    }
+}
+
 /// Ocho puntas en anillo cerrado alrededor de un hueco: demostrado que alguna queda atrapada.
 /// Es la razón de que existan las colocaciones por el borde, que dejan el anillo abierto.
 #[test]
@@ -103,10 +189,11 @@ fn a_closed_ring_of_tips_cannot_be_separated() {
     let tree = GridTree::new(&star.tree());
     let ring = [[0, 0], [2, 0], [4, 0], [4, 2], [4, 4], [2, 4], [0, 4], [0, 2]];
     let folding = Folding::new(&tree, &Placement { grid: 4, tips: ring.to_vec() }).unwrap();
-    let result = layers::solve(&tree, &folding, 10_000, &mut || true);
+    let result = layers::solve(&tree, &folding, None, 10_000, &mut || true);
     assert!(matches!(result, Err((LayerFailure::Impossible, _))), "{result:?}");
     // En ese mismo papel caben con otro reparto: alguna hacia dentro, y el anillo se abre.
-    let d = design(star);
+    let free = GridDesignOptions { symmetric: false, ..Default::default() };
+    let d = design_on_grid(&star.tree(), 1.0, &free, &mut || true).unwrap();
     let inside = |p: &Point2<f64>| p.x > 0.0 && p.x < 1.0 && p.y > 0.0 && p.y < 1.0;
     assert_eq!(d.grid, 4);
     certify(&d).unwrap();
@@ -118,8 +205,8 @@ fn a_closed_ring_of_tips_cannot_be_separated() {
 #[test]
 fn the_certificate_rejects_a_spoiled_order() {
     let case = &bench_a()[2];
-    let tree = GridTree::new(&case.tree());
     let d = design(case);
+    let tree = d.tree.clone();
     let (mut rejected, mut tangled) = (0, 0);
     for f in 0..d.folding.faces() as u32 {
         for g in 0..f {
@@ -179,7 +266,7 @@ fn the_pattern_is_the_same_on_every_platform() {
             hash = (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
         }
     }
-    assert_eq!(hash, 0xa0bd_9d43_34c9_e83f, "{hash:#x}");
+    assert_eq!(hash, 0xa673_e416_40aa_164e, "{hash:#x}");
 }
 
 fn percentile(sorted: &[Duration], p: usize) -> Duration {
@@ -259,6 +346,9 @@ fn on_grid(case: &Case) -> Result<String, String> {
 fn on_grid_certified(case: &Case) -> Result<String, String> {
     let d = design_on_grid(&case.tree(), 1.0, &GridDesignOptions::default(), &mut || true)
         .map_err(|e| e.to_string())?;
+    if Mirror::find(&GridTree::new(&case.tree())).is_some() {
+        looks_the_same_reflected(&d)?;
+    }
     certify(&d).map(|()| format!("caras={}", d.folding.faces()))
 }
 
@@ -288,6 +378,28 @@ fn the_whole_bench_a_is_solved_and_certified() {
 #[ignore = "medidor: banco B, certificado"]
 fn certify_bench_b() {
     assert_eq!(measure("B", &bench_b(), on_grid_certified), 0);
+}
+
+/// Cuántos árboles simétricos salen simétricos, y el papel que cuesta frente al camino libre.
+#[test]
+#[ignore = "medidor: simetría en los dos bancos"]
+fn measure_symmetry() {
+    for (name, cases) in [("A", bench_a()), ("B", bench_b())] {
+        let cases: Vec<Case> = cases
+            .into_iter()
+            .filter(|c| Mirror::find(&GridTree::new(&c.tree())).is_some())
+            .collect();
+        let bad = measure(name, &cases, |case| {
+            let d = design(case);
+            let free = GridDesignOptions { symmetric: false, ..Default::default() };
+            let f = design_on_grid(&case.tree(), 1.0, &free, &mut || true).unwrap();
+            let text =
+                format!("eje={:?} N={} libre={} intentos={}", d.axis, d.grid, f.grid, d.tried);
+            certify(&d)?;
+            d.axis.map(|_| text.clone()).ok_or(text)
+        });
+        println!("SIMETRIA {name}: {} de {}", cases.len() - bad, cases.len());
+    }
 }
 
 #[test]

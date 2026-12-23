@@ -246,10 +246,13 @@ impl Variables {
     }
 }
 
-/// Busca el orden de capas. Devuelve también los conflictos gastados.
+/// Busca el orden de capas. Devuelve también los conflictos gastados. Con `twin` (la cara
+/// reflejada de cada una), solo valen los que dan montes y valles simétricos: ver
+/// [`super::symmetry`].
 pub fn solve(
     tree: &GridTree,
     folding: &Folding,
+    twin: Option<&[u32]>,
     max_conflicts: u64,
     keep_going: &mut dyn FnMut() -> bool,
 ) -> Result<(Layers, u64), (LayerFailure, u64)> {
@@ -293,6 +296,20 @@ pub fn solve(
                 let order = vars.above(f, g);
                 if !vars.join(order, flap) {
                     return impossible;
+                }
+            }
+        }
+    }
+    // Simetría: la pila se invierte al reflejarla.
+    if let Some(twin) = twin {
+        for faces in &cells {
+            for (k, &(f, _)) in faces.iter().enumerate() {
+                for &(g, _) in &faces[..k] {
+                    let here = vars.above(f, g);
+                    let there = vars.above(twin[g as usize], twin[f as usize]);
+                    if !vars.join(here, there) {
+                        return impossible;
+                    }
                 }
             }
         }

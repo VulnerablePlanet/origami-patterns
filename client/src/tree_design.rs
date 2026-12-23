@@ -61,8 +61,14 @@ impl TreeDesignRes {
         self.0 = None;
     }
 
-    fn start(&mut self, tree: &TreeSketch, paper: f64, per_frame: bool) -> Result<(), String> {
-        let mut job = TreePatternJob::new(tree, paper).map_err(|e| e.to_string())?;
+    fn start(
+        &mut self,
+        tree: &TreeSketch,
+        paper: f64,
+        symmetric: bool,
+        per_frame: bool,
+    ) -> Result<(), String> {
+        let mut job = TreePatternJob::new(tree, paper, symmetric).map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let work = if per_frame {
             Work::PerFrame(Box::new(job))
@@ -112,7 +118,8 @@ pub fn start_tree_design(
         return;
     }
     let (tree, paper) = (document.0.tree(), document.0.paper_size());
-    let started = design.start(tree, paper, cfg!(target_arch = "wasm32"));
+    let started =
+        design.start(tree, paper, tree_view.symmetric_pattern, cfg!(target_arch = "wasm32"));
     tree_view.last_error = started.as_ref().err().cloned();
     if let Err(why) = started {
         feedback.0 = BuildFeedback::EditNote(format!("No se pudo diseñar: {why}"));
@@ -144,6 +151,7 @@ pub fn finish_tree_design(
     }
     match outcome {
         Ok(made) => {
+            let note = result_note(&made);
             let mut doc = made.document;
             crate::file_io::ensure_usable_grid(&mut doc);
             doc.set_tree(document.0.tree().clone());
@@ -152,8 +160,7 @@ pub fn finish_tree_design(
             history.0.push_if_changed(document.0.clone());
             selection.0.clear();
             selection.0.set_hover(None);
-            feedback.0 = rounding_note(made.grid, made.length_error)
-                .map_or(BuildFeedback::Idle, BuildFeedback::EditNote);
+            feedback.0 = note.map_or(BuildFeedback::Idle, BuildFeedback::EditNote);
             // Traer un patrón al editor es ir a ajustarlo: se pasa a su pestaña.
             stage.0.go(DesignStage::Pattern);
         }
@@ -162,6 +169,16 @@ pub fn finish_tree_design(
             feedback.0 = BuildFeedback::EditNote(format!("No se pudo diseñar: {why}"));
         }
     }
+}
+
+/// Lo que el patrón no cumple de lo que se pidió, si hay algo que decir.
+fn result_note(made: &TreePattern) -> Option<String> {
+    let uneven = (made.symmetric == Some(false)).then(|| {
+        "No se encontró un patrón simétrico para esta figura: este es asimétrico.".to_string()
+    });
+    let notes: Vec<String> =
+        uneven.into_iter().chain(rounding_note(made.grid, made.length_error)).collect();
+    (!notes.is_empty()).then(|| notes.join(" "))
 }
 
 /// Qué se le dice al usuario si el patrón no respeta sus longitudes al pie de la letra.
@@ -187,6 +204,19 @@ mod tests {
         assert!(note.contains("24 por 24") && note.contains("8 %"), "{note}");
     }
 
+    #[test]
+    fn an_uneven_pattern_is_announced_only_when_symmetry_was_possible() {
+        let made = |symmetric| TreePattern {
+            document: Default::default(),
+            grid: 12,
+            length_error: 0.0,
+            symmetric,
+        };
+        assert_eq!(result_note(&made(None)), None);
+        assert_eq!(result_note(&made(Some(true))), None);
+        assert!(result_note(&made(Some(false))).unwrap().contains("asimétrico"));
+    }
+
     /// Los dos modos (hilo aparte y un paso por fotograma) dan el mismo patrón.
     #[test]
     fn both_ways_of_working_agree() {
@@ -194,7 +224,7 @@ mod tests {
         let tree = TreeTemplate::Bird.build();
         let run = |per_frame| {
             let mut design = TreeDesignRes::default();
-            design.start(&tree, 1.0, per_frame).unwrap();
+            design.start(&tree, 1.0, true, per_frame).unwrap();
             loop {
                 if let Some(outcome) = design.poll() {
                     return outcome.unwrap().document;
@@ -209,7 +239,7 @@ mod tests {
     fn cancelling_stops_the_work() {
         AsyncComputeTaskPool::get_or_init(bevy::tasks::TaskPool::new);
         let mut design = TreeDesignRes::default();
-        design.start(&TreeTemplate::Star(8).build(), 1.0, false).unwrap();
+        design.start(&TreeTemplate::Star(8).build(), 1.0, true, false).unwrap();
         let stop = design.0.as_ref().unwrap().stop.clone();
         design.cancel();
         assert!(!design.is_running());

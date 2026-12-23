@@ -291,6 +291,8 @@ pub struct TreePattern {
     pub grid: u32,
     /// Lo que más se aparta un hueso de su longitud al llevarlo a la rejilla (0,05 = 5 %).
     pub length_error: f64,
+    /// ¿Salió simétrico? `None` si no se pidió o el árbol no lo es.
+    pub symmetric: Option<bool>,
 }
 
 /// Del ÁRBOL DIBUJADO al patrón, por plegado en rejilla ([`engine::grid_design`]), como trabajo
@@ -298,18 +300,28 @@ pub struct TreePattern {
 #[derive(Debug, Clone)]
 pub struct TreePatternJob(GridDesigner);
 
+/// La pareja de cada nodo si el dibujo es simétrico de izquierda a derecha.
+fn drawn_twins(sketch: &crate::tree_sketch::TreeSketch) -> Option<Vec<usize>> {
+    (0..sketch.nodes().len()).map(|i| sketch.twin(i)).collect()
+}
+
 impl TreePatternJob {
     pub fn new(
         sketch: &crate::tree_sketch::TreeSketch,
         paper: f64,
+        symmetric: bool,
     ) -> Result<TreePatternJob, GeneratorError> {
         if !paper.is_finite() || paper <= 0.0 {
             return Err(GeneratorError::InvalidParams(format!("papel finito y > 0; {paper}")));
         }
         let tree = sketch.to_tree().map_err(|e| GeneratorError::Engine(e.to_string()))?;
-        GridDesigner::new(&tree, paper, GridDesignOptions::default())
-            .map(TreePatternJob)
-            .map_err(|e| GeneratorError::Engine(e.to_string()))
+        let options = GridDesignOptions { symmetric, ..Default::default() };
+        let designer = GridDesigner::new(&tree, paper, options)
+            .map_err(|e| GeneratorError::Engine(e.to_string()))?;
+        Ok(TreePatternJob(match drawn_twins(sketch) {
+            Some(twins) => designer.with_twins(twins),
+            None => designer,
+        }))
     }
 
     /// Un paso, de décimas de segundo como mucho. `None` = hay que seguir.
@@ -328,6 +340,7 @@ impl TreePatternJob {
                         document,
                         grid,
                         length_error: design.length_error,
+                        symmetric: self.0.is_symmetric().then_some(design.axis.is_some()),
                     })
                     .map_err(|e| GeneratorError::Import(format!("{e:?}")))
             }
@@ -336,12 +349,12 @@ impl TreePatternJob {
     }
 }
 
-/// [`TreePatternJob`] de una vez.
+/// [`TreePatternJob`] de una vez, simétrico si el árbol lo es.
 pub fn tree_pattern(
     sketch: &crate::tree_sketch::TreeSketch,
     paper: f64,
 ) -> Result<TreePattern, GeneratorError> {
-    let mut job = TreePatternJob::new(sketch, paper)?;
+    let mut job = TreePatternJob::new(sketch, paper, true)?;
     loop {
         if let Some(result) = job.step(&mut || true) {
             return result;
@@ -854,6 +867,7 @@ mod tests {
             let cp = made.document.to_crease_pattern().unwrap();
             let verdict = diagnose_flat(&cp, &Default::default()).verdict;
             assert_eq!(verdict, FlatVerdict::Flat, "{}", template.label());
+            assert_eq!(made.symmetric, Some(true), "{}", template.label());
             assert!(made.length_error < 1e-9, "{}: {}", template.label(), made.length_error);
             let step = 1.0 / f64::from(made.document.grid_divisions());
             for v in &cp.vertices {

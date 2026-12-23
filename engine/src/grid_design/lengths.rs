@@ -36,27 +36,48 @@ impl GridTree {
             next[e.a].push((e.b, l));
             next[e.b].push((e.a, l));
         }
-        let from = |root: NodeId| {
-            let (mut depth, mut parent) = (vec![0; n], vec![root; n]);
-            let mut stack = vec![root];
-            while let Some(i) = stack.pop() {
-                let up = parent[i];
-                for &(j, l) in next[i].iter().filter(|(j, _)| *j != up) {
-                    (depth[j], parent[j]) = (depth[i] + l, i);
-                    stack.push(j);
-                }
-            }
-            (depth, parent)
-        };
         let leaves = tree.leaves().to_vec();
-        let to_all: Vec<Vec<i32>> = leaves.iter().map(|&l| from(l).0).collect();
-        // La raíz es el centro: el nodo cuya punta más lejana está más cerca.
-        let root = (0..n)
-            .min_by_key(|&v| to_all.iter().map(|d| d[v]).max())
-            .expect("un árbol tiene nodos");
-        let (depth, parent) = from(root);
+        let to_all: Vec<Vec<i32>> = leaves.iter().map(|&l| walk(&next, l).0).collect();
         let between = to_all.iter().map(|d| leaves.iter().map(|&l| d[l]).collect()).collect();
-        GridTree { leaves, depth, parent, between, length_error }
+        let (depth, parent) = walk(&next, 0);
+        let tree = GridTree { leaves, depth, parent, between, length_error };
+        let center = tree.center();
+        tree.rooted_at(center)
+    }
+
+    /// El nodo cuya punta más lejana está más cerca: la raíz de partida.
+    pub fn center(&self) -> NodeId {
+        let next = self.neighbours();
+        let to_all: Vec<Vec<i32>> = self.leaves.iter().map(|&l| walk(&next, l).0).collect();
+        (0..next.len()).min_by_key(|&v| to_all.iter().map(|d| d[v]).max()).unwrap_or(0)
+    }
+
+    pub fn root(&self) -> NodeId {
+        self.parent.iter().enumerate().find(|(n, p)| n == *p).map_or(0, |(n, _)| n)
+    }
+
+    pub fn children(&self) -> Vec<Vec<NodeId>> {
+        let mut children = vec![Vec::new(); self.parent.len()];
+        for (n, &p) in self.parent.iter().enumerate().filter(|(n, p)| n != *p) {
+            children[p].push(n);
+        }
+        children
+    }
+
+    /// Los vecinos de cada nodo y a qué distancia.
+    pub(super) fn neighbours(&self) -> Vec<Vec<(NodeId, i32)>> {
+        let mut next = vec![Vec::new(); self.parent.len()];
+        for (n, &p) in self.parent.iter().enumerate().filter(|(n, p)| n != *p) {
+            next[n].push((p, self.depth[n] - self.depth[p]));
+            next[p].push((n, self.depth[n] - self.depth[p]));
+        }
+        next
+    }
+
+    /// El mismo árbol visto desde otro nodo.
+    pub fn rooted_at(self, root: NodeId) -> GridTree {
+        let (depth, parent) = walk(&self.neighbours(), root);
+        GridTree { depth, parent, ..self }
     }
 
     /// Camino de `node` a la raíz, los dos incluidos.
@@ -77,6 +98,20 @@ impl GridTree {
         let below = |p: &[NodeId]| p.len().checked_sub(same + 1).map(|k| p[k]);
         Some((pa[pa.len() - same], below(&pa)?, below(&pb)?))
     }
+}
+
+/// La distancia de cada nodo a `root` y su padre, visto desde ahí.
+fn walk(next: &[Vec<(NodeId, i32)>], root: NodeId) -> (Vec<i32>, Vec<NodeId>) {
+    let (mut depth, mut parent) = (vec![0; next.len()], vec![root; next.len()]);
+    let mut stack = vec![root];
+    while let Some(i) = stack.pop() {
+        let up = parent[i];
+        for &(j, l) in next[i].iter().filter(|(j, _)| *j != up) {
+            (depth[j], parent[j]) = (depth[i] + l, i);
+            stack.push(j);
+        }
+    }
+    (depth, parent)
 }
 
 /// Longitudes enteras (mínimo 1) y el error que cuesta: la unidad más GRUESA con la que ningún

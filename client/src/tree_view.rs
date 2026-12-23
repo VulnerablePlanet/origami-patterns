@@ -134,6 +134,8 @@ pub struct EditorTreeRes {
     gesture: Option<Gesture>,
     /// Lo que se dibuja a un lado aparece también al otro.
     pub symmetry: bool,
+    /// Si la figura es simétrica, que el patrón 2D también lo sea.
+    pub symmetric_pattern: bool,
     pub snap: bool,
     pub show_lengths: bool,
     camera: Option<TreeCamera>,
@@ -152,6 +154,7 @@ impl Default for EditorTreeRes {
             designing: false,
             gesture: None,
             symmetry: false,
+            symmetric_pattern: true,
             snap: true,
             show_lengths: true,
             camera: None,
@@ -782,7 +785,7 @@ fn selection_section(
 fn status_section(
     ui: &mut egui::Ui,
     sketch: &TreeSketch,
-    state: &EditorTreeRes,
+    state: &mut EditorTreeRes,
     actions: &mut Vec<UiAction>,
 ) {
     let status = sketch.status();
@@ -813,6 +816,8 @@ fn status_section(
         ui.weak("Con muchas puntas puede tardar unos segundos.");
         return;
     }
+    ui.checkbox(&mut state.symmetric_pattern, "Patrón simétrico")
+        .on_hover_text("Si la figura es simétrica, el patrón también. Quítalo para buscar otro");
     let generate = egui::Button::new(egui::RichText::new("Generar patrón 2D").strong());
     if ui
         .add_enabled(status.is_ready(), generate)
