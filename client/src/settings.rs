@@ -271,6 +271,8 @@ impl Section {
 pub struct SettingsRes {
     open: bool,
     view: View,
+    /// Hay que abrir la ventana de reportes, ya con los ajustes cerrados.
+    report: bool,
 }
 
 /// Qué enseña la ventana.
@@ -281,11 +283,18 @@ struct View {
     editing: bool,
     /// Se pidió borrar ese tema y falta confirmarlo.
     deleting: bool,
+    /// Se pulsó «Reportar un problema».
+    report: bool,
 }
 
 impl SettingsRes {
     pub fn is_open(&self) -> bool {
         self.open
+    }
+
+    /// `true` una vez tras pulsar «Reportar un problema».
+    pub fn take_report_request(&mut self) -> bool {
+        std::mem::take(&mut self.report)
     }
 
     /// Abre la ventana en el último apartado visto.
@@ -357,7 +366,8 @@ pub fn settings_ui(
     if settings.view != view {
         settings.view = view;
     }
-    if !keep || done {
+    if !keep || done || view.report {
+        settings.report = view.report;
         settings.open = false;
         settings.view = View { section: view.section, ..View::default() };
     }
@@ -490,7 +500,7 @@ fn window(
                                     ui_panel::help_rows().into_iter().copied().collect();
                                 ui_panel::help_grid(ui, &rows);
                             }
-                            Section::About => about(ui),
+                            Section::About => view.report |= about(ui),
                             other => extra(ui, other, values),
                         });
                 },
@@ -567,12 +577,16 @@ fn editor(ui: &mut egui::Ui, values: &mut Preferences) {
     ui.weak("El arrastre con el botón izquierdo gira el modelo en los tres.");
 }
 
-fn about(ui: &mut egui::Ui) {
+/// `true` si se pulsa «Reportar un problema».
+fn about(ui: &mut egui::Ui) -> bool {
     title(ui, "Origami Patterns");
     ui.label(format!("Versión {}", env!("CARGO_PKG_VERSION")));
     ui.label("Diseño de patrones de origami: del árbol al papel plegado.");
+    title(ui, "¿Algo no funciona?");
+    let report = ui.button(icons::with_text(icons::BUG, "Reportar un problema…")).clicked();
     title(ui, "Con la ayuda de");
     ui.label("Bevy, egui y los iconos de Phosphor (licencia MIT).");
+    report
 }
 
 /// El tema de la aplicación es el de las preferencias.

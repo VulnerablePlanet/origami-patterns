@@ -100,6 +100,7 @@ pub mod projects_view;
 pub mod read_only;
 pub mod refinement_policy;
 pub mod rename;
+pub mod report;
 pub mod selection;
 pub mod settings;
 #[cfg(test)]

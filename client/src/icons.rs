@@ -33,6 +33,7 @@ pub const REDO: &str = ph::ARROW_U_UP_RIGHT;
 pub const SETTINGS: &str = ph::GEAR_SIX;
 pub const AGENTS: &str = ph::ROBOT;
 pub const HELP: &str = ph::QUESTION;
+pub const BUG: &str = ph::BUG;
 pub const KEYBOARD: &str = ph::KEYBOARD;
 pub const THEME: &str = ph::PALETTE;
 pub const EDITOR: &str = ph::PENCIL_RULER;
@@ -144,6 +145,7 @@ const ALL: &[&str] = &[
     LEGEND,
     CHECK,
     WARNING,
+    BUG,
     CHAT,
     NEW_CHAT,
     SEND,
@@ -185,6 +187,7 @@ pub fn of(action: UiAction) -> &'static str {
         UiAction::LoadDome | UiAction::LoadBridge => VIEW_3D,
         UiAction::OpenSettings => SETTINGS,
         UiAction::ToggleHelp => HELP,
+        UiAction::ReportProblem => BUG,
     }
 }
 

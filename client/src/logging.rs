@@ -59,16 +59,40 @@ pub fn files_to_prune(names: &[String], keep: usize) -> Vec<String> {
     own.into_iter().take(excess).map(|(_, _, n)| n.clone()).collect()
 }
 
+/// Con lo que empieza un pánico en el registro.
+const PANIC_HEAD: &str = "PÁNICO: ";
+
 /// Texto que el hook de pánico escribe en el registro.
 pub fn panic_report(payload: &str, location: Option<&str>, backtrace: &str) -> String {
     format!(
-        "PÁNICO: {payload}
+        "{PANIC_HEAD}{payload}
 ubicación: {}
 traza:
 {backtrace}
 ",
         location.unwrap_or("ubicación desconocida")
     )
+}
+
+/// Del texto de un registro, el ÚLTIMO pánico: su mensaje y dónde fue, sin la traza (en una versión
+/// publicada no trae nombres, y sí carpetas).
+fn crash_in(log: &str) -> Option<String> {
+    let last = &log[log.rfind(PANIC_HEAD)?..];
+    let head = last.split("\ntraza:").next().unwrap_or(last);
+    Some(head.chars().take(600).collect())
+}
+
+/// El fallo con el que terminó el arranque ANTERIOR, si terminó así. `own_pid` es este proceso, cuyo
+/// registro ya existe. Solo mira el más reciente: de un fallo ya superado no se vuelve a preguntar.
+pub fn last_crash(d: &LogDirs, own_pid: u32) -> Option<String> {
+    let dir = log_dir(d)?;
+    let (.., name) = fs::read_dir(&dir)
+        .ok()?
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter_map(|n| parse_log_name(&n).map(|(ms, pid)| (ms, pid, n)))
+        .filter(|(_, pid, _)| *pid != own_pid)
+        .max()?;
+    crash_in(&String::from_utf8_lossy(&fs::read(dir.join(name)).ok()?))
 }
 
 impl LogDirs {
@@ -235,6 +259,28 @@ mod tests {
         assert!(r.contains("frame 0"));
         let sin = panic_report("x", None, "bt");
         assert!(sin.contains("ubicación desconocida"));
+    }
+
+    /// GARANTIZA: se recuerda el fallo del arranque anterior (mensaje y sitio, sin traza) y solo
+    /// ese: ni el de este proceso, ni uno más viejo que un arranque que fue bien.
+    #[test]
+    fn solo_cuenta_el_fallo_del_arranque_anterior() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = LogDirs { state_dir: None, data_local_dir: Some(tmp.path().to_path_buf()) };
+        assert_eq!(last_crash(&d, 9), None, "sin carpeta");
+        let logs = log_dir(&d).unwrap();
+        std::fs::create_dir_all(&logs).unwrap();
+        let write = |ms, pid, text: &str| {
+            std::fs::write(logs.join(log_file_name(ms, pid)), text).unwrap();
+        };
+        let panic = |m| format!("INFO hola\n{}", panic_report(m, Some("src/a.rs:3:5"), "frame 0"));
+        write(20, 2, &panic("se rompió"));
+        write(30, 9, &panic("este proceso"));
+        let crash = last_crash(&d, 9).expect("el anterior falló");
+        assert!(crash.contains("se rompió") && crash.contains("src/a.rs:3:5"), "{crash}");
+        assert!(!crash.contains("frame 0") && !crash.contains("hola"), "{crash}");
+        write(25, 3, "INFO todo bien");
+        assert_eq!(last_crash(&d, 9), None, "después hubo un arranque sano");
     }
 
     fn marca(dir: &std::path::Path, ms: u128) {

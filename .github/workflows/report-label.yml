@@ -1,0 +1,27 @@
+# Pone la etiqueta `bug` a los issues que prepara el editor («Reportar un problema»).
+#
+# El editor no puede pedirla en la direccion: GitHub responde 404 a quien no tiene permiso para
+# etiquetar. Se reconocen por la marca que lleva el texto (`report::MARKER` en el cliente).
+#
+# El texto lo escribe cualquiera: aqui solo se COMPARA dentro de `if`, nunca llega a la consola, y
+# el flujo no descarga ni ejecuta codigo. Solo corre desde la rama por defecto.
+name: Etiqueta de reportes
+
+on:
+  issues:
+    types: [opened]
+
+permissions:
+  issues: write
+
+jobs:
+  label:
+    if: contains(github.event.issue.body, '<!-- origami-reporte -->')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - run: gh issue edit "$NUMBER" --repo "$REPO" --add-label bug
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}
