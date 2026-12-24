@@ -36,3 +36,21 @@ se pierden, y el foco nace en «Cancelar». «Borrar todo» del árbol pregunta 
 Fallo de `winit` 0.30.13 en Windows. Copia parcheada de `bevy_winit`:
 `third_party/bevy_winit/PATCH.md`. Se descartó copiar `winit` (57 000 líneas frente a 4 500) y pasar
 a `winit` 0.31, que es beta y Bevy 0.18 no admite.
+
+## 5. La vista 3D, con barra propia
+
+Pedido el 2026-12-23, tras probar lo anterior.
+
+- **Mano**: botón de la barra y tecla `H` (alterna con «Girar»). Además el botón derecho, que en 3D
+  no hacía nada, mueve el papel con cualquier herramienta. El zoom no cambia.
+- **Barra flotante** en lugar del panel «Plegado»: reproducir, reiniciar la física, aspecto del
+  papel, capas, estado del plegado, editar el patrón y encuadrar. Los tres botones de la barra
+  superior que solo servían en 3D pasan aquí.
+- **Capas**: «Número de capas por color» se OCULTA (el código sigue). No se encontró ningún programa
+  de origami que coloree por número de capas; Flat-Folder enseña el plegado por transparencia. La
+  búsqueda fue parcial: no cubre las opciones de Oriedita ni de ORIPA. El sombreado estaba dos veces
+  (casilla y modo) y queda una.
+- **Avisos**: una pastilla con una frase, que se puede quitar, y el detalle aparte. Un error del
+  dibujo abre el detalle solo, una vez por patrón. Se dice primero que la figura final es exacta, las
+  etapas aproximadas llevan a su sitio de la barra, y los 160 pliegues son un botón y no una lista.
+  Los errores del dibujo dicen cómo arreglarlos, sin coordenadas.

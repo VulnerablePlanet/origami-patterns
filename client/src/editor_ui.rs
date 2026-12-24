@@ -2341,9 +2341,41 @@ pub(crate) fn rejection_from_planar_error(err: &PlanarError) -> RejectionInfo {
     };
     RejectionInfo {
         warning: false,
-        summary: err.to_string(),
-        items: vec![(err.to_string(), position)],
+        summary: planar_message(err),
+        items: vec![(planar_message(err), position)],
     }
+}
+
+/// Qué le pasa al dibujo y cómo se arregla. El sitio no se escribe con coordenadas: se marca en el
+/// lienzo y se llega a él con «Ver».
+fn planar_message(err: &PlanarError) -> String {
+    match err {
+        PlanarError::DanglingCrease { .. } => {
+            "Un pliegue se queda a medias: sus dos extremos deben llegar a otro pliegue o al borde \
+             del papel."
+        }
+        PlanarError::ConflictingOverlap { .. } => {
+            "Dos trazos distintos ocupan el mismo sitio: deja solo uno."
+        }
+        PlanarError::NonSimpleFace { .. } => {
+            "Una zona del papel no queda bien cerrada: revisa los pliegues que se tocan en un solo \
+             punto."
+        }
+        PlanarError::DegenerateFace { .. } => {
+            "Dos trazos casi iguales recorren el mismo camino: deja solo uno."
+        }
+        PlanarError::CutTooShort { .. } => {
+            "Un corte es demasiado corto para separar el papel: alárgalo o llévalo hasta el borde."
+        }
+        PlanarError::CutDisconnectsPaper => {
+            "Los cortes separan un trozo de papel: tiene que seguir siendo una sola pieza."
+        }
+        PlanarError::Disconnected => "Hay pliegues sueltos que no conectan con el borde del papel.",
+        PlanarError::OutOfPaper { .. } => "Un trazo se sale del papel.",
+        PlanarError::DegenerateSegment { .. } => "Hay un trazo sin longitud: bórralo.",
+        other => return other.to_string(),
+    }
+    .to_string()
 }
 
 /// Detalle estructurado del informe de validación: una entrada por violación

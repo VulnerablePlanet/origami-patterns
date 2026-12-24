@@ -23,6 +23,7 @@ use crate::file_io;
 use crate::fold_animation::FoldAnimation;
 use crate::fold_fraction;
 use crate::fold_model::{self, FoldModel, FoldSnapshot, MeshBuffers};
+use crate::fold_view::FoldToolsRes;
 use crate::generators_ui;
 use crate::gizmo_arc::{self, HingeArc};
 use crate::history::{History, DEFAULT_CAPACITY};
@@ -220,7 +221,7 @@ pub struct PhysicsView {
 }
 
 impl PhysicsView {
-    /// ¿Se descartó el afinado por caro? Es lo que el panel «Plegado» avisa.
+    /// ¿Se descartó el afinado por caro? Es lo que la vista 3D avisa.
     pub fn refinement_skipped_for_cost(&self) -> bool {
         self.refine_decision == Some(crate::refinement_policy::Decision::SkipCost)
     }
@@ -488,6 +489,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<ui::UiHoverRes>()
             .init_resource::<ui::ModalOpenRes>()
             .init_resource::<editor_panels::EditorMenusRes>()
+            .init_resource::<FoldToolsRes>()
             .init_resource::<ui::UiFreeAreaRes>()
             .init_resource::<LeftDragRes>()
             .init_resource::<CursorStepRes>()
@@ -576,8 +578,8 @@ impl Plugin for ClientPlugin {
                     // El diálogo de alerta va ANTES de publicar el hover: su fondo
                     // modal cubre la ventana y el lienzo no debe recibir el clic.
                     crate::import_alert::import_alert_ui,
-                    // Panel «Plegado» (vista 3D): antes del hover, que va al final.
-                    crate::final_figure_ui::fold_panel,
+                    // Barra y ventanitas de la vista 3D: antes del hover, que va al final.
+                    crate::fold_view::fold_view_ui,
                     ui::publish_hover,
                 )
                     .chain()
@@ -746,6 +748,10 @@ impl Plugin for ClientPlugin {
         app.add_systems(Update, file_io::projects_export_dialog.in_set(ScreenSet::Projects));
         // El «documento cargado» de la barra de estado caduca solo.
         app.add_systems(Update, file_io::expire_loaded_status);
+        app.add_systems(
+            Update,
+            crate::fold_view::fold_tools_input.before(camera_input).in_set(ScreenSet::Editor),
+        );
         // El diálogo de alerta de un import fallido, en las DOS pantallas: lo que la
         // lista (o un arrastre) no pudo importar pasa a él, y «Abrir igualmente como
         // .cp» lo adopta el editor.
@@ -1461,14 +1467,16 @@ fn drag_cursor(
     editor_tool: Res<crate::editor_ui::EditorToolRes>,
     editor_pan: Res<crate::editor_ui::EditorPanGestureRes>,
     ui_hover: Res<ui::UiHoverRes>,
+    (tools, held): (Res<FoldToolsRes>, Res<PaperGrabRes>),
     mut commands: Commands,
 ) {
     let (entity, current) = *window;
     let pointer = pointer_state(&buttons, &keys);
     let moving_camera = transition.0.is_settled_3d()
         && matches!(gesture.0, ActiveGesture::None)
-        && !matches!(input_map::drag_action(preset.0, pointer), CameraDragAction::None)
-        && drag.travel > input_map::CLICK_TRAVEL_THRESHOLD_PX;
+        && !matches!(input_map::viewer_drag(preset.0, pointer, tools.hand), CameraDragAction::None)
+        && !held.from_ui
+        && (!pointer.left || drag.travel > input_map::CLICK_TRAVEL_THRESHOLD_PX);
     // LA MANO DEL EDITOR 2D: con la herramienta Mano o con Espacio, el puntero
     // anuncia que el botón izquierdo mueve el papel. Abierta al pasar, cerrada
     // al arrastrar. Sobre la INTERFAZ, nunca: ver `input_map::canvas_cursor`.
@@ -1489,6 +1497,8 @@ fn drag_cursor(
             Some(input_map::CanvasCursor::Grab) => SystemCursorIcon::Grab,
             Some(input_map::CanvasCursor::Grabbing) => SystemCursorIcon::Grabbing,
         }
+    } else if tools.hand && transition.0.is_settled_3d() && !ui_hover.0 {
+        SystemCursorIcon::Grab
     } else {
         SystemCursorIcon::Default
     };
@@ -2046,6 +2056,7 @@ fn interaction_input(
     mut history: ResMut<HistoryRes>,
     mut drag: ResMut<LeftDragRes>,
     figure: Res<crate::final_figure::FinalFigureRes>,
+    tools: Res<FoldToolsRes>,
 ) {
     // Vista 2D o transición en curso: sin gestos (solo lectura del patrón).
     // Con la pista al mando el modelo rígido está oculto: nada que agarrar.
@@ -2076,6 +2087,7 @@ fn interaction_input(
     // la UI (panel/menú/ventana egui) es de la UI: no inicia gestos en la
     // escena que queda detrás (ver `ui::UiHoverRes`).
     if buttons.just_pressed(MouseButton::Left)
+        && !tools.hand
         && input_map::gesture_start_allowed(preset.0, pointer)
         && !ui_hover.0
     {
@@ -2252,6 +2264,7 @@ fn camera_input(
     ui_hover: Res<ui::UiHoverRes>,
     (paper, meshes): (Res<PaperMesh>, Res<Assets<Mesh>>),
     mut held: ResMut<PaperGrabRes>,
+    mut tools: ResMut<FoldToolsRes>,
 ) {
     // De quién es la pulsación se decide al pulsar y vale hasta soltar: un arrastre que empieza en
     // el papel no se corta al pasar sobre un panel, ni uno que empieza en un panel gira el papel.
@@ -2275,7 +2288,7 @@ fn camera_input(
 
     // Arrastres según el preset activo (suspendidos durante un gesto de
     // interacción: mover la cámara bajo un arrastre del gizmo lo rompería).
-    let action = input_map::drag_action(preset.0, pointer);
+    let action = input_map::viewer_drag(preset.0, pointer, tools.hand);
     if action != CameraDragAction::None
         && !held.from_ui
         && step.delta != Vec2::ZERO
@@ -2304,8 +2317,13 @@ fn camera_input(
             CameraDragAction::None => {}
         }
     }
-    // La rueda y las teclas, con el ratón sobre la interfaz, son de la interfaz.
-    if ui_hover.0 {
+    // La rueda y las teclas, con el ratón sobre la interfaz, son de la interfaz; el botón de
+    // encuadrar de la barra se pulsa justo ahí.
+    let fit = tools.fit;
+    if fit {
+        tools.fit = false;
+    }
+    if ui_hover.0 && !fit {
         return;
     }
 
@@ -2316,7 +2334,7 @@ fn camera_input(
     // el plano perpendicular a la vista que pasa por el target. La decisión
     // rueda→acción tiene UNA definición (`input_map::scroll_action`).
     if let input_map::ScrollAction::Zoom(lines) =
-        input_map::scroll_action(preset.0, pointer, scroll_lines(&scroll))
+        input_map::scroll_action(preset.0, pointer, if fit { 0.0 } else { scroll_lines(&scroll) })
     {
         let anchor = ray()
             .and_then(|ray| shape().hit(&ray))
@@ -2325,7 +2343,7 @@ fn camera_input(
     }
 
     // F: encuadra la selección si existe; si no, el modelo completo.
-    if keys.just_pressed(KeyCode::KeyF) {
+    if fit || keys.just_pressed(KeyCode::KeyF) {
         let positions = model.0.current_positions();
         let selected: Vec<Vec3> = selection_points(&selection.0, &model.0.cp, &positions);
         // Sin selección se encuadra el papel entero, y de paso se endereza la vista.
@@ -2664,7 +2682,7 @@ fn draw_overlay(
     // engine; esto solo lo visualiza). Contorno + diagonales al centroide,
     // distinguible desde cualquier ángulo.
     // Es rojo de colisión: por defecto NO se pinta (decisión: ningún rojo de traspaso o contacto
-    // salvo la marca de diagnóstico «Marcar traspaso», desactivada de serie).
+    // salvo la marca de diagnóstico «Resaltar los cruces», desactivada de serie).
     let highlighted = highlight.0.highlighted().filter(|_| figure.mark_penetration);
     if let Some((face_a, face_b)) = highlighted {
         let red = Color::srgb(1.0, 0.1, 0.1);
@@ -3561,6 +3579,7 @@ mod paper_drag_tests {
         w.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
         w.init_resource::<CursorStepRes>();
         w.init_resource::<PaperGrabRes>();
+        w.init_resource::<FoldToolsRes>();
         let mut buttons = ButtonInput::<MouseButton>::default();
         buttons.press(MouseButton::Left);
         w.insert_resource(buttons);
@@ -3587,6 +3606,24 @@ mod paper_drag_tests {
         let after = drag(&mut w, Vec2::new(90.0, 40.0));
         assert!(after.rotation().angle_between(before.rotation()) > 0.05, "gira");
         assert!(in_view(after).distance(in_view(before)) < 1e-3, "sin moverse del sitio");
+    }
+
+    /// GARANTIZA: con la mano el papel se mueve con el ratón, sin girar; y «Encuadrar», que se
+    /// pulsa con el ratón sobre la barra, lo trae de vuelta.
+    #[test]
+    fn the_hand_moves_the_paper_and_fit_brings_it_back() {
+        let mut w = world(false);
+        w.resource_mut::<FoldToolsRes>().hand = true;
+        let before = w.resource::<OrbitRes>().0;
+        let after = drag(&mut w, Vec2::new(90.0, 40.0));
+        assert!(after.rotation().angle_between(before.rotation()) < 1e-6, "no gira");
+        assert!(after.target.distance(before.target) > 0.01, "se mueve");
+
+        w.insert_resource(ui::UiHoverRes(true));
+        w.resource_mut::<FoldToolsRes>().fit = true;
+        let framed = drag(&mut w, Vec2::ZERO);
+        assert!(framed.target.distance(Vec3::new(2.5, 0.5, 2.5)) < 1e-3, "{:?}", framed.target);
+        assert!(!w.resource::<FoldToolsRes>().fit, "se atiende una vez");
     }
 
     /// GARANTIZA: un arrastre es de quien lo empezó. El del papel sigue al pasar sobre un panel, y

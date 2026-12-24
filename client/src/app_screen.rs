@@ -153,6 +153,7 @@ macro_rules! for_each_session_resource {
             EditorSelectGestureRes,
             EditorContextMenuRes,
             EditorMenusRes,
+            crate::fold_view::FoldToolsRes,
             EditorRejectionRes,
             EditorFocusRes,
             EditorViewRes,

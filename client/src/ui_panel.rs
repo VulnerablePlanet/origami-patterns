@@ -159,7 +159,7 @@ pub enum Surface {
     Ia,
     /// Menú «Ayuda».
     Ayuda,
-    /// Panel lateral del EDITOR. Las herramientas (Seleccionar/Dibujar/Axiomas)
+    /// La barra flotante de cada pestaña y su panel. Las herramientas (Seleccionar/Dibujar/Axiomas)
     /// viven ahí y SOLO ahí: repetirlas en la barra superior era ruido — el
     /// panel ya las muestra con su estado activo, junto a la pluma y las capas.
     EditorPanel,
@@ -214,17 +214,17 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
     ButtonSpec {
         label: "Editar este patrón (Ctrl+E)",
         action: UiAction::EditCurrentPattern,
-        surface: Surface::Toolbar,
+        surface: Surface::EditorPanel,
     },
     ButtonSpec {
         label: "Plegar o pausar (Espacio)",
         action: UiAction::ToggleFoldPlayback,
-        surface: Surface::Toolbar,
+        surface: Surface::EditorPanel,
     },
     ButtonSpec {
         label: "Reiniciar la física (F5)",
         action: UiAction::SimulatePhysics,
-        surface: Surface::Toolbar,
+        surface: Surface::EditorPanel,
     },
     ButtonSpec {
         label: "Ajustes (Ctrl+,)",
@@ -486,7 +486,8 @@ pub const HELP: &[HelpRow] = &[
     HelpRow::Key("Rueda", "Plegar / desplegar a mano"),
     HelpRow::Key("Izq/Der", "Retroceder / avanzar un fotograma"),
     HelpRow::Key("ARRASTRA BIzq", "GIRA el modelo 3D hacia cualquier lado. Sin modos ni teclas."),
-    HelpRow::Key("Shift+BIzq", "TRASLADA el modelo"),
+    HelpRow::Key("BDer (3D)", "MUEVE el papel, con cualquier herramienta. También Shift+BIzq"),
+    HelpRow::Key("H en 3D", "Cambia entre girar y la MANO: el botón izquierdo mueve el papel"),
     HelpRow::Key("CLICK BIzq", "Selecciona (pulsar y soltar SIN arrastrar)"),
     HelpRow::Key("Ctrl+click", "Añadir o quitar de la selección"),
     HelpRow::Section("Archivo"),

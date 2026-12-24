@@ -129,7 +129,7 @@ pub fn show<T: Copy>(
     shown
 }
 
-fn floating_frame(ctx: &egui::Context) -> egui::Frame {
+pub(crate) fn floating_frame(ctx: &egui::Context) -> egui::Frame {
     let p = theme::of(ctx);
     egui::Frame::new()
         .fill(p.raised)

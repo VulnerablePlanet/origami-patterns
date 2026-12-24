@@ -6,6 +6,7 @@
 //! |--------------------|----------------------------|-----------------------|-------------------------|
 //! | **Orbit (3D)**     | **arrastre LMB**           | **arrastre LMB**      | **arrastre LMB**        |
 //! | **Pan**            | **Shift+arrastre LMB**     | **Shift+arrastre LMB**| **Shift+arrastre LMB**  |
+//! | **Pan (siempre)**  | **arrastre RMB**           | **arrastre RMB**      | **arrastre RMB**        |
 //! | Orbit (preset)     | MMB · Alt+LMB              | Alt+LMB               | Shift+MMB               |
 //! | Pan (preset)       | Shift+MMB · Alt+Shift+LMB  | Alt+MMB · Shift+MMB   | MMB                     |
 //! | Plegar (rueda)     | rueda → pliega/despliega   | rueda → pliega/despl. | rueda → pliega/despl.   |
@@ -177,8 +178,21 @@ pub fn drag_action(preset: InputPreset, p: PointerState) -> CameraDragAction {
         } else {
             CameraDragAction::Orbit
         }
+    } else if p.right && !p.left && !p.middle && !p.alt {
+        // El botón derecho no hacía nada en 3D: es la mano, siempre a punto.
+        CameraDragAction::Pan
     } else {
         CameraDragAction::None
+    }
+}
+
+/// [`drag_action`] con la herramienta MANO de la vista 3D: el arrastre izquierdo limpio, que gira,
+/// pasa a mover. Todo lo demás (Alt, botón central, los presets) sigue igual.
+pub fn viewer_drag(preset: InputPreset, p: PointerState, hand: bool) -> CameraDragAction {
+    if hand && p.left && !p.alt && !p.middle {
+        CameraDragAction::Pan
+    } else {
+        drag_action(preset, p)
     }
 }
 
@@ -456,6 +470,25 @@ mod tests {
 
     const PRESETS: [InputPreset; 3] = [InputPreset::Blender, InputPreset::Maya, InputPreset::Cad];
 
+    /// GARANTIZA: en 3D el botón derecho mueve el papel en los tres presets, y con la mano también
+    /// el izquierdo; sin ella el izquierdo gira, y Alt+derecho sigue siendo el zoom de Maya.
+    #[test]
+    fn the_hand_moves_the_paper_in_3d() {
+        let left = pointer(true, false, false, false, false);
+        let right = pointer(false, false, true, false, false);
+        let central = pointer(false, true, false, false, false);
+        for preset in PRESETS {
+            assert_eq!(viewer_drag(preset, left, false), CameraDragAction::Orbit);
+            assert_eq!(viewer_drag(preset, left, true), CameraDragAction::Pan);
+            for hand in [false, true] {
+                assert_eq!(viewer_drag(preset, right, hand), CameraDragAction::Pan);
+                assert_eq!(viewer_drag(preset, central, hand), drag_action(preset, central));
+            }
+        }
+        let alt_right = pointer(false, false, true, false, true);
+        assert_eq!(drag_action(InputPreset::Maya, alt_right), CameraDragAction::ZoomDrag);
+    }
+
     /// GARANTIZA la tabla CRUDA del preset Blender: MMB orbita, Shift+MMB panea,
     /// Alt+LMB orbita, Alt+Shift+LMB panea.
     ///
@@ -597,6 +630,8 @@ mod tests {
                     let expected =
                         if p.shift { CameraDragAction::Pan } else { CameraDragAction::Orbit };
                     assert_eq!(actual, expected, "el defecto debe tomar el LMB libre en {p:?}");
+                } else if p.right && !p.middle && !p.alt {
+                    assert_eq!(actual, CameraDragAction::Pan, "el derecho libre es la mano: {p:?}");
                 } else {
                     assert_eq!(
                         actual,

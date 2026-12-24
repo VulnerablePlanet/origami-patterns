@@ -59,6 +59,7 @@ pub mod fold_animation;
 pub mod fold_diagnosis;
 pub mod fold_fraction;
 pub mod fold_model;
+pub mod fold_view;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod folder_settings;
 pub mod generators_ui;

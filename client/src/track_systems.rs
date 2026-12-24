@@ -56,7 +56,7 @@ pub fn drives_paper(
 }
 
 /// ¿Se pinta el rojo del traspaso? Con algo que se atraviesa en el fotograma que se ve Y la
-/// casilla «Marcar traspaso» activada.
+/// casilla «Resaltar los cruces» activada.
 pub fn overlay_visible(penetrating: usize, mark_penetration: bool) -> bool {
     penetrating > 0 && mark_penetration
 }
@@ -315,7 +315,7 @@ pub fn draw_track_creases(
 pub struct PaintKey {
     hash: u64,
     bar: u64,
-    /// La casilla «Marcar traspaso»: al cambiarla se vuelve a decidir qué se marca.
+    /// La casilla «Resaltar los cruces»: al cambiarla se vuelve a decidir qué se marca.
     mark: bool,
 }
 
@@ -363,7 +363,7 @@ pub fn sync_track_view(
         && !(cache.hash == figure.current_hash && cache.layers_done);
     // La pista con escalones: la completa o una parcial por etapas (cada hito da una cuenta).
     let mut layers = layer_support(drives && figure.layered_track().is_some(), figure.bar, pending);
-    // «Capas por transparencia» solo sabe pintar la figura certificada, que exige pista completa.
+    // «Transparencia» solo sabe pintar la figura certificada, que exige pista completa.
     if appearance.mode.needs_figure()
         && !appearance.mode.needs_track_layers()
         && figure.complete_track().is_none()
@@ -650,7 +650,7 @@ mod tests {
     }
 
     /// GARANTIZA: el rojo del traspaso se pinta solo con algo que se atraviesa Y la casilla
-    /// «Marcar traspaso» activada.
+    /// «Resaltar los cruces» activada.
     #[test]
     fn the_red_shows_only_with_penetration_and_the_checkbox_on() {
         assert!(overlay_visible(3, true));

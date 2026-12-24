@@ -43,7 +43,7 @@ pub enum Decision {
     Start,
     /// No se afina y NO se avisa (no hay ancla, o ya es bueno).
     SkipSilently,
-    /// No se afina por caro: el panel «Plegado» lo avisa.
+    /// No se afina por caro: la vista 3D lo avisa.
     SkipCost,
 }
 

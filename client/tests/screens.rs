@@ -11,6 +11,7 @@ use bevy::prelude::*;
 use bevy_egui::{egui, EguiInput, EguiPostUpdateSet, EguiPreUpdateSet, EguiRenderOutput};
 use client::app_screen::{AppScreen, AppScreenRes};
 use client::editor_panels::{BarMenu, EditorMenusRes};
+use client::fold_view::{FoldMenu, FoldToolsRes};
 use client::settings::{PreferencesRes, Section, SettingsRes};
 use client::theme::custom::{self, CustomTheme, ThemeChoice};
 use client::theme::ThemeId;
@@ -205,6 +206,72 @@ fn tree_screens() {
     shoot(&mut app, "arbol-papel");
 }
 
+/// Un plegado completo con dos de sus nueve etapas aproximadas, para el patrón que se ve.
+fn approximate_fold(app: &mut App) {
+    use client::final_figure::{
+        Approximation, FailureItem, FigureState, FinalFigureRes, TrackState,
+    };
+    use engine::fold_track::{ApproxSegment, FoldTrack, StageFailKind, TrackLimit, TrackMetrics};
+    let stage = |stage: u32, frame: u32| ApproxSegment {
+        stage,
+        stages: 9,
+        frame_first: frame,
+        frame_last: frame + 1,
+        op: None,
+        creases: vec![],
+        faces: vec![],
+        kind: StageFailKind::Blocked,
+        limit: TrackLimit::BudgetExhausted { t_reached: 0.5 },
+        strain_p99: 0.1,
+        disp_max: 0.005,
+        by_face: true,
+        physical_units: 0,
+    };
+    let flat = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0];
+    let track = FoldTrack {
+        status: engine::fold_track::TrackStatus::Complete,
+        metrics: TrackMetrics {
+            stages: 9,
+            frames: 5,
+            approximate: vec![stage(2, 1), stage(5, 3)],
+            ..Default::default()
+        },
+        diagonal: 1.0,
+        paper: vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        triangles: vec![[0, 1, 2]],
+        tri_face: vec![0],
+        frames: flat.repeat(5),
+        fold_t: vec![0.0, 0.25, 0.5, 0.75, 1.0],
+        arc: vec![0.0, 0.25, 0.5, 0.75, 1.0],
+        pen_offsets: vec![],
+        pen_tris: vec![],
+    };
+    let mesh = figure_protocol::FigureMesh {
+        thickness: 0.01,
+        points: vec![],
+        nodes: vec![],
+        triangles: vec![],
+        face_flipped: vec![],
+        notes: vec![],
+        stats: Default::default(),
+        bar_strain: None,
+    };
+    let item = FailureItem {
+        text: "pliegue".into(),
+        detail: String::new(),
+        geom: figure_protocol::CulpritGeom::Segment([[0.0, 0.0], [1.0, 1.0]]),
+    };
+    let mut figure = app.world_mut().resource_mut::<FinalFigureRes>();
+    let hash = figure.current_hash.expect("la vista 3D ya miró el patrón");
+    figure.state = FigureState::Ready { hash, mesh: mesh.into() };
+    figure.track = TrackState::Complete {
+        hash,
+        pose: client::track_view::TrackPose::of(&track).unwrap(),
+        track: track.into(),
+        approx: Some(Approximation { summary: "s".into(), items: vec![item; 160] }),
+    };
+}
+
 #[test]
 #[ignore = "saca capturas para mirarlas, no comprueba nada"]
 fn pattern_and_fold_screens() {
@@ -234,6 +301,28 @@ fn pattern_and_fold_screens() {
     app.insert_resource(EditorMenusRes::default());
     act(&mut app, UiAction::ToggleEditor);
     shoot(&mut app, "plegado");
+    for (menu, name) in [
+        (FoldMenu::Status, "plegado-estado"),
+        (FoldMenu::Paper, "plegado-papel"),
+        (FoldMenu::Layers, "plegado-capas"),
+    ] {
+        app.world_mut().resource_mut::<FoldToolsRes>().open = Some(menu);
+        shoot(&mut app, name);
+    }
+    app.world_mut().resource_mut::<FoldToolsRes>().open = None;
+    approximate_fold(&mut app);
+    shoot(&mut app, "plegado-aproximado");
+    app.world_mut().resource_mut::<FoldToolsRes>().open = Some(FoldMenu::Status);
+    shoot(&mut app, "plegado-aproximado-detalle");
+    app.world_mut().resource_mut::<FoldToolsRes>().open = None;
+    // Un trazo que no llega a ningún sitio: error del dibujo, que abre el detalle solo.
+    let mut doc = app.world_mut().resource_mut::<client::editor_ui::EditorDocumentRes>();
+    doc.0.add_crease((0.6, 0.2), (1.3, 0.4), SegmentAssignment::Valley).unwrap();
+    for _ in 0..80 {
+        app.update();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    shoot(&mut app, "plegado-error");
 }
 
 #[test]

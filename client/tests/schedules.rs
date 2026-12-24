@@ -208,11 +208,12 @@ fn los_sistemas_de_la_vista_3d_estan_registrados_en_la_app_real() {
         "apply_paper_opacity",
         "apply_paper_texture",
         "drive_mv_assign",
+        "fold_tools_input",
         "draw_mv_assign_marks_2d",
     ] {
         debe(&update, nombre, "Update");
     }
-    debe(&egui, "fold_panel", "EguiPrimaryContextPass");
+    debe(&egui, "fold_view_ui", "EguiPrimaryContextPass");
     debe(&startup, "setup_track_view", "Startup");
     debe(&startup, "setup_appearance_surfaces", "Startup");
 }

@@ -1,4 +1,4 @@
-//! Sombreado por densidad de capas (cambio `color-y-sombreado-3d`, modo «Densidad de capas»).
+//! Sombreado por densidad de capas (cambio `color-y-sombreado-3d`, modo «Sombreado por capas»).
 //! Todo PURO (sin ECS ni assets): del color base del papel y del número de capas de cada región a
 //! colores de vértice. Los sistemas de Bevy que lo pintan viven en [`crate::appearance_render`].
 //!

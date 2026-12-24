@@ -801,11 +801,6 @@ fn toolbar_entry(action: UiAction, stage: DesignStage, computing: bool) -> (bool
         UiAction::FoldPhysics => (editing, false),
         // «Cancelar» solo existe mientras se calcula, en cualquiera de las dos vistas.
         UiAction::CancelBuild => (computing, false),
-        // Editar el patrón visible: solo tiene sentido EN 3D.
-        UiAction::EditCurrentPattern => (viewing, false),
-        UiAction::ToggleFoldPlayback => (viewing, false),
-        // Simular física: solo en 3D, como el plegado (8.7).
-        UiAction::SimulatePhysics => (viewing, false),
         _ => (true, false),
     }
 }
@@ -1048,7 +1043,6 @@ mod feedback_note_tests {
         let (pattern, viewer) = (DesignStage::Pattern, DesignStage::Viewer);
         assert_eq!(toolbar_entry(UiAction::BuildFromSketch, pattern, true), (true, false));
         assert_eq!(toolbar_entry(UiAction::BuildFromSketch, viewer, false), (false, false));
-        assert_eq!(toolbar_entry(UiAction::EditCurrentPattern, viewer, true), (true, false));
     }
 
     /// GARANTIZA: las tres pestañas se ven siempre y solo una está activa; en el árbol no se
