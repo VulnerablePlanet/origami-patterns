@@ -83,10 +83,6 @@ const APPROACH_ITERS: usize = 40;
 /// 35,3° en los colapsos); con ×100, de 3,4° a 7,5° con las mismas unidades, y ×10/×1000 dan el
 /// mismo traspaso. En la marcha normal NO: ahí estropea colapsos que hoy llegan (parte I).
 const RESCUE_KF_SCALE: f64 = 100.0;
-/// Estirado propio p99 máximo de un rescate que llega a su hito para competir con la
-/// interpolación (sigue APROXIMADO). MEDIDO: el peor rescate aceptado del corpus, el colapso del
-/// dragón, estira 0,093; la interpolación de los colapsos, 0,14–0,44.
-const RESCUE_STRAIN_MAX: f64 = 0.1;
 /// Mallas de al menos estos nodos recorren el muelle del rescate desde el escalón 6, de dos en
 /// dos (si no, desde el 0, de uno en uno). MEDIDO: así se midió Mf (`d0s1` hasta 1.453 nodos,
 /// `d6s2` en el dragón, 2.778); `d6s2` estira 2–3 veces más en los colapsos pequeños (parte E) y
@@ -116,10 +112,11 @@ fn approach_k(level: usize) -> f64 {
 enum RescueVerdict {
     /// Llegó al hito estirando como un movimiento físico: etapa CERTIFICADA, sin marca.
     Certified,
-    /// Llegó estirando más, pero de forma admisible: compite con la interpolación y sigue
-    /// APROXIMADA.
+    /// Llegó estirando más: compite con la interpolación (gana el que menos estira) y sigue
+    /// APROXIMADA. Sin tope propio: con uno de 0,1, un cuadrúpedo del diseño en rejilla cambiaba
+    /// un rescate que estiraba 0,103 por una interpolación que estiraba 0,35 y además saltaba.
     Candidate,
-    /// No llegó, saltó o estiró demasiado: la interpolación de siempre.
+    /// No llegó o saltó: la interpolación de siempre.
     Fallback,
 }
 
@@ -127,7 +124,7 @@ enum RescueVerdict {
 /// hito (`end_rms`) y el mayor salto entre fotogramas (`disp_max`), fracciones de D.
 fn rescue_verdict(strain: f64, end_rms: f64, disp_max: f64) -> RescueVerdict {
     let arrived = end_rms <= FLAT_RMS_MAX && disp_max <= CONTINUITY_MAX;
-    if !arrived || strain.is_nan() || strain > RESCUE_STRAIN_MAX {
+    if !arrived || strain.is_nan() {
         RescueVerdict::Fallback
     } else if strain <= APPROACH_STRAIN_MAX {
         RescueVerdict::Certified
@@ -1010,7 +1007,10 @@ impl StageJob {
             self.fail_with(StageFailKind::Blocked, limit, kind, stuck, faces);
             return 0;
         }
-        if disp_max > CONTINUITY_MAX {
+        // un tramo APROXIMADO que salta no se tira: ya no queda otro camino que probar, y el salto lo
+        // cubre un puente al armar la pista (ver [`super::bridge`]). Fallar aquí dejaba la barra sin
+        // todo lo anterior (MEDIDO en un cuadrúpedo del diseño en rejilla: solo del 75 al 100 %)
+        if disp_max > CONTINUITY_MAX && self.approx.is_none() {
             let limit = TrackLimit::Discontinuous { disp_max };
             self.fail_with(StageFailKind::Discontinuous, limit, kind, op_creases, faces);
             return 0;
@@ -1083,6 +1083,21 @@ impl StageJob {
         self.guided = false;
         self.pinned = false;
         self.attempt_start = self.units;
+        // el rescate CANDIDATO se queda si no estira más que la interpolación (no deja la etapa
+        // peor de lo que estaba); si la muestra gruesa de esta ya estira más, no hace falta entera
+        // (MEDIDO en un cuadrúpedo: 3.900 a 8.200 unidades por tramo, para descartarla)
+        let mut cost = 0;
+        if let Some(r) = self.rescued.take() {
+            let (sample, units) = approx::sample_strain(&mesh, env.variant, &|| env.go());
+            cost += units;
+            if sample > r.strain && env.go() {
+                self.s = 0.0;
+                self.by_face = false;
+                return cost
+                    + self.finish_frames(mesh, r.frames, UnfoldStats::default(), None, env);
+            }
+            self.rescued = Some(r);
+        }
         let Some(a) = approx::generate(&mesh, env.variant, &|| env.go()) else {
             if !env.go() {
                 // cancelado a mitad del tramo: la etapa se queda como estaba (no hay resultado)
@@ -1094,9 +1109,7 @@ impl StageJob {
             return 1;
         };
         self.s = 0.0;
-        let cost = a.units;
-        // el rescate CANDIDATO se queda si no estira más que la interpolación (no deja la etapa
-        // peor de lo que estaba)
+        cost += a.units;
         let frames = match self.rescued.take() {
             Some(r) if r.strain <= a.strain => {
                 self.by_face = false;
@@ -2180,20 +2193,18 @@ mod tests {
     use super::{
         fused_lo, rescue_params, rescue_steps, rescue_verdict, Params, RescueVerdict,
         APPROACH_STRAIN_MAX, CONTINUITY_MAX, FLAT_RMS_MAX, RESCUE_COARSE_NODES, RESCUE_KF_SCALE,
-        RESCUE_STRAIN_MAX,
     };
 
     /// GARANTIZA: el veredicto del rescate. Certificada solo con el estirado de un movimiento
-    /// físico (el del acercamiento); candidata (sigue aproximada) hasta `RESCUE_STRAIN_MAX`; lo
-    /// que no llega al hito, salta o estira más, al respaldo (la interpolación de hoy).
+    /// físico (el del acercamiento); la que estira más compite (sigue aproximada); lo que no
+    /// llega al hito o salta, al respaldo (la interpolación de hoy).
     #[test]
     fn el_veredicto_del_rescate_certifica_compite_o_vuelve_a_la_interpolacion() {
         let ok = |strain| rescue_verdict(strain, 0.0, 0.0);
         assert_eq!(ok(0.0), RescueVerdict::Certified);
         assert_eq!(ok(APPROACH_STRAIN_MAX), RescueVerdict::Certified);
         assert_eq!(ok(APPROACH_STRAIN_MAX * 1.01), RescueVerdict::Candidate);
-        assert_eq!(ok(RESCUE_STRAIN_MAX), RescueVerdict::Candidate);
-        assert_eq!(ok(RESCUE_STRAIN_MAX * 1.01), RescueVerdict::Fallback);
+        assert_eq!(ok(0.5), RescueVerdict::Candidate);
         assert_eq!(ok(f64::NAN), RescueVerdict::Fallback);
         // no llega al hito o salta: respaldo, estire lo que estire
         assert_eq!(rescue_verdict(0.0, FLAT_RMS_MAX * 1.01, 0.0), RescueVerdict::Fallback);

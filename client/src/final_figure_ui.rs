@@ -1,9 +1,7 @@
-//! Interfaz del plegado completo (cambio `estado-plano-con-capas`): el panel «Plegado» del 3D, los
+//! Interfaz del plegado completo (cambio `estado-plano-con-capas`): los
 //! avisos de por qué no hay pista y el resaltado del problema en el patrón 2D.
 //!
-//! * [`fold_panel`] (egui, solo en la vista 3D): «Calculando el plegado completo…» con su
-//!   progreso, el aviso de traspaso en la zona marcada, el aviso de error del patrón o de plegado
-//!   completo no disponible (con «Ver en el patrón») y «Aspecto del papel».
+//! * Los textos y el detalle de cada aviso; los enseña la vista 3D (`fold_view`).
 //! * [`draw_figure_failure_2d`] (gizmos, solo en el editor 2D): marca los sitios del patrón donde
 //!   está el problema (rojo si es un error del dibujo, ámbar si es un límite del plegado).
 //! * [`figure_focus_on_enter`]: «Ver en el patrón» lleva al 2D con ese sitio enfocado.
@@ -14,34 +12,15 @@
 //! barra al 100 %.
 
 use bevy::prelude::*;
-use bevy_egui::{egui, EguiContexts};
+use bevy_egui::egui;
 use figure_protocol::{CulpritGeom, PhaseTag};
 
-use crate::appearance::{
-    is_translucent, LayerSupport, ModeKind, RenderAppearance, ViewMode, MIN_PAPER_OPACITY,
-};
-use crate::appearance_render::AppearanceStatus;
 use crate::editor_ui::{EditorDocumentRes, EditorFocusRes, EditorModeRes, EditorViewRes};
 use crate::final_figure::{notice, FailureItem, FigureFailure, FinalFigureRes, Notice};
-use crate::layers_job::{press_calculate, LayerData, LayersJob};
-use crate::mv_assign_ui::MvAssignRes;
 use crate::track_stages::{penetration_note, penetration_summary};
-use crate::track_systems::TrackCache;
-use crate::ui::UiActionMsg;
-use crate::ui_panel::UiAction;
 
 /// Cuántos sitios se listan en el panel (el resto se resume: todos van marcados en el patrón).
 const MAX_LISTED: usize = 6;
-
-/// Nota bajo el color de «Densidad de capas»: qué es exacto y cuándo cambia el tono.
-const DENSITY_NOTE: &str = "Exacto en cada estado plano: el papel sin plegar (1 capa), cada \
-     pliegue completado y la figura final. Mientras se pliega, cada zona conserva el tono del \
-     último pliegue completado y cambia al final de cada etapa.";
-
-/// Nota bajo la leyenda de «Número de capas por color».
-const LAYER_COLOR_NOTE: &str = "Color = número de capas de la zona en el último pliegue \
-     completado, igual por el anverso y por el reverso: cambia al completarse cada pliegue. No \
-     dice cuál capa está encima.";
 
 /// Nombre llano de cada fase del cálculo.
 pub fn phase_label(phase: PhaseTag) -> &'static str {
@@ -123,16 +102,16 @@ pub fn visible_marks(figure: &FinalFigureRes, visible: bool) -> Option<(Tone, &[
     marks(figure)
 }
 
-fn tone_color(tone: Tone) -> egui::Color32 {
+pub(crate) fn tone_color(tone: Tone, p: &crate::theme::Palette) -> egui::Color32 {
     match tone {
-        Tone::Error => egui::Color32::from_rgb(235, 90, 80),
-        Tone::Warning => egui::Color32::from_rgb(255, 166, 26),
-        Tone::Info => egui::Color32::from_gray(190),
+        Tone::Error => p.error,
+        Tone::Warning => p.warning,
+        Tone::Info => p.text,
     }
 }
 
 /// Qué pidió el usuario en el panel.
-enum PanelAction {
+pub(crate) enum PanelAction {
     /// «Ver en el patrón», con el punto a enfocar si lo hay.
     ViewInPattern(Option<(f64, f64)>),
     /// «Cancelar» el cálculo en marcha.
@@ -144,7 +123,7 @@ enum PanelAction {
 }
 
 /// Lo que el panel dice cuando el 3D enseña un modelo que no es el patrón del editor.
-fn foreign_note(kind: crate::build_task::ForeignModel) -> String {
+pub(crate) fn foreign_note(kind: crate::build_task::ForeignModel) -> String {
     format!(
         "Estás viendo {}, no tu patrón. Para ver el tuyo, vuelve al editor y pulsa Simular en 3D.",
         kind.label()
@@ -153,7 +132,7 @@ fn foreign_note(kind: crate::build_task::ForeignModel) -> String {
 
 /// Prepara el editor para ASIGNAR: olvida el rechazo y el foco de un intento anterior (si no, el
 /// «Detalle del aviso» y la cruz de otro dibujo se quedan colgados) y la nota vieja de la barra.
-fn go_assign(
+pub(crate) fn go_assign(
     figure: &mut FinalFigureRes,
     rejection: &mut crate::editor_ui::EditorRejectionRes,
     focus: &mut EditorFocusRes,
@@ -176,402 +155,15 @@ pub fn refinement_cost_notice(skipped_for_cost: bool, drives: bool) -> Option<&'
     (skipped_for_cost && !drives).then_some(REFINEMENT_COST_NOTICE)
 }
 
-/// El panel «Plegado», anclado arriba a la izquierda de la vista 3D.
-#[allow(clippy::too_many_arguments)]
-pub fn fold_panel(
-    mut contexts: EguiContexts,
-    mode: Res<EditorModeRes>,
-    mut figure: ResMut<FinalFigureRes>,
-    mut appearance: ResMut<RenderAppearance>,
-    status: Res<AppearanceStatus>,
-    mut layers_job: ResMut<LayersJob>,
-    cache: Res<TrackCache>,
-    document: Res<EditorDocumentRes>,
-    mut mv: ResMut<MvAssignRes>,
-    built: Res<crate::build_task::Built3dRes>,
-    mut rejection: ResMut<crate::editor_ui::EditorRejectionRes>,
-    mut focus: ResMut<EditorFocusRes>,
-    mut feedback: ResMut<crate::editor_ui::EditorFeedbackRes>,
-    mut writer: MessageWriter<UiActionMsg>,
-    physics: Res<crate::app::PhysicsSessionRes>,
-) -> Result {
-    let ctx = contexts.ctx_mut()?;
-    if mode.0 {
-        return Ok(()); // en el editor 2D no hay plegado que enseñar
-    }
-    let cost_notice = refinement_cost_notice(
-        physics.0.as_ref().is_some_and(|v| v.refinement_skipped_for_cost()),
-        figure.drives,
-    );
-    let mut action = None;
-    // Lo que el panel cambia en el recurso se decide con COPIAS y se escribe al final, solo si
-    // cambió: así el recurso no se marca como modificado cada fotograma.
-    let cancelled = figure.cancelled_hash.is_some() && figure.cancelled_hash == figure.current_hash;
-    let mut mark_penetration = figure.mark_penetration;
-    egui::Window::new("Plegado")
-        .anchor(egui::Align2::LEFT_TOP, [8.0, 44.0])
-        .resizable(false)
-        .default_width(280.0)
-        .show(ctx, |ui| {
-            ui.set_max_width(300.0);
-            // Lo que se ve NO es el patrón del editor: el panel lo dice y no habla de él.
-            let foreign = built.foreign();
-            if let Some(kind) = foreign {
-                ui.label(foreign_note(kind));
-                ui.separator();
-            }
-            let current_notice = if foreign.is_some() {
-                None
-            } else {
-                notice(&figure.state, &figure.track, figure.current_hash)
-            };
-            if let Some(n) = current_notice {
-                let (title, tone) = notice_title(&n);
-                match n {
-                    Notice::Computing { progress, phase, stage } => {
-                        ui.horizontal(|ui| {
-                            ui.spinner();
-                            ui.label(&title);
-                        });
-                        ui.add(egui::ProgressBar::new(progress).desired_width(220.0));
-                        if let Some(phase) = phase {
-                            ui.weak(phase_label(phase));
-                        }
-                        if stage.is_some() {
-                            ui.weak(
-                                "Es un cálculo único (puede tardar unos minutos): se guarda \
-                                 mientras el patrón no cambie.",
-                            );
-                        }
-                        ui.weak(
-                            "Mientras se calcula, la barra muestra una vista previa APROXIMADA \
-                             (puede plegar unos lados más que otros). Al terminar, recorre el \
-                             plegado exacto.",
-                        );
-                        if ui
-                            .small_button("Cancelar")
-                            .on_hover_text(
-                                "detiene el cálculo; la barra sigue con el plegado de siempre",
-                            )
-                            .clicked()
-                        {
-                            action = Some(PanelAction::Cancel);
-                        }
-                        // Sin entrada del usuario egui no repintaría y el aviso se quedaría quieto.
-                        ctx.request_repaint_after(std::time::Duration::from_millis(200));
-                    }
-                    Notice::PatternError(failure) => {
-                        // La misma deteccion que el panel 2D, sin marcar el recurso cada frame.
-                        let unassigned =
-                            mv.bypass_change_detection().doc_looks_unassigned(&document.0);
-                        action = pattern_error_ui(ui, &title, tone, failure, unassigned);
-                    }
-                    Notice::Approximate { summary, items } => {
-                        action = notice_ui(ui, &title, tone, summary, items, false);
-                        if cancelled && ui.small_button("Calcular de nuevo").clicked() {
-                            action = Some(PanelAction::Restart);
-                        }
-                    }
-                    Notice::StageFailed { summary, items }
-                    | Notice::ApproxStages { summary, items } => {
-                        action = notice_ui(ui, &title, tone, summary, items, !items.is_empty());
-                    }
-                }
-                ui.separator();
-            }
-            if let Some(text) = cost_notice {
-                ui.weak(text);
-                ui.separator();
-            }
-            // El traspaso: una línea discreta (no un aviso fijo, ni color) con las etapas en las
-            // que el papel se cruza; el rojo sobre el papel es solo la casilla de diagnóstico,
-            // apagada por defecto. Las etapas aproximadas ya llevan su aviso y no se cuentan.
-            let track = figure.drives.then(|| figure.playable_track()).flatten().map(|(t, _)| &**t);
-            let measured = track.is_some_and(|t| penetration_summary(&t.metrics).is_some());
-            if measured {
-                if let Some(text) = track.and_then(penetration_line) {
-                    ui.small(text);
-                }
-                ui.checkbox(&mut mark_penetration, "Marcar traspaso").on_hover_text(
-                    "diagnóstico: pinta en rojo, sobre el papel, lo que se atraviesa en el \
-                     fotograma que se ve. En la figura final no ocurre.",
-                );
-                ui.separator();
-            }
-            // Se edita una COPIA y solo se escribe si algo cambió: así el recurso no se marca
-            // como modificado cada fotograma.
-            let mut edited = appearance.clone();
-            // Los modos que pintan el papel de la pista publican su máximo aparte; con la figura
-            // final a la vista (la densidad al 100 %) vale el de la figura.
-            let max_layers = match edited.mode {
-                ViewMode::LayerColor => status.layer_color_max,
-                ViewMode::LayerDensity => status.layer_color_max.or(status.max_layers),
-                _ => status.max_layers,
-            };
-            let layer_data = layers_job.status(&cache, figure.current_hash);
-            let mut calculate = false;
-            appearance_section(
-                ui,
-                &mut edited,
-                figure.layers,
-                max_layers,
-                layer_data,
-                &mut calculate,
-            );
-            if let (true, Some(hash)) = (calculate, figure.current_hash) {
-                // El único sitio donde el panel escribe la tarea: al pulsar, no cada fotograma.
-                press_calculate(&mut edited, &mut layers_job, hash);
-            }
-            if edited != *appearance {
-                *appearance = edited;
-            }
-        });
-    if mark_penetration != figure.mark_penetration {
-        figure.mark_penetration = mark_penetration;
-    }
-    match action {
-        Some(PanelAction::ViewInPattern(point)) => {
-            figure.focus_on_enter = point;
-            writer.write(UiActionMsg(UiAction::ToggleEditor));
-        }
-        Some(PanelAction::GoAssign) => {
-            go_assign(&mut figure, &mut rejection, &mut focus, &mut feedback);
-            writer.write(UiActionMsg(UiAction::ToggleEditor));
-        }
-        Some(PanelAction::Cancel) => figure.cancel_by_user(),
-        Some(PanelAction::Restart) => figure.restart(),
-        None => {}
-    }
-    Ok(())
-}
-
 /// La línea del panel sobre el traspaso: por etapas si la pista las tiene; con una sola etapa, el
 /// porcentaje de fotogramas. `None` si no hay nada que decir (o solo hay traspaso en etapas
 /// aproximadas, que ya llevan su aviso).
-fn penetration_line(track: &engine::fold_track::FoldTrack) -> Option<String> {
+pub(crate) fn penetration_line(track: &engine::fold_track::FoldTrack) -> Option<String> {
     if track.metrics.stages < 2 {
         penetration_summary(&track.metrics)
     } else {
         penetration_note(track)
     }
-}
-
-/// Un cuadrito de color de la leyenda.
-fn swatch(ui: &mut egui::Ui, [r, g, b]: [u8; 3]) {
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
-    ui.painter().rect_filled(rect, 2.0, egui::Color32::from_rgb(r, g, b));
-    ui.painter().rect_stroke(
-        rect,
-        2.0,
-        egui::Stroke::new(1.0_f32, egui::Color32::from_gray(90)),
-        egui::StrokeKind::Inside,
-    );
-}
-
-/// ¿Es un modo que cuenta capas (el grupo «Capas» del panel)?
-fn is_layer_mode(mode: ViewMode) -> bool {
-    mode.needs_track_layers() || mode.needs_figure()
-}
-
-/// Un botón de opción del selector de modo, deshabilitado con su motivo si no está disponible.
-fn mode_radio(
-    ui: &mut egui::Ui,
-    appearance: &mut RenderAppearance,
-    mode: ViewMode,
-    support: LayerSupport,
-) {
-    let reason = RenderAppearance::unavailable_reason(mode, support);
-    let response = ui.add_enabled(
-        reason.is_none(),
-        egui::RadioButton::new(appearance.mode == mode, mode.label()),
-    );
-    if response.clicked() {
-        appearance.mode = mode;
-    }
-    if let Some(reason) = reason {
-        response.on_disabled_hover_text(reason);
-    }
-}
-
-/// «Aspecto del papel»: selector de modo, ajustes del modo y leyenda. Solo toca la apariencia
-/// (recurso de la app): nada de esto modifica el documento ni se guarda en el `.origami`.
-fn appearance_section(
-    ui: &mut egui::Ui,
-    appearance: &mut RenderAppearance,
-    support: LayerSupport,
-    max_layers: Option<u32>,
-    layer_data: LayerData,
-    calculate: &mut bool,
-) {
-    egui::CollapsingHeader::new("Aspecto del papel").default_open(false).show(ui, |ui| {
-        ui.weak("Solo cambia cómo se ve; no modifica el patrón ni se guarda en el archivo.");
-        // Los modos que no son de capas, siempre a mano: la barra y el papel no esperan a nada.
-        for mode in ViewMode::ALL.into_iter().filter(|m| !is_layer_mode(*m)) {
-            mode_radio(ui, appearance, mode, support);
-        }
-        ui.separator();
-        // Todo lo que cuenta capas va junto, bajo la acción bajo demanda: calcular las capas es
-        // trabajo opcional que se hace en segundo plano (`layers_job`).
-        ui.label(egui::RichText::new("Capas").strong());
-        let calculating =
-            layer_data == LayerData::Calculating || support == LayerSupport::Calculating;
-        if calculating {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.weak("Calculando capas…");
-            });
-            // Sin entrada del usuario egui no repintaría y el aviso se quedaría quieto.
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-        } else if layer_data == LayerData::Ready {
-            ui.weak("Capas calculadas.");
-        } else {
-            let can = support != LayerSupport::NeedsCompleteFold;
-            let button = ui.add_enabled(can, egui::Button::new("Calcular capas"));
-            if button.clicked() {
-                *calculate = true;
-            }
-            if can {
-                button.on_hover_text(
-                    "calcula cuántas capas hay en cada zona del plegado, en segundo plano: el \
-                     plegado y la barra no esperan. Se calcula una sola vez por patrón.",
-                );
-            } else {
-                button.on_disabled_hover_text(
-                    "Necesita el plegado completo del patrón, que ahora no está disponible.",
-                );
-            }
-        }
-        // El interruptor del sombreado por capas (es el modo «Densidad de capas»): apagado
-        // devuelve el modo de antes. Encendido siempre se puede apagar, aunque ahora no se vea.
-        let shading_reason = RenderAppearance::unavailable_reason(ViewMode::LayerDensity, support);
-        let mut shading = appearance.layer_shading();
-        let switch = ui.add_enabled(
-            shading_reason.is_none() || shading,
-            egui::Checkbox::new(&mut shading, "Sombrear por capas"),
-        );
-        if switch.changed() {
-            appearance.set_layer_shading(shading);
-        }
-        match shading_reason {
-            Some(reason) => {
-                switch.on_disabled_hover_text(reason);
-            }
-            None => {
-                switch.on_hover_text(
-                    "Tono por número de capas de papel: más capas, más oscuro, con el color que \
-                     elijas. Se ve también mientras mueves la barra.",
-                );
-            }
-        }
-        for mode in ViewMode::ALL.into_iter().filter(|m| is_layer_mode(*m)) {
-            mode_radio(ui, appearance, mode, support);
-        }
-        ui.separator();
-        let mode = appearance.mode;
-        ui.label(mode.explanation());
-        if let Some(reason) = RenderAppearance::unavailable_reason(mode, support) {
-            ui.colored_label(egui::Color32::from_rgb(255, 166, 26), reason);
-        }
-        let kind = match mode.kind() {
-            ModeKind::Physical => "Refleja la geometría del papel.",
-            ModeKind::Illustrative => "Ilustrativo: ayuda a leer, no mide.",
-        };
-        if mode != ViewMode::Natural {
-            ui.weak(kind);
-        }
-        match mode {
-            ViewMode::FrontBack => {
-                ui.horizontal(|ui| {
-                    ui.label("Anverso");
-                    ui.color_edit_button_srgb(&mut appearance.front_color);
-                    ui.label("Reverso");
-                    ui.color_edit_button_srgb(&mut appearance.back_color);
-                });
-                ui.checkbox(&mut appearance.shade_front_back, "Con luz difusa (se lee el relieve)");
-            }
-            ViewMode::FaceOrientation => {
-                ui.add(egui::Slider::new(&mut appearance.ambient, 0.0..=1.0).text("Ambiente"));
-                ui.add(egui::Slider::new(&mut appearance.diffuse, 0.0..=1.0).text("Difusa"));
-            }
-            ViewMode::LayerAlpha => {
-                ui.add(
-                    egui::Slider::new(&mut appearance.alpha_per_layer, 0.02..=0.9)
-                        .text("Opacidad por capa"),
-                );
-            }
-            ViewMode::LayerDensity => {
-                ui.horizontal(|ui| {
-                    ui.label("Color del papel");
-                    ui.color_edit_button_srgb(&mut appearance.layer_base);
-                });
-                // La paleta que sale de ese color, con el número de capas de cada nivel.
-                ui.horizontal(|ui| {
-                    let last = crate::layer_shading::LEVELS;
-                    let palette = crate::layer_shading::layer_palette(appearance.layer_base);
-                    for (i, color) in palette.into_iter().enumerate() {
-                        swatch(ui, color);
-                        let n = i + 1;
-                        let label = if n == last { format!("{n}+") } else { n.to_string() };
-                        ui.small(label).on_hover_text(if n == last {
-                            format!("{n} o más capas")
-                        } else if n == 1 {
-                            "1 capa".to_owned()
-                        } else {
-                            format!("{n} capas")
-                        });
-                    }
-                });
-                ui.weak(DENSITY_NOTE);
-            }
-            ViewMode::LayerColor | ViewMode::Natural => {}
-        }
-        if mode != ViewMode::Natural && ui.small_button("Valores iniciales").clicked() {
-            // La opacidad es de toda la vista, no del modo: se conserva.
-            *appearance = RenderAppearance {
-                mode,
-                paper_opacity: appearance.paper_opacity,
-                ..RenderAppearance::default()
-            };
-        }
-        ui.separator();
-        ui.add(
-            egui::Slider::new(&mut appearance.paper_opacity, MIN_PAPER_OPACITY..=1.0)
-                .custom_formatter(|v, _| format!("{:.0} %", v * 100.0))
-                .text("Opacidad del papel"),
-        );
-        ui.checkbox(&mut appearance.paper_texture, "Textura de papel").on_hover_text(
-            "Grano y fibra sutiles sobre el papel natural (ilustrativo). Los modos de colores no \
-             la llevan para no alterar los colores de la leyenda. Se ve en el papel de la pista.",
-        );
-        if is_translucent(appearance.paper_opacity) {
-            ui.weak(
-                "Ilustrativo: deja ver los pliegues y las capas que quedan dentro. Con varias \
-                 capas el color mezclado no dice cuál está delante (lee las capas al 100 %).",
-            );
-        }
-        // Leyenda: solo de lo que de verdad se está pintando.
-        if appearance.effective_mode(support) == mode && mode != ViewMode::Natural {
-            ui.separator();
-            let counts_layers = mode.needs_figure() || mode == ViewMode::LayerColor;
-            if counts_layers {
-                match max_layers {
-                    Some(max) => ui.label(format!("Máximo en esta figura: {max} capas.")),
-                    None => ui.label("Calculando las capas…"),
-                };
-            }
-            for entry in crate::appearance::legend(appearance, mode, max_layers) {
-                ui.horizontal(|ui| {
-                    swatch(ui, entry.color);
-                    ui.label(entry.label);
-                });
-            }
-            if mode == ViewMode::LayerColor {
-                ui.weak(LAYER_COLOR_NOTE);
-            } else if mode.needs_figure() {
-                ui.weak("El color indica cuántas capas hay, no cuál está encima.");
-            }
-        }
-    });
 }
 
 /// El título del aviso cuando al patrón le faltan los montes y valles.
@@ -581,13 +173,13 @@ pub const NEEDS_ASSIGNMENT_TITLE: &str = "Faltan los montes y valles";
 /// calcularlos (los errores de monte/valle serian ruido: aun no hay asignacion).
 pub const NEEDS_ASSIGNMENT: &str = concat!(
     "Este patrón no trae montes y valles (sus colores no lo son). ",
-    "Ve al editor y calcúlalos en la sección «Montes y valles» para que pliegue."
+    "Ve al editor y calcúlalos en «Montes y valles», en la barra de herramientas, para que pliegue."
 );
 
 /// El aviso de un error del patrón. Si el patron no trae montes y valles, ABRE con esa causa y no
 /// lista los errores de asignacion (son ruido: no hay asignacion que juzgar); ya no se listan
 /// ni los demas, porque con otra asignacion pueden cambiar. Devuelve lo que pidió el usuario.
-fn pattern_error_ui(
+pub(crate) fn pattern_error_ui(
     ui: &mut egui::Ui,
     title: &str,
     tone: Tone,
@@ -598,7 +190,7 @@ fn pattern_error_ui(
         return notice_ui(ui, title, tone, &failure.summary, &failure.items, true);
     }
     ui.colored_label(
-        tone_color(Tone::Warning),
+        tone_color(Tone::Warning, &crate::theme::of(ui.ctx())),
         egui::RichText::new(NEEDS_ASSIGNMENT_TITLE).strong(),
     );
     ui.label(NEEDS_ASSIGNMENT);
@@ -620,15 +212,6 @@ impl<'a> ItemGroup<'a> {
     /// El primero del grupo: a él lleva «Ver» y de él sale el tooltip.
     pub fn first(&self) -> &'a FailureItem {
         self.first
-    }
-
-    /// «529 × texto», o el texto solo si es único.
-    pub fn label(&self) -> String {
-        if self.count > 1 {
-            format!("{} × {}", self.count, self.first.text)
-        } else {
-            self.first.text.clone()
-        }
     }
 }
 
@@ -660,7 +243,7 @@ pub fn mark_emphasis(item: &FailureItem, focus: Option<(f64, f64)>) -> f32 {
 }
 
 /// Un aviso con título, resumen y los sitios del patrón. Devuelve lo que pidió el usuario.
-fn notice_ui(
+pub(crate) fn notice_ui(
     ui: &mut egui::Ui,
     title: &str,
     tone: Tone,
@@ -668,10 +251,13 @@ fn notice_ui(
     items: &[FailureItem],
     view_button: bool,
 ) -> Option<PanelAction> {
-    ui.colored_label(tone_color(tone), egui::RichText::new(title).strong());
+    ui.colored_label(
+        tone_color(tone, &crate::theme::of(ui.ctx())),
+        egui::RichText::new(title).strong(),
+    );
     // La frase llana se ve; el detalle técnico (si lo hay) solo al pasar el ratón.
     let (plain, detail) = crate::final_figure::split_detail(summary);
-    let label = ui.label(plain);
+    let label = ui.label(without_title(plain, title));
     if let Some(detail) = detail {
         label.on_hover_text(detail);
     }
@@ -680,9 +266,18 @@ fn notice_ui(
     for group in groups.iter().take(MAX_LISTED) {
         let item = group.first();
         ui.horizontal_wrapped(|ui| {
-            ui.label(format!("• {}", group.label())).on_hover_text(&item.detail);
+            ui.label(&item.text).on_hover_text(&item.detail);
+            if group.count > 1 {
+                ui.weak(format!("{} sitios", group.count));
+            }
             if let Some(p) = item.focus_point() {
-                if ui.small_button("Ver").on_hover_text("lleva al patrón, a este sitio").clicked()
+                // Con un solo sitio ya está el botón de abajo.
+                let only = view_button && groups.len() == 1;
+                if !only
+                    && ui
+                        .small_button("Ver")
+                        .on_hover_text("lleva al patrón, a este sitio")
+                        .clicked()
                 {
                     action = Some(PanelAction::ViewInPattern(Some(p)));
                 }
@@ -705,6 +300,14 @@ fn notice_ui(
         action = Some(PanelAction::ViewInPattern(first));
     }
     action
+}
+
+/// El resumen sin repetir el título que ya lleva encima.
+fn without_title(summary: &str, title: &str) -> String {
+    let rest = summary.strip_prefix(title).and_then(|r| r.strip_prefix(": "));
+    let Some(rest) = rest else { return summary.to_string() };
+    let mut chars = rest.chars();
+    chars.next().map(|c| c.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }
 
 /// En el editor 2D: marca los sitios del problema mientras el patrón siga siendo el del aviso.
@@ -801,17 +404,6 @@ pub fn figure_focus_on_enter(
 mod tests {
     use super::*;
 
-    /// Las notas de los modos de capas describen lo que se ve: los colores entran pliegue a
-    /// pliegue (cambio `capas-por-pliegue`), no hacia la cuenta final ni desde el principio.
-    #[test]
-    fn las_notas_de_capas_dicen_que_el_color_entra_pliegue_a_pliegue() {
-        for note in [DENSITY_NOTE, LAYER_COLOR_NOTE] {
-            assert!(!note.to_lowercase().contains("aproximaci"), "{note}");
-            assert!(!note.contains("que tendrá al final"), "{note}");
-            assert!(note.contains("pliegue completado"), "{note}");
-        }
-    }
-
     /// GARANTIZA el aviso de coste: solo cuando se descartó el afinado por caro Y no
     /// gobierna la pista (con la pista al mando no hay plegado sin afinar que
     /// avisar), y en español llano, sin jerga del motor.
@@ -878,7 +470,7 @@ mod tests {
         };
         let sin = pintado(true);
         assert!(sin.iter().any(|x| x == NEEDS_ASSIGNMENT_TITLE), "{sin:?}");
-        assert!(sin.iter().any(|x| x.contains("sección «Montes y valles»")), "{sin:?}");
+        assert!(sin.iter().any(|x| x.contains("«Montes y valles», en la barra")), "{sin:?}");
         assert!(
             !sin.iter().any(|x| x.contains("mal la asignación") || x.contains("no cuadran")),
             "ningun error de asignacion: {sin:?}"
@@ -966,6 +558,15 @@ mod tests {
         assert_eq!(world.resource::<EditorFocusRes>().0, Some((0.25, 0.75)));
         assert!(world.resource::<EditorViewRes>().0.is_some(), "la vista se centra");
         assert!(world.resource::<FinalFigureRes>().focus_on_enter.is_none(), "consumido");
+    }
+
+    /// GARANTIZA: el resumen no repite el título; si no lo lleva, queda igual.
+    #[test]
+    fn the_summary_does_not_repeat_the_title() {
+        let title = "El patrón tiene un error";
+        let shown = without_title("El patrón tiene un error: hay un hueco.", title);
+        assert_eq!(shown, "Hay un hueco.");
+        assert_eq!(without_title("Otra cosa.", title), "Otra cosa.");
     }
 
     /// GARANTIZA: cada aviso tiene su título y su tono: el error del dibujo no se confunde con el
@@ -1144,9 +745,8 @@ mod tests {
         let groups = group_items(&items);
         assert_eq!(groups.len(), 2, "dos textos distintos, dos entradas");
         assert_eq!(groups[0].count, 529);
-        assert_eq!(groups[0].label(), "529 × vértice sin giro");
         assert_eq!(groups[0].first().focus_point(), Some((0.0, 0.5)), "el primero de su texto");
-        assert_eq!((groups[1].count, groups[1].label()), (1, "otro fallo".to_string()));
+        assert_eq!((groups[1].count, groups[1].first().text.as_str()), (1, "otro fallo"));
         assert!(group_items(&[]).is_empty());
     }
 

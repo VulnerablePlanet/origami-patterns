@@ -245,7 +245,7 @@ impl<V: Vfs, C: Clock, I: IdSource> DirStore<V, C, I> {
                 return Ok(MigrationOutcome::Damaged(why));
             }
         };
-        if file.document.is_empty() {
+        if file.document.is_blank() {
             return Ok(MigrationOutcome::Empty);
         }
 

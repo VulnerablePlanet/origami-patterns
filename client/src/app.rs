@@ -6,7 +6,7 @@
 //! en esos módulos; este archivo solo enchufa el ECS.
 
 use bevy::asset::RenderAssetUsages;
-use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
+use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::window::{CursorIcon, PrimaryWindow, SystemCursorIcon};
@@ -23,10 +23,12 @@ use crate::file_io;
 use crate::fold_animation::FoldAnimation;
 use crate::fold_fraction;
 use crate::fold_model::{self, FoldModel, FoldSnapshot, MeshBuffers};
+use crate::fold_view::FoldToolsRes;
 use crate::generators_ui;
 use crate::gizmo_arc::{self, HingeArc};
 use crate::history::{History, DEFAULT_CAPACITY};
 use crate::input_map::{self, CameraDragAction, InputPreset, PointerState};
+use crate::paper_grab::{write_paper, Grab, PaperShape};
 use crate::physics_pacing;
 use crate::picking::{self, PickRadii, PickRay, PickScene, PickTarget};
 use crate::presets;
@@ -50,8 +52,6 @@ use engine::projection::ProjectionConfig;
 #[allow(unused_imports)]
 use bevy::gizmos_render::GizmoRenderPlugin as _GizmoRenderIsLinked;
 
-/// Sensibilidad de la órbita en radianes por píxel.
-const ORBIT_SENSITIVITY: f32 = 0.005;
 /// Velocidad del zoom exponencial por "línea" de rueda.
 const ZOOM_SPEED: f32 = 0.15;
 /// Píxeles de rueda que equivalen a una línea (trackpads reportan píxeles).
@@ -152,6 +152,24 @@ pub struct LeftDragRes {
     pub claimed_by_gesture: bool,
 }
 
+/// Lo que ha avanzado el CURSOR en este fotograma, en píxeles de la ventana.
+///
+/// No es `AccumulatedMouseMotion`: ese trae las cuentas crudas del ratón, sin la velocidad ni la
+/// escala de Windows, y con él el papel no iba al paso del cursor.
+#[derive(Resource, Default)]
+pub struct CursorStepRes {
+    pub delta: Vec2,
+    last: Option<Vec2>,
+}
+
+/// El papel que se tiene cogido con el ratón en la vista 3D.
+#[derive(Resource, Default)]
+pub struct PaperGrabRes {
+    grab: Option<Grab>,
+    /// La pulsación empezó sobre la interfaz: es suya hasta que se suelte.
+    from_ui: bool,
+}
+
 /// Handle de la malla del papel, para reescribir sus atributos al cambiar de frame.
 #[derive(Resource)]
 pub struct PaperMesh(pub Handle<Mesh>);
@@ -167,6 +185,9 @@ pub struct PhysicsView {
     /// Las hojas de cada pliegue de `cp` en la malla de la sesión y el levantado de sus líneas
     /// (se construye una vez, en [`PhysicsView::new`]).
     pub pattern_lines: crate::pattern_lines::PatternLines,
+    /// Sombreado liso dentro de cada cara (ver [`fold_model::smooth_groups`]): la malla del papel
+    /// tiene aristas que no son pliegues, y con sombreado plano se veían como pliegues fantasma.
+    pub smooth: fold_model::SmoothGroups,
     /// ¿Ya se miró si la figura llega a plegarse? La medida solo existe con el
     /// recorrido TERMINADO, que tarda unos frames, así que no se puede resolver
     /// al construir la sesión — se resuelve una vez, cuando está listo.
@@ -203,7 +224,7 @@ pub struct PhysicsView {
 }
 
 impl PhysicsView {
-    /// ¿Se descartó el afinado por caro? Es lo que el panel «Plegado» avisa.
+    /// ¿Se descartó el afinado por caro? Es lo que la vista 3D avisa.
     pub fn refinement_skipped_for_cost(&self) -> bool {
         self.refine_decision == Some(crate::refinement_policy::Decision::SkipCost)
     }
@@ -215,8 +236,16 @@ impl PhysicsView {
         // Una sesión que nace con el recorrido ya completo adoptó el del solver rígido (la de
         // física lo va calculando a trozos): F5 puede reutilizarlo en vez de preguntar otra vez.
         let rigid_adopted = session.trajectory_is_ready();
+        let folds: Vec<(usize, usize)> = session
+            .hinges
+            .iter()
+            .filter(|h| h.kind == engine::physics::HingeKind::Fold)
+            .map(|h| (h.i, h.j))
+            .collect();
+        let smooth = fold_model::smooth_groups(&session.mesh.triangles, &folds);
         Self {
             rigid_adopted,
+            smooth,
             session,
             cp,
             pattern_lines,
@@ -451,6 +480,8 @@ impl Plugin for ClientPlugin {
             .add_plugins(crate::app_screen::AppScreenPlugin)
             // La sesión del proyecto abierto: autoguardado por proyecto, volver, cierre.
             .add_plugins(crate::project_session::ProjectSessionPlugin)
+            // Preferencias, tema y ventana de ajustes, en las dos pantallas.
+            .add_plugins(crate::settings::SettingsPlugin)
             // La pantalla de proyectos: lista, nuevo, abrir, reanudar.
             .add_plugins(crate::projects_ui::ProjectsPlugin)
             .init_resource::<SelectionRes>()
@@ -467,13 +498,19 @@ impl Plugin for ClientPlugin {
             .init_resource::<crate::import_alert::ImportAlertRes>()
             .init_resource::<ui::HelpOverlayRes>()
             .init_resource::<ui::UiHoverRes>()
+            .init_resource::<ui::ModalOpenRes>()
+            .init_resource::<editor_panels::EditorMenusRes>()
+            .init_resource::<FoldToolsRes>()
             .init_resource::<ui::UiFreeAreaRes>()
             .init_resource::<LeftDragRes>()
+            .init_resource::<CursorStepRes>()
+            .init_resource::<PaperGrabRes>()
             .init_resource::<EditorModeRes>()
             .init_resource::<editor_ui::EditorDocumentRes>()
             .init_resource::<editor_ui::EditorToolRes>()
             .init_resource::<editor_ui::EditorAxiomToolRes>()
-            .init_resource::<editor_ui::EditorTreeRes>()
+            .init_resource::<crate::tree_view::EditorTreeRes>()
+            .init_resource::<crate::tree_design::TreeDesignRes>()
             .init_resource::<editor_ui::EditorStageRes>()
             .init_resource::<editor_ui::EditorConstraintStateRes>()
             .init_resource::<editor_ui::EditorGridViewRes>()
@@ -546,13 +583,14 @@ impl Plugin for ClientPlugin {
                 (
                     ui::workspace_ui,
                     editor_panels::editor_panels,
+                    crate::tree_view::tree_view_ui,
                     file_io::file_windows,
                     file_io::poll_picked_file,
                     // El diálogo de alerta va ANTES de publicar el hover: su fondo
                     // modal cubre la ventana y el lienzo no debe recibir el clic.
                     crate::import_alert::import_alert_ui,
-                    // Panel «Plegado» (vista 3D): antes del hover, que va al final.
-                    crate::final_figure_ui::fold_panel,
+                    // Barra y ventanitas de la vista 3D: antes del hover, que va al final.
+                    crate::fold_view::fold_view_ui,
                     ui::publish_hover,
                 )
                     .chain()
@@ -577,7 +615,7 @@ impl Plugin for ClientPlugin {
                         // `update_picking` decide si fue click). Si corriera
                         // despues, el reinicio de la pulsacion borraria la
                         // marca del gesto del mismo frame.
-                        accumulate_left_drag,
+                        (track_cursor, accumulate_left_drag).chain(),
                         // El editor conmuta ANTES de `view_toggle` para que la
                         // transición de vista que fuerza arranque este frame.
                         editor_ui::editor_toggle,
@@ -605,29 +643,42 @@ impl Plugin for ClientPlugin {
                         interaction_input,
                         // La vista y las GUÍAS van antes que las herramientas:
                         // el gesto de guía reclama el LMB (6.4).
-                        editor_ui::editor_view_input,
-                        editor_ui::editor_guide_input.run_if(crate::read_only::editor_writable),
-                        editor_ui::editor_draw_input.run_if(crate::read_only::editor_writable),
-                        editor_ui::editor_select_input.run_if(crate::read_only::editor_writable),
-                        editor_ui::editor_axiom_input.run_if(crate::read_only::editor_writable),
+                        // Solo en la pestaña del patrón: en la del árbol el ratón
+                        // y el teclado son de `tree_view`.
+                        (
+                            editor_ui::editor_view_input,
+                            (
+                                editor_ui::editor_guide_input,
+                                editor_ui::editor_draw_input,
+                                editor_ui::editor_select_input,
+                                editor_ui::editor_axiom_input,
+                            )
+                                .chain()
+                                .run_if(crate::read_only::editor_writable),
+                        )
+                            .chain()
+                            .run_if(crate::tree_view::in_pattern_stage),
                         // FASE ÁRBOL agrupada: el tuple llegaba a 21 sistemas y
                         // Bevy admite 20. Agrupar por SIGNIFICADO —lo que es del
                         // árbol, junto— en vez de partir por donde cayó el corte.
                         (
                             editor_ui::editor_stage_input,
-                            editor_ui::editor_tree_input.run_if(crate::read_only::editor_writable),
-                            editor_ui::editor_design_from_tree
+                            (
+                                crate::tree_design::start_tree_design,
+                                crate::tree_design::finish_tree_design,
+                            )
+                                .chain()
                                 .run_if(crate::read_only::editor_writable),
                         )
                             .chain(),
                         // Lanzar y recoger la construcción 3D, en ese orden.
                         (
                             editor_ui::editor_cancel_build,
-                            editor_ui::editor_build,
+                            editor_ui::editor_build.run_if(crate::tree_view::in_pattern_stage),
                             editor_ui::editor_build_finish,
                         )
                             .chain(),
-                        editor_ui::editor_fold_physics,
+                        editor_ui::editor_fold_physics.run_if(crate::tree_view::in_pattern_stage),
                         editor_ui::edit_current_pattern.run_if(crate::read_only::editor_writable),
                         // Arranca/detiene la simulación física del modelo 3D (8.7).
                         physics_mode_toggle,
@@ -688,7 +739,7 @@ impl Plugin for ClientPlugin {
                         // «Calcular montes y valles»: avanza a trozos y aplica (deshacible).
                         crate::mv_assign_ui::drive_mv_assign
                             .run_if(crate::read_only::editor_writable),
-                        editor_ui::draw_editor,
+                        editor_ui::draw_editor.run_if(crate::tree_view::in_pattern_stage),
                         ui::toggle_help,
                         // El cursor refleja el estado YA resuelto de este frame.
                         drag_cursor,
@@ -708,6 +759,17 @@ impl Plugin for ClientPlugin {
         app.add_systems(Update, file_io::projects_export_dialog.in_set(ScreenSet::Projects));
         // El «documento cargado» de la barra de estado caduca solo.
         app.add_systems(Update, file_io::expire_loaded_status);
+        #[cfg(not(target_arch = "wasm32"))]
+        app.init_resource::<crate::tree_picture::PictureLoader>().add_systems(
+            EguiPrimaryContextPass,
+            crate::tree_picture::picture_tasks
+                .after(crate::tree_view::tree_view_ui)
+                .in_set(ScreenSet::Editor),
+        );
+        app.add_systems(
+            Update,
+            crate::fold_view::fold_tools_input.before(camera_input).in_set(ScreenSet::Editor),
+        );
         // El diálogo de alerta de un import fallido, en las DOS pantallas: lo que la
         // lista (o un arrastre) no pudo importar pasa a él, y «Abrir igualmente como
         // .cp» lo adopta el editor.
@@ -841,7 +903,7 @@ fn setup(
 
     // Cámara orbital: el estado de verdad es OrbitState; el Transform se
     // sincroniza cada frame en `sync_camera_transform`.
-    let mut orbit = OrbitState { yaw: 0.6, ..OrbitState::default() };
+    let mut orbit = OrbitState::looking(0.6, -0.5);
     orbit.frame_points(&positions, FALLBACK_FOV, FALLBACK_ASPECT, 0.5);
     commands.spawn((
         Camera3d::default(),
@@ -918,7 +980,7 @@ fn view_toggle(
     } else {
         let (fov_y, aspect) = perspective_params(&camera);
         let layout = view_transition::flat_layout_positions(&model.0.cp);
-        let top = view_transition::top_down_orbit(&layout, saved_orbit.yaw, fov_y, aspect);
+        let top = view_transition::top_down_orbit(&layout, saved_orbit.yaw(), fov_y, aspect);
         orbit.0 = view_transition::blend_orbit(&saved_orbit, &top, transition.0.blend());
     }
 }
@@ -1355,6 +1417,18 @@ fn fold_animation_input(
     }
 }
 
+/// Mide lo que avanza el cursor. Con un botón pulsado sigue contando fuera de la ventana.
+fn track_cursor(mut moved: MessageReader<CursorMoved>, mut step: ResMut<CursorStepRes>) {
+    let mut delta = Vec2::ZERO;
+    for event in moved.read() {
+        delta += step.last.map_or(Vec2::ZERO, |last| event.position - last);
+        step.last = Some(event.position);
+    }
+    if step.delta != delta {
+        step.delta = delta;
+    }
+}
+
 /// Acumula el recorrido del puntero mientras el botón izquierdo está pulsado
 /// (5.8): es lo que decide si el gesto fue un CLICK (selecciona) o un ARRASTRE
 /// (giró la cámara).
@@ -1367,15 +1441,11 @@ fn fold_animation_input(
 /// Se reinicia al PULSAR y no al soltar: así el valor sobrevive intacto al frame
 /// del `just_released`, que es justo cuando `update_picking` lo lee para decidir
 /// si aquello fue un click.
-/// Usa `AccumulatedMouseMotion` (el MISMO recurso que lee `camera_input`) y no
-/// un `MessageReader<MouseMotion>`: el recurso se puede leer desde varios
-/// systems sin que ninguno consuma los mensajes del otro, y así el recorrido que
-/// se contabiliza aquí es EXACTAMENTE el que hizo girar la cámara allí. Con dos
-/// fuentes distintas podrían discrepar y el umbral decidiría sobre un movimiento
-/// que la cámara no vio.
+/// Usa el MISMO paso del cursor que `camera_input`: así el recorrido que decide si fue un click
+/// es exactamente el que movió la cámara.
 fn accumulate_left_drag(
     buttons: Res<ButtonInput<MouseButton>>,
-    motion: Res<AccumulatedMouseMotion>,
+    step: Res<CursorStepRes>,
     mut drag: ResMut<LeftDragRes>,
 ) {
     if buttons.just_pressed(MouseButton::Left) {
@@ -1383,7 +1453,7 @@ fn accumulate_left_drag(
         drag.claimed_by_gesture = false;
     }
     if buttons.pressed(MouseButton::Left) {
-        drag.travel += motion.delta.length();
+        drag.travel += step.delta.length();
     }
 }
 
@@ -1415,14 +1485,16 @@ fn drag_cursor(
     editor_tool: Res<crate::editor_ui::EditorToolRes>,
     editor_pan: Res<crate::editor_ui::EditorPanGestureRes>,
     ui_hover: Res<ui::UiHoverRes>,
+    (tools, held): (Res<FoldToolsRes>, Res<PaperGrabRes>),
     mut commands: Commands,
 ) {
     let (entity, current) = *window;
     let pointer = pointer_state(&buttons, &keys);
     let moving_camera = transition.0.is_settled_3d()
         && matches!(gesture.0, ActiveGesture::None)
-        && !matches!(input_map::drag_action(preset.0, pointer), CameraDragAction::None)
-        && drag.travel > input_map::CLICK_TRAVEL_THRESHOLD_PX;
+        && !matches!(input_map::viewer_drag(preset.0, pointer, tools.hand), CameraDragAction::None)
+        && !held.from_ui
+        && (!pointer.left || drag.travel > input_map::CLICK_TRAVEL_THRESHOLD_PX);
     // LA MANO DEL EDITOR 2D: con la herramienta Mano o con Espacio, el puntero
     // anuncia que el botón izquierdo mueve el papel. Abierta al pasar, cerrada
     // al arrastrar. Sobre la INTERFAZ, nunca: ver `input_map::canvas_cursor`.
@@ -1443,6 +1515,8 @@ fn drag_cursor(
             Some(input_map::CanvasCursor::Grab) => SystemCursorIcon::Grab,
             Some(input_map::CanvasCursor::Grabbing) => SystemCursorIcon::Grabbing,
         }
+    } else if tools.hand && transition.0.is_settled_3d() && !ui_hover.0 {
+        SystemCursorIcon::Grab
     } else {
         SystemCursorIcon::Default
     };
@@ -1478,6 +1552,7 @@ fn fold_scroll(
     scroll: Res<AccumulatedMouseScroll>,
     transition: Res<ViewTransitionRes>,
     gesture: Res<GestureRes>,
+    ui_hover: Res<ui::UiHoverRes>,
     mut residual: Local<f32>,
     mut anim: ResMut<FoldAnimationRes>,
     mut model: ResMut<FoldModelRes>,
@@ -1485,6 +1560,11 @@ fn fold_scroll(
     mut physics: ResMut<PhysicsSessionRes>,
     mut figure: ResMut<crate::final_figure::FinalFigureRes>,
 ) {
+    // La rueda sobre la interfaz desplaza la interfaz, no pliega el papel de detrás.
+    if ui_hover.0 {
+        *residual = 0.0;
+        return;
+    }
     // Con la PISTA al mando la rueda mueve la barra de forma continua (sin los saltos de frame
     // del modelo rígido) y, como siempre, pausa la reproducción. Ctrl+rueda sigue siendo zoom.
     if figure.drives {
@@ -1618,9 +1698,7 @@ fn sync_paper_mesh(
     let positions = display_positions(&model.0, &transition.0);
     let buffers = fold_model::build_mesh_buffers(&triangles, &positions);
     if let Some(mesh) = meshes.get_mut(&paper.0) {
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, buffers.positions);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, buffers.normals);
-        mesh.insert_indices(Indices::U32(buffers.indices));
+        write_paper(mesh, buffers.positions, buffers.normals, buffers.indices);
     }
 }
 
@@ -1899,13 +1977,21 @@ fn sync_physics_mesh(
         }
     }
     refresh_elastic_warning(view, &figure, &mut feedback.0);
-    let sess = &mut view.session;
-    let positions: Vec<Vec3> = sess.positions().iter().map(fold_model::engine_to_render).collect();
-    let buffers = fold_model::build_mesh_buffers(&sess.mesh.triangles, &positions);
+    let triangles = &view.session.mesh.triangles;
+    let positions: Vec<Vec3> =
+        view.session.positions().iter().map(fold_model::engine_to_render).collect();
+    let (mut corners, mut normals) = (Vec::new(), Vec::new());
+    fold_model::fill_smooth_shaded(
+        triangles,
+        &positions,
+        &view.smooth,
+        &mut Vec::new(),
+        &mut corners,
+        &mut normals,
+    );
     if let Some(mesh) = meshes.get_mut(&paper.0) {
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, buffers.positions);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, buffers.normals);
-        mesh.insert_indices(Indices::U32(buffers.indices));
+        let indices = (0..corners.len() as u32).collect();
+        write_paper(mesh, corners, normals, indices);
     }
 }
 
@@ -1998,6 +2084,7 @@ fn interaction_input(
     mut history: ResMut<HistoryRes>,
     mut drag: ResMut<LeftDragRes>,
     figure: Res<crate::final_figure::FinalFigureRes>,
+    tools: Res<FoldToolsRes>,
 ) {
     // Vista 2D o transición en curso: sin gestos (solo lectura del patrón).
     // Con la pista al mando el modelo rígido está oculto: nada que agarrar.
@@ -2028,6 +2115,7 @@ fn interaction_input(
     // la UI (panel/menú/ventana egui) es de la UI: no inicia gestos en la
     // escena que queda detrás (ver `ui::UiHoverRes`).
     if buttons.just_pressed(MouseButton::Left)
+        && !tools.hand
         && input_map::gesture_start_allowed(preset.0, pointer)
         && !ui_hover.0
     {
@@ -2192,7 +2280,7 @@ fn camera_input(
     preset: Res<PresetRes>,
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
-    motion: Res<AccumulatedMouseMotion>,
+    step: Res<CursorStepRes>,
     scroll: Res<AccumulatedMouseScroll>,
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform, &Projection)>,
@@ -2202,41 +2290,69 @@ fn camera_input(
     gesture: Res<GestureRes>,
     transition: Res<ViewTransitionRes>,
     ui_hover: Res<ui::UiHoverRes>,
+    (paper, meshes): (Res<PaperMesh>, Res<Assets<Mesh>>),
+    mut held: ResMut<PaperGrabRes>,
+    mut tools: ResMut<FoldToolsRes>,
 ) {
+    // De quién es la pulsación se decide al pulsar y vale hasta soltar: un arrastre que empieza en
+    // el papel no se corta al pasar sobre un panel, ni uno que empieza en un panel gira el papel.
+    const BUTTONS: [MouseButton; 3] = [MouseButton::Left, MouseButton::Middle, MouseButton::Right];
+    if buttons.any_just_pressed(BUTTONS) {
+        *held = PaperGrabRes { grab: None, from_ui: ui_hover.0 };
+    } else if !buttons.any_pressed(BUTTONS) && (held.grab.is_some() || held.from_ui) {
+        *held = PaperGrabRes::default();
+    }
     // Fuera de la vista 3D asentada la cámara la conduce `view_toggle`
     // (cenital fija en 2D, interpolada durante la transición).
     if !transition.0.is_settled_3d() {
         return;
     }
-    // El ratón sobre la INTERFAZ es de la interfaz, no de la cámara. Sin esto,
-    // arrastrar el slider de plegado orbitaba el papel A LA VEZ que movía el
-    // mando: el síntoma era «muevo el indicador y el papel rueda», y la rotación
-    // no venía de la física —el centro de masa no se mueve— sino de aquí.
-    //
-    // `UiHoverRes` existe justamente para esto y lo respetan todos los systems
-    // de interacción del editor 2D; este se lo había saltado. `wants_pointer_input`
-    // cubre además el arrastre que EMPIEZA sobre el slider y sale de su área,
-    // que es el gesto natural al mover el mando de lado a lado.
-    if ui_hover.0 {
-        return;
-    }
     let (camera, camera_transform, projection) = *camera;
     let (fov_y, aspect) = perspective_params(projection);
     let pointer = pointer_state(&buttons, &keys);
+    // El papel que SE VE, sea quien sea quien lo mueva: modelo rígido, física o pista.
+    let shape = || meshes.get(&paper.0).map(PaperShape::of_mesh).unwrap_or_default();
+    let ray = || cursor_pick_ray(camera, camera_transform, &window);
 
     // Arrastres según el preset activo (suspendidos durante un gesto de
     // interacción: mover la cámara bajo un arrastre del gizmo lo rompería).
-    if motion.delta != Vec2::ZERO && matches!(gesture.0, ActiveGesture::None) {
-        match input_map::drag_action(preset.0, pointer) {
-            CameraDragAction::Orbit => orbit.0.orbit(motion.delta, ORBIT_SENSITIVITY),
-            CameraDragAction::Pan => orbit.0.pan(motion.delta, window.height(), fov_y),
+    let action = input_map::viewer_drag(preset.0, pointer, tools.hand);
+    if action != CameraDragAction::None
+        && !held.from_ui
+        && step.delta != Vec2::ZERO
+        && matches!(gesture.0, ActiveGesture::None)
+    {
+        let center = orbit.0.target;
+        let grab = *held.grab.get_or_insert_with(|| {
+            Grab::new(&shape(), ray().as_ref()).unwrap_or(Grab {
+                center,
+                radius: 1.0,
+                point: center,
+            })
+        });
+        match action {
+            CameraDragAction::Orbit => {
+                let px = orbit.0.world_per_px(grab.center, window.height(), fov_y);
+                orbit.0.turn(step.delta, grab.center, grab.radians_per_px(px));
+            }
+            CameraDragAction::Pan => {
+                orbit.0.pan(step.delta, grab.point, window.height(), fov_y);
+            }
             CameraDragAction::ZoomDrag => {
-                // Zoom por arrastre vertical (Maya): ancla en el target.
-                let anchor = orbit.0.target;
-                orbit.0.zoom_about(anchor, -motion.delta.y * 0.02, ZOOM_SPEED);
+                // Zoom por arrastre vertical (Maya): ancla en el centro del papel.
+                orbit.0.zoom_about(grab.center, -step.delta.y * 0.02, ZOOM_SPEED);
             }
             CameraDragAction::None => {}
         }
+    }
+    // La rueda y las teclas, con el ratón sobre la interfaz, son de la interfaz; el botón de
+    // encuadrar de la barra se pulsa justo ahí.
+    let fit = tools.fit;
+    if fit {
+        tools.fit = false;
+    }
+    if ui_hover.0 && !fit {
+        return;
     }
 
     // Rueda: desde 4.3 la rueda "a secas" pliega (`fold_scroll`); aquí solo
@@ -2246,19 +2362,30 @@ fn camera_input(
     // el plano perpendicular a la vista que pasa por el target. La decisión
     // rueda→acción tiene UNA definición (`input_map::scroll_action`).
     if let input_map::ScrollAction::Zoom(lines) =
-        input_map::scroll_action(preset.0, pointer, scroll_lines(&scroll))
+        input_map::scroll_action(preset.0, pointer, if fit { 0.0 } else { scroll_lines(&scroll) })
     {
-        let anchor = cursor_pick_ray(camera, camera_transform, &window)
-            .and_then(|ray| surface_hit(&ray, &model.0))
+        let anchor = ray()
+            .and_then(|ray| shape().hit(&ray))
             .unwrap_or_else(|| plane_anchor(&orbit.0, camera, camera_transform, &window));
         orbit.0.zoom_about(anchor, lines, ZOOM_SPEED);
     }
 
     // F: encuadra la selección si existe; si no, el modelo completo.
-    if keys.just_pressed(KeyCode::KeyF) {
+    if fit || keys.just_pressed(KeyCode::KeyF) {
         let positions = model.0.current_positions();
         let selected: Vec<Vec3> = selection_points(&selection.0, &model.0.cp, &positions);
-        let points = if selected.is_empty() { positions } else { selected };
+        // Sin selección se encuadra el papel entero, y de paso se endereza la vista.
+        let points = if selected.is_empty() {
+            orbit.0.level();
+            let visible = shape().points();
+            if visible.is_empty() {
+                positions
+            } else {
+                visible
+            }
+        } else {
+            selected
+        };
         orbit.0.frame_points(&points, fov_y, aspect, 0.5);
     }
 }
@@ -2282,19 +2409,6 @@ fn cursor_pick_ray(
     window: &Window,
 ) -> Option<PickRay> {
     pick_ray_at(camera, camera_transform, window.cursor_position()?)
-}
-
-/// Impacto más cercano del rayo contra la malla del papel, si existe.
-fn surface_hit(ray: &PickRay, model: &FoldModel) -> Option<Vec3> {
-    let positions = model.current_positions();
-    fold_model::triangulate_fan(&model.cp)
-        .iter()
-        .filter_map(|tri| {
-            picking::moller_trumbore(ray, positions[tri[0]], positions[tri[1]], positions[tri[2]])
-        })
-        .map(|hit| hit.t)
-        .min_by(f32::total_cmp)
-        .map(|t| ray.origin + ray.dir * t)
 }
 
 /// Puntos de mundo de la selección actual (vértices + extremos de creases).
@@ -2596,7 +2710,7 @@ fn draw_overlay(
     // engine; esto solo lo visualiza). Contorno + diagonales al centroide,
     // distinguible desde cualquier ángulo.
     // Es rojo de colisión: por defecto NO se pinta (decisión: ningún rojo de traspaso o contacto
-    // salvo la marca de diagnóstico «Marcar traspaso», desactivada de serie).
+    // salvo la marca de diagnóstico «Resaltar los cruces», desactivada de serie).
     let highlighted = highlight.0.highlighted().filter(|_| figure.mark_penetration);
     if let Some((face_a, face_b)) = highlighted {
         let red = Color::srgb(1.0, 0.1, 0.1);
@@ -3119,6 +3233,7 @@ mod track_routing_tests {
         world.init_resource::<PhysicsSessionRes>();
         world.insert_resource(Time::<()>::default());
         world.insert_resource(AccumulatedMouseScroll::default());
+        world.init_resource::<ui::UiHoverRes>();
         let mut figure = FinalFigureRes::default();
         figure.drives = drives;
         figure.bar = bar;
@@ -3187,6 +3302,22 @@ mod track_routing_tests {
         let before = bar(&w);
         w.run_system_once(fold_scroll).unwrap();
         assert_eq!(bar(&w), before, "Ctrl+rueda es zoom");
+    }
+
+    /// GARANTIZA: con el ratón sobre la interfaz (los ajustes, un panel) la rueda no pliega el
+    /// papel de detrás, ni con la pista ni con el modelo rígido.
+    #[test]
+    fn the_wheel_over_the_interface_does_not_fold_the_paper() {
+        for drives in [true, false] {
+            let mut w = world(drives, 0.2);
+            w.resource_mut::<ui::UiHoverRes>().0 = true;
+            w.insert_resource(AccumulatedMouseScroll {
+                unit: MouseScrollUnit::Line,
+                delta: Vec2::new(0.0, 5.0),
+            });
+            w.run_system_once(fold_scroll).unwrap();
+            assert_eq!((bar(&w), rigid_fraction(&w)), (0.2, 0.0), "drives = {drives}");
+        }
     }
 
     /// GARANTIZA: con la pista al mando el plegado rígido NO escribe la malla del papel (la
@@ -3330,6 +3461,42 @@ mod refinement_gate_tests {
         panic!("el recorrido no termina");
     }
 
+    /// GARANTIZA: en la vista previa de la física, los dos triángulos de una arista que NO es
+    /// pliegue comparten normal en sus nodos (no se ve un pliegue fantasma), y en un pliegue de
+    /// verdad la arista sigue dura.
+    #[test]
+    fn the_physics_preview_only_shows_real_folds() {
+        use engine::physics::HingeKind;
+        let mut w = world();
+        until_trajectory(&mut w);
+        let paper = w
+            .resource_mut::<Assets<Mesh>>()
+            .add(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default()));
+        w.insert_resource(PaperMesh(paper.clone()));
+        w.resource_mut::<PhysicsSessionRes>().0.as_mut().unwrap().session.set_fold_progress(0.5);
+        w.run_system_once(sync_physics_mesh).unwrap();
+        let mesh = w.resource::<Assets<Mesh>>().get(&paper).unwrap();
+        let normals = mesh.attribute(Mesh::ATTRIBUTE_NORMAL).unwrap().as_float3().unwrap();
+        let session = &view(&w).session;
+        let corner = |t: usize, node: usize| {
+            let k = session.mesh.triangles[t].iter().position(|v| *v == node).unwrap();
+            Vec3::from(normals[3 * t + k])
+        };
+        let widest = |kind: HingeKind| {
+            let mut widest = 0.0_f32;
+            for h in session.hinges.iter().filter(|h| h.kind == kind) {
+                let sides: Vec<usize> = (0..session.mesh.triangles.len())
+                    .filter(|t| [h.i, h.j].iter().all(|v| session.mesh.triangles[*t].contains(v)))
+                    .collect();
+                let apart = corner(sides[0], h.i).angle_between(corner(sides[1], h.i));
+                widest = widest.max(apart.to_degrees());
+            }
+            widest
+        };
+        assert!(widest(HingeKind::Bending) < 0.1, "{}", widest(HingeKind::Bending));
+        assert!(widest(HingeKind::Fold) > 10.0, "{}", widest(HingeKind::Fold));
+    }
+
     fn complete_track() -> TrackState {
         let t = FoldTrack {
             status: TrackStatus::Complete,
@@ -3446,5 +3613,115 @@ mod refinement_gate_tests {
         assert!(!view(&w).session.is_refining(), "otro documento: se libera");
         w.run_system_once(sync_physics_mesh).unwrap();
         assert!(!view(&w).session.is_refining(), "y no se reanuda");
+    }
+}
+
+#[cfg(test)]
+mod paper_drag_tests {
+    use super::*;
+    use bevy::asset::RenderAssetUsages;
+    use bevy::ecs::system::RunSystemOnce;
+
+    /// Un papel plegado lejos de donde mira la cámara, y el botón izquierdo recién pulsado.
+    fn world(over_ui: bool) -> World {
+        let mut w = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let corners = [[2.0, 0.0, 2.0], [3.0, 0.0, 2.0], [2.0, 1.0, 3.0]];
+        let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, corners.to_vec());
+        w.insert_resource(PaperMesh(meshes.add(mesh)));
+        w.insert_resource(meshes);
+        let model = FoldModel::from_json(crate::fold_model::MIURA_3X3_JSON).unwrap();
+        w.insert_resource(FoldModelRes(model));
+        w.insert_resource(PresetRes(InputPreset::Blender));
+        w.insert_resource(OrbitRes(OrbitState::default()));
+        w.insert_resource(ui::UiHoverRes(over_ui));
+        w.init_resource::<ButtonInput<KeyCode>>();
+        w.init_resource::<AccumulatedMouseScroll>();
+        w.init_resource::<SelectionRes>();
+        w.init_resource::<GestureRes>();
+        w.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
+        w.init_resource::<CursorStepRes>();
+        w.init_resource::<PaperGrabRes>();
+        w.init_resource::<FoldToolsRes>();
+        let mut buttons = ButtonInput::<MouseButton>::default();
+        buttons.press(MouseButton::Left);
+        w.insert_resource(buttons);
+        w.spawn((Window::default(), PrimaryWindow));
+        w.spawn((Camera::default(), GlobalTransform::default(), Projection::default()));
+        w
+    }
+
+    fn drag(w: &mut World, delta: Vec2) -> OrbitState {
+        w.resource_mut::<CursorStepRes>().delta = delta;
+        w.run_system_once(camera_input).unwrap();
+        w.resource_mut::<ButtonInput<MouseButton>>().clear();
+        w.resource::<OrbitRes>().0
+    }
+
+    /// GARANTIZA: al arrastrar gira el papel que SE VE, sobre su propio centro, y no el punto al
+    /// que miraba la cámara (el centro de la caja del papel al cargarlo).
+    #[test]
+    fn dragging_turns_the_visible_paper_on_itself() {
+        let mut w = world(false);
+        let center = Vec3::new(7.0, 1.0, 7.0) / 3.0;
+        let in_view = |o: OrbitState| o.view_matrix().transform_point3(center);
+        let before = w.resource::<OrbitRes>().0;
+        let after = drag(&mut w, Vec2::new(90.0, 40.0));
+        assert!(after.rotation().angle_between(before.rotation()) > 0.05, "gira");
+        assert!(in_view(after).distance(in_view(before)) < 1e-3, "sin moverse del sitio");
+    }
+
+    /// GARANTIZA: con la mano el papel se mueve con el ratón, sin girar; y «Encuadrar», que se
+    /// pulsa con el ratón sobre la barra, lo trae de vuelta.
+    #[test]
+    fn the_hand_moves_the_paper_and_fit_brings_it_back() {
+        let mut w = world(false);
+        w.resource_mut::<FoldToolsRes>().hand = true;
+        let before = w.resource::<OrbitRes>().0;
+        let after = drag(&mut w, Vec2::new(90.0, 40.0));
+        assert!(after.rotation().angle_between(before.rotation()) < 1e-6, "no gira");
+        assert!(after.target.distance(before.target) > 0.01, "se mueve");
+
+        w.insert_resource(ui::UiHoverRes(true));
+        w.resource_mut::<FoldToolsRes>().fit = true;
+        let framed = drag(&mut w, Vec2::ZERO);
+        assert!(framed.target.distance(Vec3::new(2.5, 0.5, 2.5)) < 1e-3, "{:?}", framed.target);
+        assert!(!w.resource::<FoldToolsRes>().fit, "se atiende una vez");
+    }
+
+    /// GARANTIZA: un arrastre es de quien lo empezó. El del papel sigue al pasar sobre un panel, y
+    /// el que empieza en un panel no gira el papel aunque salga de él.
+    #[test]
+    fn a_drag_belongs_to_whoever_started_it() {
+        let mut w = world(false);
+        let first = drag(&mut w, Vec2::new(10.0, 0.0));
+        w.resource_mut::<ui::UiHoverRes>().0 = true;
+        assert_ne!(drag(&mut w, Vec2::new(10.0, 0.0)), first, "sigue girando sobre el panel");
+
+        let mut w = world(true);
+        let first = drag(&mut w, Vec2::new(10.0, 0.0));
+        w.resource_mut::<ui::UiHoverRes>().0 = false;
+        assert_eq!(drag(&mut w, Vec2::new(10.0, 0.0)), first, "es del panel hasta soltar");
+    }
+
+    /// GARANTIZA: se cuentan los píxeles que recorre el cursor, y el primer aviso no da un salto.
+    #[test]
+    fn the_step_is_what_the_cursor_moved() {
+        let mut app = App::new();
+        app.add_message::<CursorMoved>().init_resource::<CursorStepRes>();
+        app.add_systems(Update, track_cursor);
+        let window = app.world_mut().spawn_empty().id();
+        let mut go = |points: &[(f32, f32)]| {
+            for &(x, y) in points {
+                let position = Vec2::new(x, y);
+                app.world_mut().write_message(CursorMoved { window, position, delta: None });
+            }
+            app.update();
+            app.world().resource::<CursorStepRes>().delta
+        };
+        assert_eq!(go(&[(500.0, 300.0)]), Vec2::ZERO);
+        assert_eq!(go(&[(505.0, 300.0), (512.0, 296.0)]), Vec2::new(12.0, -4.0));
+        assert_eq!(go(&[]), Vec2::ZERO, "quieto no arrastra lo anterior");
     }
 }

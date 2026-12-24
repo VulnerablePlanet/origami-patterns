@@ -23,6 +23,7 @@ pub mod flat_layers;
 pub mod flat_milestones;
 pub mod fold_state;
 pub mod fold_track;
+pub mod grid_design;
 pub mod kawasaki;
 pub mod layer_order;
 pub mod maekawa;

@@ -1,0 +1,179 @@
+use agent_tools::compute;
+use editor_core::document::EditorDocument;
+use engine::planar::SegmentAssignment::Mountain;
+use engine::tree::{Tree, TreeEdge, NodeId};
+use std::sync::{Arc, Mutex, atomic::{AtomicUsize, Ordering}};
+use std::time::Instant;
+
+#[derive(Clone)]
+struct T { name: String, n: usize, e: Vec<(usize, usize, i64)> }
+struct Rng(u64);
+impl Rng { fn n(&mut self, k: usize) -> usize { self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17; (self.0 >> 11) as usize % k } }
+
+fn dists(t: &T) -> Vec<Vec<i64>> {
+    let mut d = vec![vec![1i64 << 40; t.n]; t.n];
+    for i in 0..t.n { d[i][i] = 0; }
+    for &(a, b, l) in &t.e { d[a][b] = l; d[b][a] = l; }
+    for k in 0..t.n { for i in 0..t.n { for j in 0..t.n { d[i][j] = d[i][j].min(d[i][k] + d[k][j]); } } }
+    d
+}
+fn leaves(t: &T) -> Vec<usize> {
+    let mut g = vec![0; t.n]; for &(a, b, _) in &t.e { g[a] += 1; g[b] += 1; }
+    (0..t.n).filter(|&i| g[i] == 1).collect()
+}
+/// Puntas en rejilla con separacion L-infinito >= distancia en el arbol. Devuelve (N, posiciones).
+fn pack(t: &T, tries: usize, seed: u64) -> (i64, Vec<(i64, i64)>) {
+    let d = dists(t); let lv = leaves(t); let k = lv.len();
+    let mut r = Rng(seed.wrapping_mul(0x9E3779B97F4A7C15) | 1);
+    let diam = lv.iter().flat_map(|&a| lv.iter().map(move |&b| (a, b))).map(|(a, b)| d[a][b]).max().unwrap();
+    for n in diam.. {
+        for _ in 0..tries {
+            let mut ord: Vec<usize> = (0..k).collect();
+            for i in (1..k).rev() { ord.swap(i, r.n(i + 1)); }
+            let mut pos = vec![(-1i64, -1i64); k]; let mut ok = true;
+            for (m, &i) in ord.iter().enumerate() {
+                let mut best: Vec<(i64, i64)> = vec![]; let mut bs = i64::MIN;
+                for x in 0..=n { for y in 0..=n {
+                    if ord[..m].iter().any(|&j| { let (u, v) = pos[j]; (x - u).abs().max((y - v).abs()) < d[lv[i]][lv[j]] }) { continue; }
+                    let edge = (x == 0 || x == n) as i64 + (y == 0 || y == n) as i64;
+                    let tight = ord[..m].iter().filter(|&&j| { let (u, v) = pos[j]; (x - u).abs().max((y - v).abs()) == d[lv[i]][lv[j]] }).count() as i64;
+                    let s = 2 * edge + tight;
+                    if s > bs { bs = s; best.clear(); } if s == bs { best.push((x, y)); }
+                } }
+                if best.is_empty() { ok = false; break; }
+                pos[i] = best[r.n(best.len())];
+            }
+            if ok { return (n, pos); }
+        }
+    }
+    unreachable!()
+}
+/// El plegado de TODO el papel: g(p) = max_i (d_i - |p-a_i|inf) y elevacion en zigzag.
+fn pattern(t: &T, root: usize, n: i64, pos: &[(i64, i64)], f: i64) -> (EditorDocument, usize) {
+    let d = dists(t); let lv = leaves(t); let m = (n * f) as usize;
+    // afin por triangulo: (eje del gradiente, signo, termino)
+    type A = (u8, i64, i64, i64);
+    let map = |x3: i64, y3: i64, cx: i64, cy: i64| -> A { // x3,y3 = 3*centroide
+        let mut b = (i64::MIN, 0u8, 0i64, 0i64);
+        for (i, &(ax, ay)) in pos.iter().enumerate() {
+            let (dx, dy) = (x3 - 3 * f * ax, y3 - 3 * f * ay); let di = 3 * f * d[root][lv[i]];
+            let v = di - dx.abs().max(dy.abs());
+            if v > b.0 { b = if dx.abs() > dy.abs() { (v, 0, -dx.signum(), v + dx.signum() * x3) } else { (v, 1, -dy.signum(), v + dy.signum() * y3) }; }
+        }
+        // sentido del zigzag de la coordenada perpendicular
+        (b.1, b.2, b.3, if b.1 == 0 { cy % 2 } else { cx % 2 })
+    };
+    let val = |a: &A, x: i64, y: i64| -> (i64, i64) {
+        let tri = |c: i64, odd: i64| { let base = c - if odd == 1 { 0 } else { 0 }; let _ = base; odd };
+        let _ = tri; let (al, pe) = if a.0 == 0 { (x, y) } else { (y, x) };
+        // continuacion AFIN del tramo del zigzag en que esta la celda
+        let q = a.3; (a.2 + 3 * a.1 * al, if q == 0 { pe } else { -pe })
+    };
+    // par: elevacion = pe - c0 en celdas pares, c0+1-pe en impares: comparar con constantes
+    let full = |a: &A, cx: i64, cy: i64, x: i64, y: i64| -> (i64, i64) {
+        let (g, e) = val(a, x, y); let c = if a.0 == 0 { cy } else { cx }; (g, if a.3 == 0 { e - c } else { e + c + 1 })
+    };
+    let mi = m as i64;
+    let tris: Vec<[A; 2]> = (0..mi * mi).map(|i| { let (cx, cy) = (i % mi, i / mi);
+        if (cx + cy) % 2 == 0 { [map(3 * cx + 2, 3 * cy + 1, cx, cy), map(3 * cx + 1, 3 * cy + 2, cx, cy)] } // diag principal: [abajo-der, arriba-izq]
+        else { [map(3 * cx + 1, 3 * cy + 1, cx, cy), map(3 * cx + 2, 3 * cy + 2, cx, cy)] } }).collect(); // antidiagonal: [abajo-izq, arriba-der]
+    let at = |cx: i64, cy: i64| &tris[(cy * mi + cx) as usize];
+    let mut bad = 0usize;
+    // pliegue si las dos extensiones afines difieren en un punto fuera de la arista
+    let mut differ = |a: &A, ca: (i64, i64), b: &A, cb: (i64, i64), p: (i64, i64), q: (i64, i64), out: (i64, i64)| -> bool {
+        if full(a, ca.0, ca.1, p.0, p.1) != full(b, cb.0, cb.1, p.0, p.1) || full(a, ca.0, ca.1, q.0, q.1) != full(b, cb.0, cb.1, q.0, q.1) { bad += 1; }
+        full(a, ca.0, ca.1, out.0, out.1) != full(b, cb.0, cb.1, out.0, out.1)
+    };
+    let mut h = vec![vec![false; m]; m + 1]; let mut v = vec![vec![false; m]; m + 1]; let mut dg = vec![vec![false; m]; m];
+    for cy in 0..mi { for cx in 0..mi {
+        let t0 = at(cx, cy); let main = (cx + cy) % 2 == 0; let c = (cx, cy);
+        dg[cy as usize][cx as usize] = if main { differ(&t0[0], c, &t0[1], c, (cx, cy), (cx + 1, cy + 1), (cx + 1, cy)) } else { differ(&t0[0], c, &t0[1], c, (cx + 1, cy), (cx, cy + 1), (cx, cy)) };
+        if cx + 1 < mi { let t1 = at(cx + 1, cy); let r = if main { &t0[0] } else { &t0[1] }; let l = if !main { &t1[1] } else { &t1[0] };
+            v[(cx + 1) as usize][cy as usize] = differ(r, c, l, (cx + 1, cy), (cx + 1, cy), (cx + 1, cy + 1), (cx, cy)); }
+        if cy + 1 < mi { let t1 = at(cx, cy + 1); let u = &t0[1]; let b = &t1[0];
+            h[(cy + 1) as usize][cx as usize] = differ(u, c, b, (cx, cy + 1), (cx, cy + 1), (cx + 1, cy + 1), (cx, cy)); }
+    } }
+    // direcciones presentes en cada nodo: bit0 horizontal, 1 vertical, 2 diagonal /, 3 diagonal \\
+    let mut dirs = vec![vec![0u8; m + 1]; m + 1]; let mut unit: Vec<(u8, usize, usize)> = vec![];
+    for k in 1..m { for i in 0..m { if h[k][i] { unit.push((0, i, k)); } if v[k][i] { unit.push((1, k, i)); } } }
+    for y in 0..m { for x in 0..m { if dg[y][x] { if (x + y) % 2 == 0 { unit.push((2, x, y)); } else { unit.push((3, x + 1, y)); } } } }
+    let step = |d: u8| -> (i64, i64) { [(1, 0), (0, 1), (1, 1), (-1, 1)][d as usize] };
+    let set: std::collections::HashSet<(u8, usize, usize)> = unit.iter().copied().collect();
+    for &(d, x, y) in &unit { let (dx, dy) = step(d); dirs[y][x] |= 1 << d; dirs[(y as i64 + dy) as usize][(x as i64 + dx) as usize] |= 1 << d; }
+    let mut doc = EditorDocument::new(m as f64, 8).unwrap();
+    for &(d, x, y) in &unit { let (dx, dy) = step(d);
+        let prev = (x as i64 - dx, y as i64 - dy);
+        let through = |x: usize, y: usize| dirs[y][x] == 1 << d;
+        if prev.0 >= 0 && prev.1 >= 0 && set.contains(&(d, prev.0 as usize, prev.1 as usize)) && through(x, y) { continue; }
+        let (mut ex, mut ey) = ((x as i64 + dx) as usize, (y as i64 + dy) as usize);
+        while through(ex, ey) && set.contains(&(d, ex, ey)) { ex = (ex as i64 + dx) as usize; ey = (ey as i64 + dy) as usize; }
+        doc.add_crease((x as f64, y as f64), (ex as f64, ey as f64), Mountain).unwrap(); }
+    (doc, bad)
+}
+fn main() {
+    let named: Vec<(&str, usize, Vec<(usize, usize, i64)>)> = vec![
+        ("estrella3", 4, (1..4).map(|i| (0, i, 2)).collect()), ("estrella4", 5, (1..5).map(|i| (0, i, 2)).collect()),
+        ("estrella5", 6, (1..6).map(|i| (0, i, 2)).collect()), ("estrella6", 7, (1..7).map(|i| (0, i, 2)).collect()),
+        ("estrella8", 9, (1..9).map(|i| (0, i, 2)).collect()),
+        ("cuadrupedo", 8, vec![(0,1,2),(0,2,2),(0,3,2),(1,4,2),(1,5,2),(1,6,1),(0,7,1)]),
+        ("pajaro", 6, vec![(0,1,1),(1,2,2),(0,3,2),(0,4,3),(0,5,3)]),
+        ("insecto", 11, vec![(0,1,1),(1,2,1),(0,3,3),(0,4,3),(1,5,3),(1,6,3),(2,7,3),(2,8,3),(2,9,1),(0,10,2)]),
+        ("dragon", 14, vec![(0,1,2),(1,2,2),(0,3,3),(0,4,3),(1,5,3),(1,6,3),(1,7,5),(1,8,5),(2,9,1),(9,10,1),(9,11,1),(9,12,2),(0,13,5)]),
+    ];
+    let mut ts: Vec<T> = named.into_iter().map(|(n, k, e)| T { name: n.into(), n: k, e }).collect();
+    let mut r = Rng(20261222);
+    let total: usize = std::env::args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(60);
+    while ts.len() < 9 + total {
+        let inner = 1 + r.n(4); let mut e: Vec<(usize, usize, i64)> = (1..inner).map(|i| (r.n(i), i, 1 + r.n(3) as i64)).collect();
+        let want = 4 + ts.len() % 7; let mut n = inner; let mut deg = vec![0; inner]; for &(a, b, _) in &e { deg[a] += 1; deg[b] += 1; }
+        for i in 0..inner { while deg[i] < 3 { e.push((i, n, 1 + r.n(4) as i64)); n += 1; deg[i] += 1; } }
+        while leaves(&T { name: String::new(), n, e: e.clone() }).len() < want { let i = r.n(inner); e.push((i, n, 1 + r.n(4) as i64)); n += 1; }
+        ts.push(T { name: format!("azar{}", ts.len() - 9), n, e });
+    }
+    let mode = std::env::args().nth(2).unwrap_or("bp".into()); let f: i64 = std::env::args().nth(3).and_then(|s| s.parse().ok()).unwrap_or(2);
+    let ts = Arc::new(ts); let next = Arc::new(AtomicUsize::new(0)); let out = Arc::new(Mutex::new(vec![]));
+    let start = Instant::now(); let cap: u64 = std::env::args().nth(4).and_then(|s| s.parse().ok()).unwrap_or(75);
+    let hs: Vec<_> = (0..5).map(|_| { let (ts, next, out, mode) = (ts.clone(), next.clone(), out.clone(), mode.clone()); std::thread::spawn(move || loop {
+        let i = next.fetch_add(1, Ordering::Relaxed); if i >= ts.len() || start.elapsed().as_secs() > cap { break; } let t = &ts[i]; let k = leaves(t).len(); let t0 = Instant::now();
+        let line = if mode == "base" {
+            let edges: Vec<TreeEdge> = t.e.iter().map(|&(a, b, l)| TreeEdge::new(a, b, l as f64)).collect();
+            let res = Tree::new(t.n, &edges).map_err(|e| format!("{e:?}")).and_then(|tr| engine::design::design_from_tree(&tr, 2.0, &Default::default(), 1e-6).map_err(|e| format!("{e:?}")));
+            match res { Ok(_) => format!("SI   {} k={k} {:.2?}", t.name, t0.elapsed()), Err(e) => format!("NO   {} k={k} {}", t.name, e.chars().take(60).collect::<String>()) }
+        } else {
+            let (n, pos) = pack(t, 60, i as u64 + 1); let tp = t0.elapsed();
+            let edges: Vec<TreeEdge> = t.e.iter().map(|&(a, b, l)| TreeEdge::new(a, b, l as f64)).collect();
+            let circ = engine::packing::packing_search(&Tree::new(t.n, &edges).unwrap(), &engine::packing::SquarePaper::new(1.0).unwrap(), &Default::default()).map(|p| p.best_found_scale() * n as f64).unwrap_or(f64::NAN);
+            let d = dists(t); let lv = leaves(t); // raiz: centro del arbol
+            let root = (0..t.n).min_by_key(|&v| lv.iter().map(|&l| d[v][l]).max()).unwrap();
+            if mode == "multi" || mode == "cap" {
+                let mut tried = 0; let mut badn = 0; let mut last = String::new();
+                let lim = 25u64;
+                loop {
+                    let (n2, p2) = if tried == 0 || mode == "cap" { (n, pos.clone()) } else { pack(t, 60, 1000 * tried as u64 + i as u64 + 1) };
+                    let (doc, bad) = pattern(t, root, n2, &p2, f); badn += (bad > 0) as usize; tried += 1;
+                    let plan = editor_core::assign_plan::assign_plan(&doc, editor_core::assign_plan::Recalc::Normal);
+                    if let Ok(plan) = plan {
+                        let free: Vec<bool> = plan.cp.creases.iter().map(|c| c.assignment.is_fold()).collect();
+                        let mut rq = figure_protocol::AssignRequest::new(1, plan.cp.clone(), free);
+                        if mode == "cap" { rq.work_cap = Some(20000); }
+                        rq.roles = Some(plan.roles); rq.promote_references = plan.promote_references;
+                        match figure_protocol::run_assign(&rq, |_, _| {}, || t0.elapsed().as_secs() < lim) {
+                            Some(r) => { last = format!("{:?}", r.verdict).chars().take(50).collect(); if last.starts_with("Assigned") { break; } }
+                            None => { last = "tiempo".into(); }
+                        }
+                    } else { last = "plan".into(); }
+                    if mode == "cap" || t0.elapsed().as_secs() >= lim { break; }
+                }
+                let line = format!("{} {} k={k} N={n} intentos={tried} malos={badn} {:.1?} {last}", if last.starts_with("Assigned") { "SI  " } else { "NO  " }, t.name, t0.elapsed());
+                println!("{line}"); out.lock().unwrap().push(line); continue;
+            }
+            let (doc, bad) = pattern(t, root, n, &pos, f); let v = compute::validate(&doc); let t1 = Instant::now();
+            let a = compute::assign_folds(&doc, || t1.elapsed().as_secs() < 40);
+            let (tag, why) = match a { Ok((d2, _)) => { let w = compute::validate(&d2); (if w.locally_flat_foldable && w.maekawa_failures == 0 { "SI  " } else { "LOC " }, format!("borde={} kaw={}", w.border_failures, w.kawasaki_failures)) }, Err(e) => ("NO  ", e.message.chars().take(110).collect()) };
+            format!("{tag} {} k={k} N={n} circ/rej={circ:.2} trazos={} bad={bad} cierra={} kaw={} vert={} emp={:.1?} mv={:.1?} {why}", t.name, doc.elements().len(), v.closes, v.kawasaki_failures, v.interior_vertices, tp, t1.elapsed())
+        };
+        println!("{line}"); out.lock().unwrap().push(line);
+    }) }).collect();
+    for h in hs { h.join().unwrap(); }
+    let o = out.lock().unwrap(); println!("TOTAL {} SI={} de {}", mode, o.iter().filter(|l| l.starts_with("SI")).count(), o.len());
+}

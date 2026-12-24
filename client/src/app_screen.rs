@@ -27,12 +27,13 @@ use project_store::ProjectId;
 
 use crate::app::{FoldAnimationRes, GestureRes, PhysicsSessionRes, SelectionRes};
 use crate::build_task::{Built3dRes, EditorBuildTaskRes};
+use crate::editor_panels::EditorMenusRes;
 use crate::editor_ui::{
     EditorAxiomToolRes, EditorConstraintStateRes, EditorContextMenuRes, EditorCursorRes,
     EditorDocumentRes, EditorFeedbackRes, EditorFocusRes, EditorGestureRes, EditorGridViewRes,
     EditorGuideGestureRes, EditorHistoryRes, EditorLiveValidationRes, EditorPanGestureRes,
     EditorPenRes, EditorRejectionRes, EditorSelectGestureRes, EditorSelectionRes, EditorStageRes,
-    EditorToolRes, EditorTreeRes, EditorViewRes,
+    EditorToolRes, EditorViewRes,
 };
 use crate::file_io::{
     AutosaveRes, FileActionRes, FileStatusRes, NewProjectConfirmRes, PasteImportRes,
@@ -44,6 +45,8 @@ use crate::mv_assign_ui::MvAssignRes;
 use crate::project_session::ProjectSessionRes;
 use crate::project_store::{poll_store_replies, StoreReplyMsg};
 use crate::projects_ui::{adopt_opened, PendingOpenRes};
+use crate::tree_design::TreeDesignRes;
+use crate::tree_view::EditorTreeRes;
 use crate::ui::UiHoverRes;
 
 /// La pantalla activa.
@@ -140,6 +143,7 @@ macro_rules! for_each_session_resource {
             EditorToolRes,
             EditorAxiomToolRes,
             EditorTreeRes,
+            TreeDesignRes,
             EditorStageRes,
             EditorConstraintStateRes,
             EditorGridViewRes,
@@ -148,6 +152,8 @@ macro_rules! for_each_session_resource {
             // Gestos y menús a medias.
             EditorSelectGestureRes,
             EditorContextMenuRes,
+            EditorMenusRes,
+            crate::fold_view::FoldToolsRes,
             EditorRejectionRes,
             EditorFocusRes,
             EditorViewRes,
@@ -354,7 +360,7 @@ pub(crate) mod tests {
             w.resource_mut::<EditorClipboardRes>().0 = doc.copy_elements(&[id]);
             w.resource_mut::<EditorSelectionRes>().0.select_exact(&[id]);
             w.resource_mut::<EditorDocumentRes>().0 = doc;
-            w.resource_mut::<EditorTreeRes>().selected = Some(3);
+            w.resource_mut::<EditorTreeRes>().selected = vec![3];
             w.resource_mut::<EditorTreeRes>().last_error = Some("error de A".into());
             w.resource_mut::<EditorFocusRes>().0 = Some((0.5, 0.5));
             w.resource_mut::<FileStatusRes>().0 = Some("Cargado A".into());
@@ -374,7 +380,7 @@ pub(crate) mod tests {
         assert!(w.resource::<EditorDocumentRes>().0.is_empty(), "documento de A");
         assert!(!w.resource::<EditorHistoryRes>().0.can_undo(), "historia de A");
         assert!(w.resource::<EditorSelectionRes>().0.is_empty(), "seleccion de A");
-        assert_eq!(w.resource::<EditorTreeRes>().selected, None, "arbol de A");
+        assert!(w.resource::<EditorTreeRes>().selected.is_empty(), "arbol de A");
         assert_eq!(w.resource::<EditorTreeRes>().last_error, None);
         assert_eq!(w.resource::<EditorFocusRes>().0, None);
         assert_eq!(w.resource::<FileStatusRes>().0, None, "aviso de A");

@@ -12,6 +12,9 @@
 //! AL documento abierto sigue teniendo Archivo > «Importar patrón…». El resultado
 //! se dice en la barra de estado del editor.
 //!
+//! Con el CHAT abierto en el editor, lo soltado se adjunta al mensaje: es lo que se espera de un
+//! chat, y el sistema no dice sobre qué parte de la ventana se suelta. La indicación lo avisa.
+//!
 //! Los bytes se leen en un hilo aparte y llegan por un canal; la DECODIFICACIÓN
 //! (PNG, PDF, SVG…) también va en otro hilo, dentro de `ProjectsScreenRes::import_files`,
 //! con un tope de archivos por lote: un PDF grande no congela el fotograma. El sistema
@@ -27,9 +30,11 @@ use bevy::window::FileDragAndDrop;
 use bevy_egui::egui;
 
 use crate::app_screen::{AppScreen, AppScreenRes};
+use crate::chat::ChatRes;
 use crate::file_io::FileStatusRes;
 use crate::project_store::StoreClientRes;
 use crate::projects_ui::{IncomingFile, ProjectsScreenRes};
+use crate::ui::ChatStatusRes;
 
 /// Lo más grande que se lee de un archivo soltado. Más que cualquier patrón real;
 /// es un tope para no tragarse la memoria si se suelta un vídeo por error.
@@ -189,12 +194,20 @@ pub fn deliver_dropped(
     drop: Res<DropRes>,
     mut state: ResMut<ProjectsScreenRes>,
     client: Option<NonSendMut<StoreClientRes>>,
+    screen: Option<Res<AppScreenRes>>,
+    chat_status: Option<Res<ChatStatusRes>>,
+    mut chat: Option<ResMut<ChatRes>>,
 ) {
     // H9: el cliente se comprueba ANTES de drenar el canal. Con el orden contrario,
     // los archivos leidos antes de que el almacen exista (p. ej. los de los argumentos
     // de arranque) se sacaban de la cola y se tiraban en silencio.
     let Some(mut client) = client else { return };
+    let to_chat = screen.is_some_and(|s| chat_takes(&s.screen(), chat_status.as_deref()));
     for batch in drop.take_ready() {
+        if let Some(chat) = chat.as_mut().filter(|_| to_chat && batch.origin == BatchOrigin::Drop) {
+            chat.attach_dropped(batch.files.into_iter().map(|f| (f.name, f.bytes)).collect());
+            continue;
+        }
         state.import_batch(batch.files, batch.origin.open_after(), &mut client);
     }
 }
@@ -213,9 +226,15 @@ pub fn report_to_editor(
     }
 }
 
+/// ¿Va al chat lo que se suelte ahora?
+fn chat_takes(screen: &AppScreen, chat: Option<&ChatStatusRes>) -> bool {
+    matches!(screen, AppScreen::Editor(_)) && chat.is_some_and(|c| c.open)
+}
+
 /// El texto de la indicación mientras se arrastra encima, según la pantalla.
-pub fn hint_text(screen: &AppScreen) -> &'static str {
+pub fn hint_text(screen: &AppScreen, chat: Option<&ChatStatusRes>) -> &'static str {
     match screen {
+        _ if chat_takes(screen, chat) => "Suelta para adjuntar al chat",
         AppScreen::Projects => "Suelta para importar a tus proyectos",
         AppScreen::Editor(_) => "Suelta para importar como proyecto nuevo",
     }
@@ -241,9 +260,10 @@ pub fn drop_hint_ui(
     mut contexts: bevy_egui::EguiContexts,
     drop: Res<DropRes>,
     screen: Res<AppScreenRes>,
+    chat: Option<Res<ChatStatusRes>>,
 ) -> Result {
     if drop.hovering() {
-        paint_hint(contexts.ctx_mut()?, hint_text(&screen.screen()));
+        paint_hint(contexts.ctx_mut()?, hint_text(&screen.screen(), chat.as_deref()));
     }
     Ok(())
 }
@@ -353,10 +373,12 @@ mod tests {
     fn la_indicacion_depende_de_la_pantalla() {
         use project_store::{IdSource, RandomIdsForTests};
         let id = Some(RandomIdsForTests::new(1).new_id());
-        assert!(hint_text(&AppScreen::Projects).contains("importar"));
-        let editor = hint_text(&AppScreen::Editor(id));
+        let open = ChatStatusRes { open: true, ..default() };
+        assert!(hint_text(&AppScreen::Projects, Some(&open)).contains("importar"));
+        assert!(hint_text(&AppScreen::Editor(id), Some(&open)).contains("chat"));
+        let editor = hint_text(&AppScreen::Editor(id), Some(&ChatStatusRes::default()));
         assert!(editor.contains("proyecto nuevo"), "{editor}");
-        assert_ne!(editor, hint_text(&AppScreen::Projects));
+        assert_ne!(editor, hint_text(&AppScreen::Projects, None));
     }
 
     fn lote(origin: BatchOrigin, nombre: &str) -> ReadBatch {

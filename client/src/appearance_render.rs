@@ -115,7 +115,7 @@ pub fn apply_paper_texture(
 pub struct AppearanceStatus {
     /// Máximo de capas por región de la figura mostrada (`None` si no hay figura a la vista).
     pub max_layers: Option<u32>,
-    /// Máximo real de capas del papel de la pista en «Capas por color» y «Densidad de capas»
+    /// Máximo real de capas del papel de la pista en «Capas por color» y «Sombreado por capas»
     /// (`None` = no se está pintando).
     pub layer_color_max: Option<u32>,
     /// La opacidad (bits de f32) ya aplicada a los materiales; `None` = ninguna todavía.
@@ -576,7 +576,7 @@ mod tests {
         }
     }
 
-    /// GARANTIZA, con el sistema real: «Densidad de capas» pinta el papel de la pista MIENTRAS se
+    /// GARANTIZA, con el sistema real: «Sombreado por capas» pinta el papel de la pista MIENTRAS se
     /// mueve la barra (no solo al final): el tono sube de 1 capa (barra en 0) a la cuenta final
     /// de la región (barra en 1) con la política documentada, publica el máximo real, y cambiar
     /// el color base RECOLOREA sin reescribir las posiciones (la geometría no se reconstruye).

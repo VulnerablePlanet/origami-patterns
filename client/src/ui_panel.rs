@@ -67,9 +67,8 @@ pub enum UiAction {
     /// Ir a la FASE PATRÓN (tecla `P`): ajustar los pliegues con la pluma, los
     /// cortes, los axiomas y las capas.
     StagePattern,
-    /// DISEÑAR el patrón a partir del boceto de árbol (8.10). Es la acción que
-    /// cruza el puente: del muñeco de palos al crease pattern, por el camino
-    /// completo de Lang (empaquetado → polígonos activos → molécula universal).
+    /// DISEÑAR el patrón a partir del árbol dibujado (`tree_design`): del muñeco de palos al
+    /// patrón, en segundo plano.
     DesignFromTree,
     /// (RE)INICIA la física del papel sobre el patrón que se está viendo (tecla
     /// `F5`): lo deja plano y listo para plegar con la rueda. No alterna: apagarla
@@ -94,6 +93,8 @@ pub enum UiAction {
     Undo,
     /// Rehacer (`Ctrl+Y` o `Ctrl+Shift+Z`).
     Redo,
+    /// Abrir los ajustes de la aplicación (`Ctrl+,`).
+    OpenSettings,
     /// Mostrar/ocultar el overlay de ayuda (tecla `?`).
     ToggleHelp,
 }
@@ -101,7 +102,7 @@ pub enum UiAction {
 impl UiAction {
     /// Todas las variantes, para poder verificar cobertura del panel en tests
     /// (Rust no genera esta lista sola sin derives externos).
-    pub const ALL: [UiAction; 22] = [
+    pub const ALL: [UiAction; 23] = [
         UiAction::Generate,
         UiAction::CandidatePrev,
         UiAction::CandidateNext,
@@ -123,6 +124,7 @@ impl UiAction {
         UiAction::EditCurrentPattern,
         UiAction::Undo,
         UiAction::Redo,
+        UiAction::OpenSettings,
         UiAction::ToggleHelp,
     ];
 }
@@ -139,6 +141,13 @@ pub struct ButtonSpec {
     pub surface: Surface,
 }
 
+impl ButtonSpec {
+    /// La etiqueta sin su atajo.
+    pub fn name(&self) -> &'static str {
+        self.label.rsplit_once(" (").map_or(self.label, |(name, _)| name)
+    }
+}
+
 /// Superficie primaria de una acción (7.3): dónde vive su control «a la mano».
 /// Cada acción tiene EXACTAMENTE una (contrato del test, heredero de 4.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,27 +159,28 @@ pub enum Surface {
     Ia,
     /// Menú «Ayuda».
     Ayuda,
-    /// Panel lateral del EDITOR. Las herramientas (Seleccionar/Dibujar/Axiomas)
+    /// La barra flotante de cada pestaña y su panel. Las herramientas (Seleccionar/Dibujar/Axiomas)
     /// viven ahí y SOLO ahí: repetirlas en la barra superior era ruido — el
     /// panel ya las muestra con su estado activo, junto a la pluma y las capas.
     EditorPanel,
 }
 
-/// Catálogo de acciones (7.3, antes `PANEL_BUTTONS`). Etiquetas en ASCII puro a
-/// propósito: la fuente embebida de Bevy (`default_font`, subset de Fira Mono)
-/// no cubre flechas (◀/▶) ni acentos, y un glifo ausente se pinta como hueco.
-/// El orden es el de pintado dentro de cada superficie.
+/// Catálogo de acciones (7.3, antes `PANEL_BUTTONS`). El icono de cada una está en
+/// `icons::of`. El orden es el de pintado dentro de cada superficie.
 pub const ACTION_CATALOG: &[ButtonSpec] = &[
-    // Historial PRIMERO (extremo izquierdo de la barra): deshacer es la red de
+    // Las PESTAÑAS primero, en el orden del trabajo: forma, pliegues, plegado.
+    ButtonSpec { label: "Árbol (T)", action: UiAction::StageTree, surface: Surface::Toolbar },
+    ButtonSpec {
+        label: "Patrón 2D (P)",
+        action: UiAction::StagePattern,
+        surface: Surface::Toolbar,
+    },
+    ButtonSpec { label: "Vista 3D (E)", action: UiAction::ToggleEditor, surface: Surface::Toolbar },
+    // Historial a continuación, siempre a la vista: deshacer es la red de
     // seguridad del dibujo, y tenerla a la vista invita a experimentar.
     ButtonSpec { label: "Deshacer (Ctrl+Z)", action: UiAction::Undo, surface: Surface::Toolbar },
     ButtonSpec { label: "Rehacer (Ctrl+Y)", action: UiAction::Redo, surface: Surface::Toolbar },
     // Barra compacta: el flujo principal del editor, siempre a la mano.
-    ButtonSpec {
-        label: "Editor 2D/3D (E)",
-        action: UiAction::ToggleEditor,
-        surface: Surface::Toolbar,
-    },
     ButtonSpec {
         label: "Seleccionar (S)",
         action: UiAction::ToolSelect,
@@ -179,14 +189,8 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
     ButtonSpec { label: "Dibujar (D)", action: UiAction::ToolDraw, surface: Surface::EditorPanel },
     ButtonSpec { label: "Axiomas (A)", action: UiAction::ToolAxiom, surface: Surface::EditorPanel },
     ButtonSpec { label: "Mano (H)", action: UiAction::ToolHand, surface: Surface::EditorPanel },
-    ButtonSpec { label: "Arbol (T)", action: UiAction::StageTree, surface: Surface::EditorPanel },
     ButtonSpec {
-        label: "Patron (P)",
-        action: UiAction::StagePattern,
-        surface: Surface::EditorPanel,
-    },
-    ButtonSpec {
-        label: "Generar patron (Shift+T)",
+        label: "Generar patrón (Shift+T)",
         action: UiAction::DesignFromTree,
         surface: Surface::EditorPanel,
     },
@@ -196,48 +200,57 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
         surface: Surface::Toolbar,
     },
     ButtonSpec {
-        label: "Plegar fisica (F6)",
+        label: "Plegar por física (F6)",
         action: UiAction::FoldPhysics,
         surface: Surface::Toolbar,
     },
     // Solo se pinta mientras se calcula (ver `ui::toolbar_entry`); en el palette siempre está y,
     // sin cálculo, no hace nada.
     ButtonSpec {
-        label: "Cancelar calculo (Esc)",
+        label: "Cancelar el cálculo (Esc)",
         action: UiAction::CancelBuild,
         surface: Surface::Toolbar,
     },
     ButtonSpec {
-        label: "Editar patron (Ctrl+E)",
+        label: "Editar este patrón (Ctrl+E)",
         action: UiAction::EditCurrentPattern,
-        surface: Surface::Toolbar,
+        surface: Surface::EditorPanel,
     },
     ButtonSpec {
-        label: "Plegar/Pausar (Espacio)",
+        label: "Plegar o pausar (Espacio)",
         action: UiAction::ToggleFoldPlayback,
-        surface: Surface::Toolbar,
+        surface: Surface::EditorPanel,
     },
     ButtonSpec {
-        label: "Reiniciar fisica (F5)",
+        label: "Reiniciar la física (F5)",
         action: UiAction::SimulatePhysics,
+        surface: Surface::EditorPanel,
+    },
+    ButtonSpec {
+        label: "Ajustes (Ctrl+,)",
+        action: UiAction::OpenSettings,
         surface: Surface::Toolbar,
     },
     // Menú IA: la generación y los presets ceden espacio de pantalla al papel.
     ButtonSpec { label: "Generar (G)", action: UiAction::Generate, surface: Surface::Ia },
     ButtonSpec {
-        label: "< Candidato (RePag)",
+        label: "Candidato anterior (RePág)",
         action: UiAction::CandidatePrev,
         surface: Surface::Ia,
     },
     ButtonSpec {
-        label: "Candidato > (AvPag)",
+        label: "Candidato siguiente (AvPág)",
         action: UiAction::CandidateNext,
         surface: Surface::Ia,
     },
     ButtonSpec { label: "Domo (1)", action: UiAction::LoadDome, surface: Surface::Ia },
     ButtonSpec { label: "Puente (2)", action: UiAction::LoadBridge, surface: Surface::Ia },
     // Menú Ayuda.
-    ButtonSpec { label: "? Ayuda (?)", action: UiAction::ToggleHelp, surface: Surface::Ayuda },
+    ButtonSpec {
+        label: "Atajos de teclado (?)",
+        action: UiAction::ToggleHelp,
+        surface: Surface::Ayuda,
+    },
 ];
 
 /// La IA (generar candidatos con el VAE del `ai-service`, ciclarlos y las formas
@@ -289,11 +302,26 @@ pub fn palette_matches(query: &str) -> Vec<&'static ButtonSpec> {
 
 /// [`palette_matches`] con la disponibilidad de IA explícita (pura).
 pub fn palette_matches_with(query: &str, ai: bool) -> Vec<&'static ButtonSpec> {
-    let q = query.trim().to_ascii_lowercase();
+    let q = plain(query.trim());
     ACTION_CATALOG
         .iter()
         .filter(|spec| visible_with(spec, ai))
-        .filter(|spec| q.is_empty() || spec.label.to_ascii_lowercase().contains(&q))
+        .filter(|spec| q.is_empty() || plain(spec.label).contains(&q))
+        .collect()
+}
+
+/// En minúsculas y sin acentos: «arbol» encuentra «Árbol».
+fn plain(text: &str) -> String {
+    text.chars()
+        .flat_map(char::to_lowercase)
+        .map(|c| match c {
+            'á' => 'a',
+            'é' => 'e',
+            'í' => 'i',
+            'ó' => 'o',
+            'ú' | 'ü' => 'u',
+            c => c,
+        })
         .collect()
 }
 
@@ -340,16 +368,10 @@ impl HelpRow {
 /// fuente proporcional de egui, que sí los trae.
 pub const HELP: &[HelpRow] = &[
     HelpRow::Section("Editor 2D"),
-    HelpRow::Key("E", "Modo editor 2D: diseñar el patrón de pliegues"),
+    HelpRow::Key("E", "Cambia entre la vista 3D y la pestaña de edición en la que estabas"),
     HelpRow::Key("D / S / A", "Herramienta: Dibujar / Seleccionar / Axiomas"),
-    HelpRow::Key(
-        "T",
-        concat!(
-            "ÁRBOL: describes la FORMA con un muñeco de palos y el motor DERIVA el patrón. ",
-            "Una punta = una solapa. El patrón queda atenuado y no roba el ratón mientras tanto."
-        ),
-    ),
-    HelpRow::Key("P", "Vuelve a los pliegues (lo mismo que elegir una herramienta o una pluma)"),
+    HelpRow::Key("T", "Pestaña ÁRBOL: para diseñar la FORMA con un muñeco de palos. Una punta = una solapa."),
+    HelpRow::Key("P", "Pestaña PATRÓN 2D: los pliegues sobre el papel"),
     HelpRow::Key("H", "Herramienta MANO: el botón izquierdo mueve el papel desde cualquier sitio"),
     HelpRow::Key(
         "Espacio+BIzq",
@@ -358,12 +380,13 @@ pub const HELP: &[HelpRow] = &[
     HelpRow::Key("F", "Reencuadra el papel (y lo endereza)"),
     HelpRow::Key(
         "R / Shift+R",
-        "Gira la VISTA 15 grados en un sentido o en el otro (el panel del papel endereza)",
+        "Gira la VISTA 15 grados en un sentido o en el otro («Papel y vista», en la barra, la endereza)",
     ),
     HelpRow::Key(
         "Bordes",
         "Arrastra desde la banda de regla para crear una GUÍA (soltarla fuera del papel la elimina)",
     ),
+    HelpRow::Key("Ctrl+,", "Ajustes: tema, tamaño, proyectos y agentes"),
     HelpRow::Key("Ctrl+K", "Paleta de comandos (todas las acciones, filtrables)"),
     HelpRow::Key("Ctrl+Z / Y", "Deshacer / rehacer el dibujo"),
     HelpRow::Key("Rueda", "Zoom al cursor"),
@@ -416,8 +439,21 @@ pub const HELP: &[HelpRow] = &[
         ),
     ),
     HelpRow::Section("Fase árbol"),
-    HelpRow::Key("Click", "En vacío: nueva punta desde el nodo blanco. Sobre un nodo: seleccionarlo."),
-    HelpRow::Key("Supr", "Borra el nodo seleccionado (solo puntas: borrar una unión partiría el muñeco)"),
+    HelpRow::Key(
+        "D · arrastrar",
+        "Traza una línea desde donde pulses: un nodo, un hueso o en vacío. Alt: sin ajuste",
+    ),
+    HelpRow::Key(
+        "D · clic",
+        "Un clic pone el principio y otro el final. Dos en el mismo sitio de un hueso: articulación",
+    ),
+    HelpRow::Key("S · arrastrar", "Mueve un nodo o una rama. En vacío: rectángulo de selección"),
+    HelpRow::Key("Doble clic", "Elige la rama entera. Con Shift y clic se eligen varios nodos"),
+    HelpRow::Key("Ctrl+D en el árbol", "Duplica la rama elegida en el primer hueco libre"),
+    HelpRow::Key("M / Shift+M", "Refleja la rama a los lados / arriba y abajo"),
+    HelpRow::Key("Ctrl+C / Ctrl+V", "Copia una rama y la pega en otro nodo"),
+    HelpRow::Key("Supr en el árbol", "Borra lo elegido sin dejar trozos sueltos"),
+    HelpRow::Key("Botón derecho", "Todas las operaciones de la rama: repetir en círculo, dividir..."),
     HelpRow::Key(
         "Shift+T",
         concat!(
@@ -450,7 +486,8 @@ pub const HELP: &[HelpRow] = &[
     HelpRow::Key("Rueda", "Plegar / desplegar a mano"),
     HelpRow::Key("Izq/Der", "Retroceder / avanzar un fotograma"),
     HelpRow::Key("ARRASTRA BIzq", "GIRA el modelo 3D hacia cualquier lado. Sin modos ni teclas."),
-    HelpRow::Key("Shift+BIzq", "TRASLADA el modelo"),
+    HelpRow::Key("BDer (3D)", "MUEVE el papel, con cualquier herramienta. También Shift+BIzq"),
+    HelpRow::Key("H en 3D", "Cambia entre girar y la MANO: el botón izquierdo mueve el papel"),
     HelpRow::Key("CLICK BIzq", "Selecciona (pulsar y soltar SIN arrastrar)"),
     HelpRow::Key("Ctrl+click", "Añadir o quitar de la selección"),
     HelpRow::Section("Archivo"),
@@ -498,7 +535,7 @@ pub const HELP: &[HelpRow] = &[
     HelpRow::Key("RePag/AvPag", "Candidato anterior / siguiente"),
     HelpRow::Key("1 / 2", "Forma predefinida: domo / puente"),
     HelpRow::Section("General"),
-    HelpRow::Key("F", "Encuadrar selección (o el modelo)"),
+    HelpRow::Key("F", "Encuadra lo elegido; sin nada elegido, el papel entero y la vista derecha"),
     HelpRow::Key("F1/F2/F3", "Preset de input: Blender / Maya / CAD"),
     HelpRow::Key("?", "Mostrar u ocultar esta ayuda"),
     HelpRow::Key(
@@ -589,17 +626,16 @@ mod tests {
     }
 
     /// GARANTIZA: toda etiqueta anuncia su atajo entre paréntesis (el atajo es
-    /// descubrible desde el propio botón) y es ASCII puro (la fuente embebida
-    /// `default_font` no cubre flechas y un glifo ausente se pinta como hueco).
+    /// descubrible desde el propio botón) y que su nombre se queda sin él.
     #[test]
-    fn labels_announce_shortcut_and_are_ascii() {
+    fn labels_announce_their_shortcut() {
         for spec in ACTION_CATALOG {
             assert!(
                 spec.label.contains('(') && spec.label.ends_with(')'),
                 "la etiqueta {:?} debe anunciar su atajo entre paréntesis",
                 spec.label
             );
-            assert!(spec.label.is_ascii(), "etiqueta no ASCII: {:?}", spec.label);
+            assert!(!spec.name().contains('('), "{:?}", spec.name());
         }
     }
 
@@ -629,6 +665,7 @@ mod tests {
         let sim = palette_matches("SIMULAR");
         assert_eq!(sim.len(), 1);
         assert_eq!(sim[0].action, UiAction::BuildFromSketch);
+        assert_eq!(palette_matches("arbol")[0].action, UiAction::StageTree, "sin acento también");
         assert!(palette_matches("xyzzy").is_empty());
         let candidato = palette_matches_with("candidato", true);
         assert_eq!(candidato.len(), 2, "anterior y siguiente");

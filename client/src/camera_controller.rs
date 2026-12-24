@@ -1,4 +1,4 @@
-//! Matemática PURA de la cámara orbital: orbit, pan, zoom-to-cursor y frame.
+//! Matemática PURA de la cámara 3D: girar, deslizar, zoom-to-cursor y encuadrar.
 //!
 //! Este módulo no conoce el ECS de Bevy ni la ventana: opera sobre
 //! [`OrbitState`] con tipos de `bevy::math` (glam), de modo que toda la lógica
@@ -20,59 +20,68 @@ pub const MIN_DISTANCE: f32 = 1e-3;
 /// puede ser el exacto, así que la vista 2D dejó de estar 0.06° torcida.
 pub const TOP_DOWN_PITCH: f32 = -std::f32::consts::FRAC_PI_2;
 
-/// Envuelve un ángulo al rango `(−π, π]`.
+/// Cámara que mira siempre a `target` desde `distance`, con orientación LIBRE.
 ///
-/// Es lo que permite girar SIN TOPE: el pitch da la vuelta entera en vez de
-/// chocar contra un límite, y su representación no crece sin control tras
-/// muchas vueltas.
-pub fn wrap_pi(angle: f32) -> f32 {
-    use std::f32::consts::{PI, TAU};
-    let wrapped = angle.rem_euclid(TAU);
-    if wrapped > PI {
-        wrapped - TAU
-    } else {
-        wrapped
-    }
-}
-
-/// Interpolación de ángulos por el camino CORTO.
-///
-/// Con el pitch envuelto, dos orientaciones vecinas pueden quedar en extremos
-/// opuestos del rango (`+3.13` y `−3.13` son casi la misma). Interpolar
-/// linealmente entre ellas daría una vuelta completa gratis en las transiciones
-/// 2D↔3D; por el arco corto es un pelo, que es lo que uno ve.
-pub fn lerp_angle(a: f32, b: f32, t: f32) -> f32 {
-    wrap_pi(a + wrap_pi(b - a) * t)
-}
-
-/// Estado de una cámara orbital clásica: la cámara mira siempre a `target`
-/// desde una distancia `distance`, con orientación dada por yaw (giro
-/// alrededor del eje Y global) y pitch (elevación; NEGATIVO = cámara por
-/// encima del target mirando hacia abajo).
+/// La orientación es un cuaternión y no un par (yaw, pitch): el papel no tiene «arriba», así que
+/// se gira como en la mano, sobre los ejes de la PANTALLA. Con los dos ángulos el arrastre lateral
+/// giraba siempre sobre la vertical del mundo: visto desde arriba el papel daba vueltas sobre sí
+/// mismo, y visto por detrás se iba al lado contrario del ratón.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct OrbitState {
     pub target: Vec3,
-    /// Giro alrededor del eje Y global, en radianes, envuelto a `(−π, π]`.
-    pub yaw: f32,
-    /// Elevación alrededor del eje X local, en radianes, envuelta a `(−π, π]`.
-    /// SIN tope: la cámara puede pasar por encima del papel y seguir hasta verlo
-    /// por el otro lado. Ver [`OrbitState::orbit`].
-    pub pitch: f32,
+    orientation: Quat,
     /// Distancia cámara→target, siempre ≥ [`MIN_DISTANCE`].
     pub distance: f32,
 }
 
 impl Default for OrbitState {
     fn default() -> Self {
-        Self { target: Vec3::ZERO, yaw: 0.0, pitch: -0.5, distance: 5.0 }
+        Self::looking(0.0, -0.5)
     }
 }
 
 impl OrbitState {
+    /// Con el horizonte nivelado: `yaw` alrededor de la vertical y `pitch` de elevación (NEGATIVO
+    /// = desde arriba).
+    pub fn looking(yaw: f32, pitch: f32) -> Self {
+        let orientation = Quat::from_euler(EulerRot::YXZ, yaw, pitch, 0.0);
+        Self { target: Vec3::ZERO, orientation, distance: 5.0 }
+    }
+
+    /// La misma cámara (target y distancia) con otra orientación nivelada.
+    pub fn turned_to(self, yaw: f32, pitch: f32) -> Self {
+        Self { orientation: Self::looking(yaw, pitch).orientation, ..self }
+    }
+
     /// Orientación de la cámara (los ejes locales de la cámara en mundo).
     /// El −Z local apunta de la cámara hacia el target.
     pub fn rotation(&self) -> Quat {
-        Quat::from_euler(EulerRot::YXZ, self.yaw, self.pitch, 0.0)
+        self.orientation
+    }
+
+    /// Hacia dónde mira en planta. A plomo no hay «hacia delante»: lo dice su derecha.
+    pub fn yaw(&self) -> f32 {
+        let forward = self.orientation * Vec3::NEG_Z;
+        if forward.x.hypot(forward.z) > 1e-2 {
+            return (-forward.x).atan2(-forward.z);
+        }
+        let right = self.orientation * Vec3::X;
+        (-right.z).atan2(right.x)
+    }
+
+    /// Endereza el horizonte sin dejar de mirar en la misma dirección.
+    pub fn level(&mut self) {
+        let forward = self.orientation * Vec3::NEG_Z;
+        *self = self.turned_to(self.yaw(), forward.y.clamp(-1.0, 1.0).asin());
+    }
+
+    /// Lo que hay entre dos cámaras, con la orientación por el arco CORTO.
+    pub fn blend(a: &OrbitState, b: &OrbitState, t: f32) -> OrbitState {
+        OrbitState {
+            target: a.target.lerp(b.target, t),
+            orientation: a.orientation.slerp(b.orientation, t),
+            distance: a.distance + (b.distance - a.distance) * t,
+        }
     }
 
     /// Posición del ojo en mundo: el target desplazado `distance` unidades a
@@ -91,51 +100,32 @@ impl OrbitState {
         self.world_from_view().inverse()
     }
 
-    /// Orbita alrededor del target. `delta` es el desplazamiento del ratón en
-    /// píxeles (x → yaw, y → pitch); la distancia al target se conserva.
+    /// Gira el papel como si se tuviera cogido: su parte de delante sigue al ratón, se mire desde
+    /// donde se mire, y `pivot` no se mueve de su sitio en la pantalla. No hay topes ni polos.
     ///
-    /// # Sin tope: la vuelta ENTERA
-    ///
-    /// El pitch se ENVUELVE, no se recorta. Antes estaba acotado a ±(π/2 − 1e-3)
-    /// «para evitar el flip de gimbal en los polos», y el precio era que no se
-    /// podía dar la vuelta al papel para verlo por detrás: el arrastre chocaba
-    /// contra un muro a medio camino.
-    ///
-    /// Ese tope no hacía falta. El gimbal lock es un problema de la
-    /// PARAMETRIZACIÓN: en pitch = ±π/2 hay infinitos pares (yaw, roll) que dan
-    /// la misma orientación, así que EXTRAER ángulos de una rotación es
-    /// ambiguo. Pero aquí los ángulos son el estado de verdad y solo se
-    /// CONSTRUYE la rotación a partir de ellos —`Quat::from_euler` está
-    /// perfectamente definida en el polo y en cualquier otro sitio—, así que no
-    /// hay ninguna ambigüedad que resolver. El tope protegía de un problema que
-    /// este código no tiene.
-    ///
-    /// Pasado el polo la cámara queda boca abajo, y eso es lo correcto: es lo
-    /// que le pasa a tu cabeza si sigues mirando hacia arriba y hacia atrás.
-    pub fn orbit(&mut self, delta: Vec2, sensitivity: f32) {
-        self.yaw = wrap_pi(self.yaw - delta.x * sensitivity);
-        self.pitch = wrap_pi(self.pitch - delta.y * sensitivity);
+    /// `delta_px` es el recorrido del cursor (y hacia abajo). Lo que se mueve es la cámara, así
+    /// que hace el giro contrario.
+    pub fn turn(&mut self, delta_px: Vec2, pivot: Vec3, radians_per_px: f32) {
+        let Some(axis) = Vec3::new(delta_px.y, delta_px.x, 0.0).try_normalize() else { return };
+        let angle = delta_px.length() * radians_per_px;
+        let turn = Quat::from_axis_angle(self.orientation * axis, -angle);
+        self.target = pivot + turn * (self.target - pivot);
+        self.orientation = (turn * self.orientation).normalize();
     }
 
-    /// ¿La cámara ha pasado por encima (o por debajo) del papel y está mirando
-    /// del revés? Es exactamente `|pitch| > π/2`, y con el pitch envuelto a
-    /// `(−π, π]` eso se lee directo.
-    pub fn is_upside_down(&self) -> bool {
-        self.pitch.abs() > std::f32::consts::FRAC_PI_2
+    /// Lo que mide un píxel de pantalla en el mundo, a la profundidad de `point`.
+    pub fn world_per_px(&self, point: Vec3, viewport_height_px: f32, fov_y: f32) -> f32 {
+        let forward = self.orientation * Vec3::NEG_Z;
+        let depth = (point - self.eye()).dot(forward).max(MIN_DISTANCE);
+        2.0 * depth * (fov_y * 0.5).tan() / viewport_height_px.max(1.0)
     }
 
-    /// Paneo en el plano de la vista. Convierte píxeles a unidades de mundo a
-    /// la profundidad del target (así el punto bajo el cursor "acompaña" al
-    /// ratón), y desplaza el target; la distancia y la orientación se conservan.
-    pub fn pan(&mut self, delta_px: Vec2, viewport_height_px: f32, fov_y: f32) {
-        if viewport_height_px <= 0.0 {
-            return;
-        }
-        let world_per_px = 2.0 * self.distance * (fov_y * 0.5).tan() / viewport_height_px;
-        // Arrastrar a la derecha mueve la escena a la derecha → el target va
-        // a la izquierda (convención estándar de Blender/Maya/CAD).
-        let local = Vec3::new(-delta_px.x * world_per_px, delta_px.y * world_per_px, 0.0);
-        self.target += self.rotation() * local;
+    /// Desliza el papel por la pantalla: el punto `grabbed` se queda bajo el cursor. La distancia
+    /// y la orientación se conservan.
+    pub fn pan(&mut self, delta_px: Vec2, grabbed: Vec3, viewport_height_px: f32, fov_y: f32) {
+        let k = self.world_per_px(grabbed, viewport_height_px, fov_y);
+        // Mover la escena a la derecha es llevar la cámara a la izquierda.
+        self.target += self.orientation * Vec3::new(-delta_px.x * k, delta_px.y * k, 0.0);
     }
 
     /// Zoom-to-cursor: dolly exponencial ESCALANDO la cámara alrededor de
@@ -196,8 +186,14 @@ mod tests {
     const FOV: f32 = std::f32::consts::FRAC_PI_4;
     const ASPECT: f32 = 16.0 / 9.0;
 
+    fn looking_from(yaw: f32, pitch: f32) -> OrbitState {
+        let mut s = OrbitState::looking(yaw, pitch);
+        (s.target, s.distance) = (Vec3::new(1.0, 2.0, -0.5), 6.0);
+        s
+    }
+
     fn state() -> OrbitState {
-        OrbitState { target: Vec3::new(1.0, 2.0, -0.5), yaw: 0.7, pitch: -0.4, distance: 6.0 }
+        looking_from(0.7, -0.4)
     }
 
     /// Proyección de un punto de mundo a NDC con la vista del estado dado.
@@ -207,155 +203,98 @@ mod tests {
         clip.truncate() / clip.w
     }
 
-    /// GARANTIZA: orbitar conserva la distancia de la cámara al target
-    /// (invariante definitorio de una cámara orbital).
+    /// Desde dónde se mira el papel: normal, a plomo, por detrás y desde abajo.
+    fn views() -> [OrbitState; 5] {
+        [(0.7, -0.4), (0.0, TOP_DOWN_PITCH), (0.3, 2.6), (2.0, 0.9), (-1.2, -1.5)]
+            .map(|(yaw, pitch)| looking_from(yaw, pitch))
+    }
+
+    /// Dónde se ve `p`, en píxeles (y hacia abajo) de una ventana de 900 de alto.
+    fn px_of(s: &OrbitState, p: Vec3) -> Vec2 {
+        let ndc = ndc_of(s, p);
+        Vec2::new(ndc.x * ASPECT, -ndc.y) * 450.0
+    }
+
+    /// GARANTIZA que el papel SIGUE AL RATÓN se mire desde donde se mire: la parte de delante se
+    /// mueve hacia donde va el arrastre, y no hacia otro lado.
+    ///
+    /// Sustituye a `the_model_follows_the_mouse_even_upside_down`, que daba por bueno el fallo:
+    /// seguía un punto fijo del mundo, que con la cámara a un lado del papel quedaba delante y
+    /// con la cámara al otro quedaba DETRÁS. Medido con el giro de antes y mirando por detrás:
+    /// arrastrar 60 px a la derecha llevaba lo de delante 91 px a la IZQUIERDA.
     #[test]
-    fn orbit_preserves_distance_to_target() {
-        let mut s = state();
-        let target = s.target;
-        for delta in [Vec2::new(35.0, -12.0), Vec2::new(-140.0, 80.0), Vec2::new(3.0, 400.0)] {
-            s.orbit(delta, 0.01);
-            assert!(((s.eye() - target).length() - 6.0).abs() < EPS);
-            assert_eq!(s.target, target, "orbit no debe mover el target");
+    fn the_front_of_the_paper_follows_the_mouse_from_any_side() {
+        for before in views() {
+            let front = before.target + (before.eye() - before.target).normalize();
+            for drag in [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y, Vec2::new(0.6, -0.8)] {
+                let mut s = before;
+                s.turn(drag * 20.0, s.target, 0.003);
+                let moved = px_of(&s, front) - px_of(&before, front);
+                assert!(moved.length() > 1.0, "{before:?}: el arrastre debe mover algo");
+                assert!(
+                    moved.normalize().dot(drag) > 0.99,
+                    "{before:?}: arrastre hacia {drag}, papel hacia {moved}"
+                );
+            }
         }
     }
 
-    /// GARANTIZA **la vuelta entera**: arrastrando en vertical la cámara pasa
-    /// por encima del papel y sigue hasta verlo por el otro lado, en vez de
-    /// chocar contra un tope a medio camino.
-    ///
-    /// Este test sustituye a `orbit_clamps_pitch`, que fijaba justo lo
-    /// contrario. El tope existía «para evitar el flip de gimbal», pero el
-    /// gimbal lock solo afecta a EXTRAER ángulos de una rotación, y aquí los
-    /// ángulos son el estado de verdad y solo se construye desde ellos. Lo que
-    /// sí se comprueba es que la cámara siga mirando al target y conservando la
-    /// distancia EN TODO el recorrido, incluido el polo — que es el invariante
-    /// que de verdad importa.
+    /// GARANTIZA: el papel gira SOBRE SU CENTRO: el pivote no se mueve de su sitio en la pantalla
+    /// aunque no sea el punto al que mira la cámara, que es lo que pasa al plegarse hacia un lado.
+    /// Antes, con el papel en una esquina, 200 px de arrastre lo desplazaban 213.
     #[test]
-    fn orbit_goes_all_the_way_around_without_a_stop() {
-        let mut s = state();
-        let (target, distance) = (s.target, s.distance);
-        let mut alturas: Vec<f32> = Vec::new();
-        // La vuelta ENTERA en pasos de 1°. Tienen que ser 360 y no 180: media
-        // vuelta cruza UN polo, y aquí se afirma que se cruzan los DOS — que es
-        // lo que significa «darle la vuelta al papel».
-        for _ in 0..360 {
-            s.orbit(Vec2::new(0.0, -std::f32::consts::PI / 180.0 / 0.01), 0.01);
-            alturas.push(s.eye().y - target.y);
-            assert!(
-                ((s.eye() - target).length() - distance).abs() < EPS,
-                "la cámara debe seguir a la misma distancia del target en todo el giro"
-            );
-        }
-        // El ojo tiene que haber pasado por ARRIBA y por ABAJO del target: eso es
-        // «darle la vuelta al papel», y con el tope antiguo era imposible.
-        let (mut arriba, mut abajo) = (false, false);
-        for h in &alturas {
-            arriba |= *h > distance * 0.9;
-            abajo |= *h < -distance * 0.9;
-        }
-        assert!(arriba && abajo, "el ojo debe pasar por encima Y por debajo del target");
-        // Y el pitch no crece sin control por muchas vueltas que se den.
-        for _ in 0..50 {
-            s.orbit(Vec2::new(0.0, 1e4), 0.01);
-            assert!(s.pitch.abs() <= std::f32::consts::PI + EPS, "pitch sin envolver: {}", s.pitch);
-            assert!(s.yaw.abs() <= std::f32::consts::PI + EPS, "yaw sin envolver: {}", s.yaw);
+    fn the_paper_turns_on_itself_not_around_an_empty_point() {
+        for before in views() {
+            let pivot = before.target + Vec3::new(-0.75, 0.1, 0.75);
+            let mut s = before;
+            for _ in 0..40 {
+                s.turn(Vec2::new(17.0, -9.0), pivot, 0.01);
+                let drift = px_of(&s, pivot).distance(px_of(&before, pivot));
+                assert!(drift < 0.5, "el centro del papel se fue {drift} px");
+                assert!((s.eye().distance(s.target) - before.distance).abs() < 1e-3);
+            }
         }
     }
 
-    /// GARANTIZA que el modelo SIGUE AL RATÓN también con la cámara boca abajo.
-    ///
-    /// Pasado el polo el mundo se ve del revés, así que un yaw en el mismo
-    /// sentido mueve el modelo al contrario en pantalla: se sentía como
-    /// «arrastro a la derecha y el papel se va a la izquierda». Es un efecto que
-    /// solo pudo aparecer al quitar el tope de pitch, y se compensa invirtiendo
-    /// el arrastre horizontal cuando la cámara está invertida.
-    ///
-    /// Se comprueba sobre la PANTALLA (NDC), que es donde vive la queja, no
-    /// sobre el yaw — el signo del yaw es un detalle interno.
-    /// No se fija CUÁL es el sentido —esa convención ya existe y nadie se queja
-    /// de ella—, sino que sea EL MISMO en los dos casos. Invertirse al pasar el
-    /// polo es lo que rompe la sensación de estar agarrando el objeto.
+    /// GARANTIZA: al deslizar, el punto agarrado sigue bajo el cursor esté a la profundidad que
+    /// esté.
     #[test]
-    fn the_model_follows_the_mouse_even_upside_down() {
-        let marca = Vec3::new(1.6, 2.0, -0.5); // un punto del modelo, junto al target
-        let desplazamiento = |pitch: f32| -> f32 {
-            let mut s = OrbitState { pitch, ..state() };
-            let antes = ndc_of(&s, marca).x;
-            s.orbit(Vec2::new(60.0, 0.0), 0.005); // arrastre a la DERECHA
-            ndc_of(&s, marca).x - antes
-        };
-
-        let derecha = OrbitState { pitch: -0.4, ..state() };
-        let invertida = OrbitState { pitch: 2.6, ..state() };
-        assert!(!derecha.is_upside_down(), "pitch -0.4 no es boca abajo");
-        assert!(invertida.is_upside_down(), "pitch 2.6 SÍ es boca abajo");
-
-        let a = desplazamiento(-0.4);
-        let b = desplazamiento(2.6);
-        assert!(a.abs() > 1e-4 && b.abs() > 1e-4, "el arrastre debe mover algo: {a} y {b}");
-        assert!(
-            a.signum() == b.signum(),
-            "el modelo se mueve en sentidos OPUESTOS según la cámara esté derecha o boca \
-             abajo: {a:+.4} contra {b:+.4}. Arrastrar a la derecha tiene que hacer siempre \
-             lo mismo."
-        );
-    }
-
-    /// GARANTIZA lo mismo para el PANEO, que es lo que se hace con la «manito»:
-    /// arrastrar en una dirección mueve el modelo en esa dirección de la
-    /// pantalla, esté la cámara derecha o boca abajo.
-    ///
-    /// Va aparte del orbit porque son gestos distintos con matemáticas
-    /// distintas: `orbit` gira alrededor del eje Y GLOBAL, y `pan` desplaza el
-    /// target por los ejes LOCALES de la cámara. Que uno aguante pasar el polo no
-    /// dice nada del otro, y este test existe justamente para no suponerlo.
-    #[test]
-    fn panning_follows_the_mouse_even_upside_down() {
-        let marca = Vec3::new(1.6, 2.0, -0.5);
-        let arrastre = |pitch: f32, delta: Vec2| -> Vec2 {
-            let mut s = OrbitState { pitch, ..state() };
-            let antes = ndc_of(&s, marca).truncate();
-            s.pan(delta, 900.0, FOV);
-            ndc_of(&s, marca).truncate() - antes
-        };
-        for (eje, delta) in
-            [("horizontal", Vec2::new(80.0, 0.0)), ("vertical", Vec2::new(0.0, 80.0))]
-        {
-            let derecha = arrastre(-0.4, delta);
-            let invertida = arrastre(2.6, delta);
-            let (a, b) = if eje == "horizontal" {
-                (derecha.x, invertida.x)
-            } else {
-                (derecha.y, invertida.y)
-            };
-            assert!(a.abs() > 1e-4 && b.abs() > 1e-4, "{eje}: el paneo debe mover algo");
-            assert!(
-                a.signum() == b.signum(),
-                "paneo {eje}: el modelo se va en sentidos OPUESTOS según la cámara esté \
-                 derecha o boca abajo ({a:+.4} contra {b:+.4}). Es el «lo muevo a la derecha \
-                 y se va a la izquierda»."
-            );
+    fn panning_keeps_the_grabbed_point_under_the_cursor() {
+        for before in views() {
+            for offset in [Vec3::ZERO, Vec3::new(0.9, -0.4, 1.1), Vec3::new(-1.0, 0.8, -0.7)] {
+                let grabbed = before.target + offset;
+                let drag = Vec2::new(80.0, -35.0);
+                let mut s = before;
+                s.pan(drag, grabbed, 900.0, FOV);
+                let moved = px_of(&s, grabbed) - px_of(&before, grabbed);
+                assert!(moved.distance(drag) < 0.1, "arrastre {drag}, punto {moved}");
+            }
         }
     }
 
-    /// GARANTIZA que el envoltorio y la interpolación corta son coherentes: dos
-    /// ángulos casi iguales en extremos opuestos del rango se interpolan por el
-    /// arco CORTO, no dando una vuelta entera.
+    /// GARANTIZA: enderezar quita la inclinación sin cambiar hacia dónde se mira, también a plomo.
     #[test]
-    fn angles_wrap_and_interpolate_the_short_way() {
-        use std::f32::consts::PI;
-        assert!((wrap_pi(0.5) - 0.5).abs() < EPS);
-        assert!((wrap_pi(PI + 0.1) - (-PI + 0.1)).abs() < EPS, "envuelve por arriba");
-        assert!((wrap_pi(-PI - 0.1) - (PI - 0.1)).abs() < EPS, "envuelve por abajo");
-        assert!(wrap_pi(7.0 * PI).abs() <= PI + EPS, "muchas vueltas siguen en rango");
+    fn leveling_keeps_the_direction_and_drops_the_tilt() {
+        for mut s in views() {
+            s.turn(Vec2::new(130.0, 75.0), s.target, 0.01);
+            let forward = s.rotation() * Vec3::NEG_Z;
+            s.level();
+            assert!((s.rotation() * Vec3::NEG_Z).dot(forward) > 0.999);
+            assert!((s.rotation() * Vec3::X).y.abs() < 1e-3, "el horizonte queda recto");
+            assert!((s.rotation() * Vec3::Y).y > -1e-3, "y no boca abajo");
+        }
+        let top = looking_from(0.6, TOP_DOWN_PITCH);
+        assert!((top.yaw() - 0.6).abs() < 1e-3, "a plomo se conserva el giro en planta");
+        assert!((looking_from(0.6, -0.5).yaw() - 0.6).abs() < 1e-3);
+    }
 
-        // El caso que motiva `lerp_angle`: +3.1 y −3.1 distan 0.083, no 6.2.
-        let mid = lerp_angle(3.1, -3.1, 0.5);
-        assert!(mid.abs() > PI - 0.1, "el punto medio cruza π, no pasa por cero: {mid}");
-        // Y los extremos son exactos, que es lo que la transición 2D↔3D exige.
-        assert!((lerp_angle(0.3, 1.2, 0.0) - 0.3).abs() < EPS);
-        assert!((lerp_angle(0.3, 1.2, 1.0) - 1.2).abs() < EPS);
+    /// GARANTIZA: entre dos cámaras se va por el arco CORTO y con extremos exactos.
+    #[test]
+    fn blending_takes_the_short_way() {
+        let (a, b) = (looking_from(3.1, -0.4), looking_from(-3.1, -0.4));
+        let mid = OrbitState::blend(&a, &b, 0.5);
+        assert!(mid.rotation().angle_between(a.rotation()) < 0.05);
+        assert!(OrbitState::blend(&a, &b, 1.0).rotation().angle_between(b.rotation()) < 1e-3);
     }
 
     /// GARANTIZA: el paneo conserva distancia y orientación, y desplaza el
@@ -366,7 +305,7 @@ mod tests {
         let mut s = state();
         let before = s;
         let view_dir = (before.target - before.eye()).normalize();
-        s.pan(Vec2::new(120.0, -45.0), 900.0, FOV);
+        s.pan(Vec2::new(120.0, -45.0), before.target, 900.0, FOV);
         let displacement = s.target - before.target;
         assert!(displacement.length() > EPS, "el pan debe mover el target");
         assert!(displacement.dot(view_dir).abs() < EPS, "el pan no debe acercar ni alejar");
@@ -432,7 +371,7 @@ mod tests {
             assert!(ndc.z > 0.0 && ndc.z <= 1.0, "esquina {corner} fuera en z: {ndc}");
         }
         // Y conserva la orientación de la vista.
-        assert!((s.yaw - state().yaw).abs() < EPS && (s.pitch - state().pitch).abs() < EPS);
+        assert_eq!(s.rotation(), state().rotation());
     }
 
     /// GARANTIZA: encuadrar un único punto respeta el radio mínimo (no colapsa

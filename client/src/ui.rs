@@ -28,18 +28,17 @@ use bevy_egui::{egui, EguiContexts};
 use crate::app::{InferenceState, InferenceStateRes};
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{EditorCursorRes, EditorFeedbackRes, EditorModeRes, EditorPenRes};
+use crate::icons;
 use crate::physics_pacing::{physics_progress, refining_note, PhysicsProgress};
+use crate::settings::{Section, SettingsRes};
+use crate::theme;
 use crate::track_stages::{
     approx_spans, milestone_marks, next_milestone, penetration_spans, stage_at, tick_under_pointer,
     tick_x, ApproxSpan, PenSpan, StageMark,
 };
 use crate::ui_panel::{self, HelpOverlay, Surface, UiAction};
+use editor_core::stage::DesignStage;
 use engine::planar::SegmentAssignment;
-
-/// Fondo del botón "Construir 3D" cuando el último intento fue RECHAZADO
-/// (4.1: feedback mínimo; el motivo textual se muestra en la barra de estado
-/// y el diálogo fino llega en 6.3).
-const BUTTON_ERROR_FILL: egui::Color32 = egui::Color32::from_rgb(115, 31, 26);
 
 /// Mensaje "se pulsó un botón/ítem de menú que pide esta acción". Uno por
 /// click. Los consumidores son los systems de `app` de cada acción (que
@@ -58,6 +57,10 @@ pub struct HelpOverlayRes(pub HelpOverlay);
 /// contra la escena un click destinado a la UI.
 #[derive(Resource, Default)]
 pub struct UiHoverRes(pub bool);
+
+/// ¿Hay una ventana modal abierta? El teclado es suyo (ver `input_gate`).
+#[derive(Resource, Default)]
+pub struct ModalOpenRes(pub bool);
 
 /// Área del viewport que NO tapan los paneles de egui, publicada por el pass de
 /// egui igual que [`UiHoverRes`]. La cámara del editor la usa para encuadrar el
@@ -98,6 +101,22 @@ pub struct FoldBarParams<'w> {
     anim: ResMut<'w, crate::app::FoldAnimationRes>,
 }
 
+/// Si el servidor de agentes está en marcha (solo escritorio): el recurso existe si está
+/// instalado, y sin él la barra no ofrece el botón. Vive aquí, y no en `agents`, porque la barra
+/// también compila a la web.
+#[derive(Resource, Default)]
+pub struct AgentsStatusRes {
+    pub running: bool,
+}
+
+/// El panel del chat (solo escritorio), con la misma razón para vivir aquí.
+#[derive(Resource, Default)]
+pub struct ChatStatusRes {
+    pub open: bool,
+    /// Hay una respuesta en marcha.
+    pub busy: bool,
+}
+
 /// Pinta el workspace completo (menú, panel de acciones, barra de estado,
 /// ayuda) y publica [`UiHoverRes`]. Corre en `EguiPrimaryContextPass`.
 #[allow(clippy::too_many_arguments)]
@@ -105,7 +124,8 @@ pub fn workspace_ui(
     mut contexts: EguiContexts,
     inference: Res<InferenceStateRes>,
     editor_feedback: Res<EditorFeedbackRes>,
-    editor_mode: Res<EditorModeRes>,
+    // En una tupla porque Bevy admite 16 parámetros.
+    (editor_mode, stage): (Res<EditorModeRes>, Res<crate::editor_ui::EditorStageRes>),
     pen: Res<EditorPenRes>,
     cursor: Res<EditorCursorRes>,
     file_status: Res<crate::file_io::FileStatusRes>,
@@ -116,6 +136,11 @@ pub fn workspace_ui(
     mut file_action: ResMut<crate::file_io::FileActionRes>,
     mut generator: ResMut<crate::generators_ui::EditorGeneratorRes>,
     mut project: crate::project_session::ProjectHeaderParams,
+    (agents, mut chat, mut settings): (
+        Option<Res<AgentsStatusRes>>,
+        Option<ResMut<ChatStatusRes>>,
+        ResMut<SettingsRes>,
+    ),
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -135,16 +160,20 @@ pub fn workspace_ui(
     top_bar(
         ctx,
         &inference,
-        &editor_mode,
+        stage.0.current(),
         &editor_feedback,
         cancellable,
         &mut file_action,
         &mut generator,
         &mut project,
+        agents.map(|a| a.running),
+        chat.as_deref_mut(),
+        &mut settings,
         &mut writer,
     );
     fold_bar(ctx, &editor_mode, &mut bar, &mut diagnosis, &mut writer);
-    if status_bar(ctx, &inference, &editor_feedback, &editor_mode, &pen, &cursor, &file_status) {
+    if status_bar(ctx, &inference, &editor_feedback, stage.0.current(), &pen, &cursor, &file_status)
+    {
         writer.write(UiActionMsg(UiAction::CancelBuild));
     }
     help_window(ctx, &mut overlay.0);
@@ -244,9 +273,9 @@ fn fold_bar(
             } else if drives {
                 "(plegado completo)"
             } else if physics_active {
-                "(fisica)"
+                "(física)"
             } else {
-                "(rigido)"
+                "(rígido)"
             });
             // Lo que la física calcula por DETRÁS. Con un patrón grande el
             // recorrido tarda segundos en completarse y, sin esto, la vista
@@ -263,7 +292,7 @@ fn fold_bar(
                     ui.add(
                         egui::ProgressBar::new(hecho as f32)
                             .desired_width(160.0)
-                            .text(format!("Plegando por fisica… {:.0}%", hecho * 100.0)),
+                            .text(format!("Plegando por física… {:.0}%", hecho * 100.0)),
                     );
                 }
                 Some(PhysicsProgress::Refining { fraction, status }) => {
@@ -323,16 +352,17 @@ fn fold_bar(
                 if diagnosis.enabled {
                     if let Some(ds) = crate::fold_diagnosis::current_diagnoses(&bar.physics) {
                         let r = engine::diagnostics::DiagnosisSummary::of(&ds);
+                        let p = theme::of(ui.ctx());
                         ui.colored_label(
-                            egui::Color32::from_rgb(64, 204, 89),
+                            p.ok,
                             format!("{} alcanzan", r.reached),
                         );
                         ui.colored_label(
-                            egui::Color32::from_rgb(255, 166, 26),
+                            p.warning,
                             format!("{} cortos", r.short),
                         );
                         ui.colored_label(
-                            egui::Color32::from_rgb(191, 89, 242),
+                            p.cut,
                             format!("{} al revés", r.reversed),
                         );
                     }
@@ -368,7 +398,7 @@ fn fold_bar(
 /// Pinta una franja ámbar bajo el carril de la barra en cada tramo que se muestra de forma
 /// aproximada. Solo dibuja.
 fn draw_approx_spans(ui: &egui::Ui, slider: &egui::Response, spans: &[ApproxSpan]) {
-    let amber = egui::Color32::from_rgb(255, 166, 26);
+    let amber = theme::of(ui.ctx()).warning;
     for span in spans {
         draw_strip(ui, slider, (span.from, span.to), 8.0, amber);
     }
@@ -481,10 +511,14 @@ fn palette_window(
 pub fn publish_hover(
     mut contexts: EguiContexts,
     mut hover: ResMut<UiHoverRes>,
+    mut modal_open: ResMut<ModalOpenRes>,
     mut free: ResMut<UiFreeAreaRes>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
-    hover.0 = ctx.is_pointer_over_area() || ctx.wants_pointer_input();
+    // Con una ventana modal abierta TODO el ratón es suyo, también sobre el fondo oscurecido.
+    let modal = ctx.memory(|m| m.top_modal_layer()).is_some();
+    modal_open.0 = modal;
+    hover.0 = modal || ctx.is_pointer_over_area() || ctx.wants_pointer_input();
     // Área libre = lo que queda tras los paneles (egui ya lo calcula), en
     // fracciones del viewport. En egui la y crece hacia ABAJO, que es el mismo
     // convenio que espera `FreeArea`.
@@ -576,12 +610,15 @@ pub fn file_entry_enabled(action: crate::file_io::FileAction, writable: bool) ->
 fn top_bar(
     ctx: &egui::Context,
     inference: &InferenceStateRes,
-    editor_mode: &EditorModeRes,
+    stage: DesignStage,
     editor_feedback: &EditorFeedbackRes,
     cancellable: bool,
     file_action: &mut crate::file_io::FileActionRes,
     generator: &mut crate::generators_ui::EditorGeneratorRes,
     project: &mut crate::project_session::ProjectHeaderParams,
+    agents: Option<bool>,
+    chat: Option<&mut ChatStatusRes>,
+    settings: &mut SettingsRes,
     writer: &mut MessageWriter<UiActionMsg>,
 ) {
     use crate::file_io::FileAction;
@@ -589,18 +626,12 @@ fn top_bar(
         ui_panel::generate_button_enabled(matches!(inference.0, InferenceState::Loading));
     let store_mode = project.in_store_mode();
     let writable = project.allows_edits();
-    egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+    let frame =
+        egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(8, 5));
+    egui::TopBottomPanel::top("top_bar").frame(frame).show(ctx, |ui| {
         egui::MenuBar::new().ui(ui, |ui| {
             // «‹ Proyectos» y el estado del guardado: solo con un proyecto abierto.
             project.paint(ui);
-            ui.menu_button("Ayuda", |ui| {
-                for spec in ui_panel::actions_in(Surface::Ayuda) {
-                    if ui.button(spec.label).clicked() {
-                        writer.write(UiActionMsg(spec.action));
-                        ui.close();
-                    }
-                }
-            });
             // Archivo (6.5): deja la acción pendiente; el I/O lo ejecuta
             // `file_io::handle_file_actions` en Update.
             ui.menu_button("Archivo", |ui| {
@@ -633,57 +664,120 @@ fn top_bar(
             // Insertar (6.8): generadores paramétricos.
             // En solo lectura el menú Insertar se ve apagado (T17.1).
             ui.add_enabled_ui(writable, |ui| crate::generators_ui::insert_menu(ui, generator));
-            ui.separator();
-            toolbar(ui, editor_mode, editor_feedback, cancellable, writer);
-            // IA (7.3) al FINAL de la barra: es asistencia opcional, no el flujo
-            // principal — el orden del header refleja la prioridad de uso. Sin IA
-            // (oculta, ver `ui_panel::AI_ENABLED`) el menú no se pinta.
-            if ui_panel::actions_in(Surface::Ia).next().is_some() {
-                ui.separator();
-                // IA (7.3): generación y presets, fuera del papel. "Generar"
-                // deshabilitado por el mismo predicado que la tecla `G`.
-                ui.menu_button("IA", |ui| {
-                    for spec in ui_panel::actions_in(Surface::Ia) {
-                        let enabled = spec.action != UiAction::Generate || generate_enabled;
-                        if ui.add_enabled(enabled, egui::Button::new(spec.label)).clicked() {
-                            writer.write(UiActionMsg(spec.action));
-                            ui.close();
-                        }
+            ui.menu_button("Ayuda", |ui| {
+                for spec in ui_panel::actions_in(Surface::Ayuda) {
+                    if ui.button(spec.label).clicked() {
+                        writer.write(UiActionMsg(spec.action));
+                        ui.close();
                     }
-                });
-            }
+                }
+            });
+            ui.separator();
+            // La barra de menús quita el aire a los botones: las pestañas lo necesitan.
+            ui.spacing_mut().button_padding = egui::vec2(10.0, 4.0);
+            // Con poco sitio, solo los iconos: el nombre sigue al pasar el ratón.
+            let roomy = ui.available_width() > 620.0;
+            stage_tabs(ui, stage, roomy, writer);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icons::button(ui, icons::SETTINGS, "Ajustes (Ctrl+,)", false).clicked() {
+                    settings.open();
+                }
+                if let Some(running) = agents {
+                    let label = if running { "Agentes: en marcha" } else { "Agentes: apagado" };
+                    let button = icons::button(ui, icons::AGENTS, label, false);
+                    if running {
+                        let dot = button.rect.right_top() + egui::vec2(-6.0, 6.0);
+                        ui.painter().circle_filled(dot, 3.5, theme::of(ui.ctx()).ok);
+                    }
+                    if button.clicked() {
+                        settings.open_at(Section::Agents);
+                    }
+                }
+                if let Some(chat) = chat {
+                    let label = if chat.busy { "Chat: respondiendo" } else { "Chat" };
+                    let button = icons::button(ui, icons::CHAT, label, chat.open);
+                    if chat.busy && !chat.open {
+                        let dot = button.rect.right_top() + egui::vec2(-6.0, 6.0);
+                        ui.painter().circle_filled(dot, 3.5, theme::of(ui.ctx()).accent);
+                    }
+                    if button.clicked() {
+                        chat.open = !chat.open;
+                    }
+                }
+                // Sin IA (oculta, ver `ui_panel::AI_ENABLED`) el menú no se pinta.
+                if ui_panel::actions_in(Surface::Ia).next().is_some() {
+                    ui.menu_button("IA", |ui| {
+                        for spec in ui_panel::actions_in(Surface::Ia) {
+                            let enabled = spec.action != UiAction::Generate || generate_enabled;
+                            if ui.add_enabled(enabled, egui::Button::new(spec.label)).clicked() {
+                                writer.write(UiActionMsg(spec.action));
+                                ui.close();
+                            }
+                        }
+                    });
+                }
+                ui.separator();
+                toolbar(ui, stage, editor_feedback, cancellable, roomy, writer);
+            });
         });
     });
 }
 
-/// Controles esenciales de la barra compacta (7.3): el catálogo de superficie
-/// `Toolbar`, pintado con contexto — resalta la herramienta/modo activo,
-/// muestra las herramientas y "Simular en 3D" solo en modo editor, y el
-/// plegado solo en 3D. "Simular en 3D" en rojo si el último intento falló.
+/// Las tres pestañas, en el orden del trabajo: forma, pliegues, plegado.
+fn stage_tabs(
+    ui: &mut egui::Ui,
+    stage: DesignStage,
+    roomy: bool,
+    writer: &mut MessageWriter<UiActionMsg>,
+) {
+    ui.spacing_mut().item_spacing.x = 2.0;
+    for spec in ui_panel::actions_in(Surface::Toolbar).filter(|s| is_tab(s.action)) {
+        let active = toolbar_entry(spec.action, stage, false).1;
+        let icon = icons::of(spec.action);
+        let text = if roomy { icons::with_text(icon, spec.name()) } else { icon.to_string() };
+        // Volver a pulsar la pestaña en la que ya se está no hace nada (`ToggleEditor` alterna).
+        if ui.selectable_label(active, text).on_hover_text(spec.label).clicked() && !active {
+            writer.write(UiActionMsg(spec.action));
+        }
+    }
+}
+
+fn is_tab(action: UiAction) -> bool {
+    matches!(action, UiAction::StageTree | UiAction::StagePattern | UiAction::ToggleEditor)
+}
+
+/// Las acciones de la pestaña abierta, con su icono. «Simular en 3D» es la principal y lleva
+/// texto y color; se tiñe del color de error si el último intento falló.
 ///
+/// Se pinta de DERECHA a IZQUIERDA, así que el catálogo se recorre al revés.
 /// `cancellable`: hay algo que «Cancelar» detendría (ver `build_task::cancel_target`).
 fn toolbar(
     ui: &mut egui::Ui,
-    editor_mode: &EditorModeRes,
+    stage: DesignStage,
     editor_feedback: &EditorFeedbackRes,
     cancellable: bool,
+    roomy: bool,
     writer: &mut MessageWriter<UiActionMsg>,
 ) {
-    let editing = editor_mode.0;
-    let computing = cancellable;
-    for spec in ui_panel::actions_in(Surface::Toolbar) {
-        let (visible, active) = toolbar_entry(spec.action, editing, computing);
-        if !visible {
-            continue;
-        }
-        let building = spec.action == UiAction::BuildFromSketch;
-        let clicked = if building && editor_feedback.0 == BuildFeedback::Computing {
-            // Un segundo clic no lanzaría nada (ver `editor_build`): se dice.
-            ui.add_enabled(false, egui::Button::new(spec.label)).clicked()
-        } else if building && editor_feedback.0.is_rejected() {
-            ui.add(egui::Button::new(spec.label).fill(BUTTON_ERROR_FILL)).clicked()
+    let specs: Vec<_> = ui_panel::actions_in(Surface::Toolbar)
+        .filter(|s| !is_tab(s.action) && s.action != UiAction::OpenSettings)
+        .filter(|s| toolbar_entry(s.action, stage, cancellable).0)
+        .collect();
+    for spec in specs.into_iter().rev() {
+        let icon = icons::of(spec.action);
+        let clicked = if spec.action == UiAction::BuildFromSketch {
+            let mut button = icons::primary(ui, icon, if roomy { spec.name() } else { "" });
+            if editor_feedback.0.is_rejected() {
+                let p = theme::of(ui.ctx());
+                let text = icons::with_text(icon, if roomy { spec.name() } else { "" });
+                button = egui::Button::new(egui::RichText::new(text).color(p.error).strong())
+                    .stroke(egui::Stroke::new(1.0_f32, p.error));
+            }
+            // Mientras se calcula, un segundo clic no lanzaría nada (ver `editor_build`): se dice.
+            let idle = editor_feedback.0 != BuildFeedback::Computing;
+            ui.add_enabled(idle, button).on_hover_text(spec.label).clicked()
         } else {
-            ui.selectable_label(active, spec.label).clicked()
+            icons::button(ui, icon, spec.label, false).clicked()
         };
         if clicked {
             writer.write(UiActionMsg(spec.action));
@@ -691,22 +785,22 @@ fn toolbar(
     }
 }
 
-/// Si una acción de la barra se pinta y si está activa, según la vista (`editing`) y si hay un
+/// Si una acción de la barra se pinta y si está activa, según la pestaña (`stage`) y si hay un
 /// cálculo que «Cancelar» detendría (`computing`: la construcción o, en 3D, lo que el 3D calcula).
 /// Pura, para poder probarla sin egui.
-fn toolbar_entry(action: UiAction, editing: bool, computing: bool) -> (bool, bool) {
+fn toolbar_entry(action: UiAction, stage: DesignStage, computing: bool) -> (bool, bool) {
+    // Plegar es cosa del patrón: en el árbol todavía no hay pliegues.
+    let editing = stage == DesignStage::Pattern;
+    let viewing = stage == DesignStage::Viewer;
     match action {
-        UiAction::ToggleEditor => (true, editing),
+        UiAction::StageTree => (true, stage == DesignStage::Tree),
+        UiAction::StagePattern => (true, editing),
+        UiAction::ToggleEditor => (true, viewing),
         UiAction::BuildFromSketch => (editing, false),
         // Plegado por física: alternativa al rígido, solo en el editor.
         UiAction::FoldPhysics => (editing, false),
         // «Cancelar» solo existe mientras se calcula, en cualquiera de las dos vistas.
         UiAction::CancelBuild => (computing, false),
-        // Editar el patrón visible: solo tiene sentido EN 3D.
-        UiAction::EditCurrentPattern => (!editing, false),
-        UiAction::ToggleFoldPlayback => (!editing, false),
-        // Simular física: solo en 3D, como el plegado (8.7).
-        UiAction::SimulatePhysics => (!editing, false),
         _ => (true, false),
     }
 }
@@ -718,7 +812,7 @@ fn status_bar(
     ctx: &egui::Context,
     inference: &InferenceStateRes,
     editor_feedback: &EditorFeedbackRes,
-    editor_mode: &EditorModeRes,
+    stage: DesignStage,
     pen: &EditorPenRes,
     cursor: &EditorCursorRes,
     file_status: &crate::file_io::FileStatusRes,
@@ -726,33 +820,32 @@ fn status_bar(
     let mut cancel_clicked = false;
     egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
         ui.horizontal(|ui| {
-            ui.label(if editor_mode.0 { "Editor 2D" } else { "Visor 3D" });
+            ui.label(match stage {
+                DesignStage::Tree => "Árbol",
+                DesignStage::Pattern => "Patrón 2D",
+                DesignStage::Viewer => "Vista 3D",
+            });
             if let Some(msg) = &file_status.0 {
                 ui.separator();
                 // Un resumen largo se recorta al ancho que queda (no desborda la ventana) y
                 // el texto completo sale al pasar el raton.
                 ui.add(egui::Label::new(msg.as_str()).truncate()).on_hover_text(msg.as_str());
             }
-            if editor_mode.0 {
+            // Mientras se calcula, el sitio es para «Cancelar»: en una ventana estrecha se saldría.
+            let computing = editor_feedback.0 == BuildFeedback::Computing;
+            if stage == DesignStage::Pattern && !computing {
                 // Lectura en vivo del cursor (6.4): la regla más útil.
                 if let Some((x, y)) = cursor.0 {
                     ui.separator();
                     ui.monospace(format!("({x:.3}, {y:.3})"));
                 }
                 ui.separator();
+                let p = theme::of(ui.ctx());
                 let (label, color) = match pen.0 {
-                    SegmentAssignment::Mountain => {
-                        ("Pluma: montaña", egui::Color32::from_rgb(217, 64, 51))
-                    }
-                    SegmentAssignment::Valley => {
-                        ("Pluma: valle", egui::Color32::from_rgb(51, 115, 230))
-                    }
-                    SegmentAssignment::Cut => {
-                        ("Pluma: corte", egui::Color32::from_rgb(158, 89, 217))
-                    }
-                    SegmentAssignment::Unfolded => {
-                        ("Pluma: sin plegar", egui::Color32::from_rgb(140, 140, 148))
-                    }
+                    SegmentAssignment::Mountain => ("Pluma: montaña", p.mountain),
+                    SegmentAssignment::Valley => ("Pluma: valle", p.valley),
+                    SegmentAssignment::Cut => ("Pluma: corte", p.cut),
+                    SegmentAssignment::Unfolded => ("Pluma: sin plegar", p.reference),
                 };
                 ui.colored_label(color, label);
             }
@@ -765,10 +858,7 @@ fn status_bar(
                 }
                 InferenceState::Error(reason) => {
                     ui.separator();
-                    ui.colored_label(
-                        egui::Color32::from_rgb(230, 130, 60),
-                        format!("IA: {reason}"),
-                    );
+                    ui.colored_label(theme::of(ui.ctx()).warning, format!("IA: {reason}"));
                 }
             }
             // «Calculando» es corto y va en la fila; el rechazo y el aviso son
@@ -780,7 +870,7 @@ fn status_bar(
                     ui.label("Calculando el plegado…");
                     // Misma accion y misma regla de visibilidad que el boton de la barra de
                     // herramientas (`toolbar_entry`): solo existe mientras se calcula.
-                    if toolbar_entry(UiAction::CancelBuild, editor_mode.0, true).0
+                    if toolbar_entry(UiAction::CancelBuild, stage, true).0
                         && ui.button("Cancelar").clicked()
                     {
                         cancel_clicked = true;
@@ -804,7 +894,12 @@ fn status_bar(
                 .max_height(NOTE_MAX_HEIGHT)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    ui.add(egui::Label::new(egui::RichText::new(text).color(kind.color())).wrap());
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(text).color(kind.color(&theme::of(ui.ctx()))),
+                        )
+                        .wrap(),
+                    );
                 });
         }
     });
@@ -824,10 +919,10 @@ enum NoteKind {
 }
 
 impl NoteKind {
-    fn color(self) -> egui::Color32 {
+    fn color(self, p: &theme::Palette) -> egui::Color32 {
         match self {
-            NoteKind::Rejected => egui::Color32::from_rgb(230, 90, 80),
-            NoteKind::Warning => egui::Color32::from_rgb(230, 170, 60),
+            NoteKind::Rejected => p.error,
+            NoteKind::Warning => p.warning,
         }
     }
 }
@@ -940,15 +1035,29 @@ mod feedback_note_tests {
     /// cualquiera de las dos vistas; y el resto de la barra no cambia por calcular.
     #[test]
     fn the_cancel_button_exists_only_while_computing() {
-        for editing in [true, false] {
-            assert!(!toolbar_entry(UiAction::CancelBuild, editing, false).0, "en reposo no se ve");
-            assert!(toolbar_entry(UiAction::CancelBuild, editing, true).0, "calculando se ve");
+        for stage in DesignStage::ORDER {
+            assert!(!toolbar_entry(UiAction::CancelBuild, stage, false).0, "en reposo no se ve");
+            assert!(toolbar_entry(UiAction::CancelBuild, stage, true).0, "calculando se ve");
         }
         // Lo demás sigue como estaba.
-        assert_eq!(toolbar_entry(UiAction::BuildFromSketch, true, true), (true, false));
-        assert_eq!(toolbar_entry(UiAction::BuildFromSketch, false, false), (false, false));
-        assert_eq!(toolbar_entry(UiAction::ToggleEditor, true, false), (true, true));
-        assert_eq!(toolbar_entry(UiAction::EditCurrentPattern, false, true), (true, false));
+        let (pattern, viewer) = (DesignStage::Pattern, DesignStage::Viewer);
+        assert_eq!(toolbar_entry(UiAction::BuildFromSketch, pattern, true), (true, false));
+        assert_eq!(toolbar_entry(UiAction::BuildFromSketch, viewer, false), (false, false));
+    }
+
+    /// GARANTIZA: las tres pestañas se ven siempre y solo una está activa; en el árbol no se
+    /// ofrece plegar, porque aún no hay pliegues.
+    #[test]
+    fn the_three_tabs_are_always_there_and_exactly_one_is_active() {
+        let tabs = [UiAction::StageTree, UiAction::StagePattern, UiAction::ToggleEditor];
+        for (k, stage) in DesignStage::ORDER.into_iter().enumerate() {
+            let seen = tabs.map(|t| toolbar_entry(t, stage, false));
+            assert!(seen.iter().all(|s| s.0), "{stage:?}");
+            assert_eq!(seen.map(|s| s.1), [k == 0, k == 1, k == 2], "{stage:?}");
+        }
+        for action in [UiAction::BuildFromSketch, UiAction::FoldPhysics] {
+            assert!(!toolbar_entry(action, DesignStage::Tree, false).0);
+        }
     }
 
     /// Sin texto que mostrar no se reserva fila: ni calculando, ni en reposo.
@@ -1107,7 +1216,7 @@ mod status_bar_tests {
                 ctx,
                 &InferenceStateRes::default(),
                 &EditorFeedbackRes::default(),
-                &EditorModeRes(true),
+                DesignStage::Pattern,
                 &EditorPenRes(SegmentAssignment::Mountain),
                 &EditorCursorRes(None),
                 &estado,
@@ -1152,7 +1261,7 @@ mod status_bar_tests {
                 ctx,
                 &InferenceStateRes::default(),
                 &EditorFeedbackRes(feedback.clone()),
-                &EditorModeRes(true),
+                DesignStage::Pattern,
                 &EditorPenRes(SegmentAssignment::Mountain),
                 &EditorCursorRes(None),
                 &FileStatusRes(None),
@@ -1178,8 +1287,12 @@ mod status_bar_tests {
                 shapes = fotograma_con(&ctx, feedback.clone(), f64::from(i) * 0.05, vec![]).0;
             }
             let visible = texto_en(&shapes, "Cancelar").is_some();
-            let regla =
-                toolbar_entry(UiAction::CancelBuild, true, feedback == BuildFeedback::Computing).0;
+            let regla = toolbar_entry(
+                UiAction::CancelBuild,
+                DesignStage::Pattern,
+                feedback == BuildFeedback::Computing,
+            )
+            .0;
             assert_eq!(visible, regla, "{feedback:?}");
         }
         let ctx = egui::Context::default();

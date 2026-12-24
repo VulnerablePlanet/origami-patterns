@@ -1066,10 +1066,10 @@ pub fn paint_project_header(
     }
     paint_project_name(ui, session);
     let color = match indicator {
-        SaveIndicator::Saved => egui::Color32::from_rgb(90, 160, 90),
-        SaveIndicator::Saving | SaveIndicator::Unsaved => egui::Color32::from_rgb(200, 160, 60),
-        SaveIndicator::ReadOnly => egui::Color32::GRAY,
-        SaveIndicator::Error => egui::Color32::from_rgb(210, 70, 60),
+        SaveIndicator::Saved => crate::theme::of(ui.ctx()).ok,
+        SaveIndicator::Saving | SaveIndicator::Unsaved => crate::theme::of(ui.ctx()).warning,
+        SaveIndicator::ReadOnly => crate::theme::of(ui.ctx()).text_weak,
+        SaveIndicator::Error => crate::theme::of(ui.ctx()).error,
     };
     let label = paint_indicator(ui, indicator, color);
     // El detalle (por qué falló) en un globo.
@@ -1177,7 +1177,7 @@ fn paint_leave_dialog(
             ui.set_max_width(ancho);
             for line in &dialog.lines {
                 let color = if line.danger {
-                    egui::Color32::from_rgb(210, 70, 60)
+                    crate::theme::of(ui.ctx()).error
                 } else {
                     ui.visuals().text_color()
                 };
@@ -1234,7 +1234,7 @@ fn paint_project_name(ui: &mut egui::Ui, session: &mut ProjectSessionRes) {
         }
     }
     if let Some(notice) = session.rename_notice() {
-        ui.colored_label(egui::Color32::from_rgb(220, 170, 60), notice);
+        ui.colored_label(crate::theme::of(ui.ctx()).warning, notice);
     }
 }
 

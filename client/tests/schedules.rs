@@ -51,6 +51,10 @@ fn app() -> App {
         .init_asset::<Image>()
         .init_asset::<bevy::gizmos::GizmoAsset>();
     app.add_plugins(ClientPlugin);
+    // Se añade en `main` y no en `ClientPlugin`: aquí también, o un conflicto de orden solo se
+    // vería al arrancar. Sin carpeta de ajustes: apagado, no abre ningún puerto.
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_plugins(client::agents::AgentsPlugin::with_config_dir(None));
 
     app.init_resource::<Probes>()
         .add_systems(
@@ -204,11 +208,12 @@ fn los_sistemas_de_la_vista_3d_estan_registrados_en_la_app_real() {
         "apply_paper_opacity",
         "apply_paper_texture",
         "drive_mv_assign",
+        "fold_tools_input",
         "draw_mv_assign_marks_2d",
     ] {
         debe(&update, nombre, "Update");
     }
-    debe(&egui, "fold_panel", "EguiPrimaryContextPass");
+    debe(&egui, "fold_view_ui", "EguiPrimaryContextPass");
     debe(&startup, "setup_track_view", "Startup");
     debe(&startup, "setup_appearance_surfaces", "Startup");
 }

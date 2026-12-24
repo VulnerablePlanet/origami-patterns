@@ -411,7 +411,8 @@ fn manifiesto_ok(b: &Banco, version: &str) {
         assert_eq!(p.format, formato);
     }
     let v: serde_json::Value = serde_json::from_str(&json).unwrap();
-    let claves: Vec<&String> = v["platforms"].as_object().unwrap().keys().collect();
+    let mut claves: Vec<&String> = v["platforms"].as_object().unwrap().keys().collect();
+    claves.sort(); // el orden no significa nada, y depende de como se compile `serde_json`
     assert_eq!(claves, ["linux-x86_64", "windows-x86_64"], "el .deb se firma pero no se anuncia");
     assert_eq!(v["version"], version);
     assert_eq!(v["notes"], format!("Origami Patterns v{version}"));

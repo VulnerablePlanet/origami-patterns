@@ -80,11 +80,11 @@ impl std::fmt::Display for SketchError {
             SketchError::DuplicateEdge { a, b } => write!(f, "los nodos {a} y {b} ya están unidos"),
             SketchError::WouldCreateCycle { a, b } => write!(
                 f,
-                "unir {a} con {b} cerraría un CICLO, y un árbol no tiene ciclos:                  cada punta debe colgar de un solo camino"
+                "unir {a} con {b} cerraría un CICLO, y un árbol no tiene ciclos: cada punta debe colgar de un solo camino"
             ),
             SketchError::WouldDisconnect(n, degree) => write!(
                 f,
-                "el nodo {n} es interior (une {degree} huesos); borrarlo partiría el muñeco                  en trozos sueltos. Borra antes las puntas que cuelgan de él"
+                "el nodo {n} es interior (une {degree} huesos); borrarlo partiría el muñeco en trozos sueltos. Borra antes las puntas que cuelgan de él"
             ),
             SketchError::ZeroLength { a, b } => {
                 write!(f, "el hueso {a}–{b} tiene longitud cero: separa los nodos")
@@ -129,10 +129,49 @@ impl SketchStatus {
 /// Invariante mantenido por las operaciones: el grafo NUNCA tiene ciclos ni
 /// aristas repetidas. Puede estar DESCONECTADO (nodos sueltos a mitad de
 /// dibujo); eso lo reporta [`SketchStatus`], no se prohíbe.
-#[derive(Debug, Clone, Default, PartialEq)]
+///
+/// Se guarda con el proyecto (`EditorDocument::tree`). El archivo puede venir editado a
+/// mano, así que se lee por [`TreeSketchFile`], que rehace el boceto con las operaciones
+/// de siempre: un archivo con ciclos o índices fuera de rango no llega a existir aquí.
+#[derive(Debug, Clone, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "TreeSketchFile", into = "TreeSketchFile")]
 pub struct TreeSketch {
-    nodes: Vec<Point2<f64>>,
-    edges: Vec<SketchEdge>,
+    pub(crate) nodes: Vec<Point2<f64>>,
+    pub(crate) edges: Vec<SketchEdge>,
+}
+
+/// El boceto tal como va en el archivo: posiciones y pares de nodos.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct TreeSketchFile {
+    nodes: Vec<[f64; 2]>,
+    bones: Vec<[usize; 2]>,
+}
+
+impl From<TreeSketch> for TreeSketchFile {
+    fn from(s: TreeSketch) -> Self {
+        TreeSketchFile {
+            nodes: s.nodes.iter().map(|p| [p.x, p.y]).collect(),
+            bones: s.edges.iter().map(|e| [e.a, e.b]).collect(),
+        }
+    }
+}
+
+impl TryFrom<TreeSketchFile> for TreeSketch {
+    type Error = String;
+
+    fn try_from(file: TreeSketchFile) -> Result<Self, String> {
+        let mut sketch = TreeSketch::new();
+        for [x, y] in file.nodes {
+            if !x.is_finite() || !y.is_finite() {
+                return Err("el árbol tiene una posición no finita".to_string());
+            }
+            sketch.add_node(Point2::new(x, y));
+        }
+        for [a, b] in file.bones {
+            sketch.connect(a, b).map_err(|e| format!("árbol inválido: {e}"))?;
+        }
+        Ok(sketch)
+    }
 }
 
 impl TreeSketch {
@@ -267,7 +306,7 @@ impl TreeSketch {
         self.edges.iter().filter(|e| e.a == i || e.b == i).count()
     }
 
-    fn edge_between(&self, a: usize, b: usize) -> Option<usize> {
+    pub(crate) fn edge_between(&self, a: usize, b: usize) -> Option<usize> {
         self.edges.iter().position(|e| (e.a == a && e.b == b) || (e.a == b && e.b == a))
     }
 

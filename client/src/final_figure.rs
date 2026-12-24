@@ -340,7 +340,7 @@ pub fn failure_of_planar(err: &PlanarError) -> FigureFailure {
         .collect();
     FigureFailure {
         blame: Blame::Pattern,
-        summary: format!("El patrón tiene un error: el dibujo no forma un patrón ({err})."),
+        summary: "El patrón tiene un error: hay que corregir el dibujo para poder plegarlo.".into(),
         items,
     }
 }
@@ -799,7 +799,7 @@ pub struct FinalFigureRes {
     pub drives: bool,
     /// Triángulos que se atraviesan en el fotograma que se ve (lo fija `sync_track_view`).
     pub penetrating: usize,
-    /// Casilla «Marcar traspaso»: ¿se pinta en rojo el papel que se atraviesa en el fotograma
+    /// Casilla «Resaltar los cruces»: ¿se pinta en rojo el papel que se atraviesa en el fotograma
     /// que se ve? Por defecto NO (marca de diagnóstico; el aviso del panel es textual). Solo
     /// cambia lo que se ve, no el cálculo.
     pub mark_penetration: bool,
@@ -1439,6 +1439,8 @@ mod tests {
         let located = failure_of_planar(&PlanarError::DanglingCrease { x: 0.25, y: 0.5 });
         assert_eq!(located.blame, Blame::Pattern);
         assert_eq!(located.items[0].focus_point(), Some((0.25, 0.5)));
+        // El sitio se señala; no se dicta con coordenadas.
+        assert!(!located.items[0].text.contains(|c: char| c.is_ascii_digit()));
         let unlocated = failure_of_planar(&PlanarError::Disconnected);
         assert_eq!(unlocated.blame, Blame::Pattern);
         assert_eq!(unlocated.unlocated(), 1);
@@ -2813,7 +2815,7 @@ mod tests {
         assert!(matches!(res.track, TrackState::Approximate { hash: 9, .. }), "{:?}", res.track);
     }
 
-    /// GARANTIZA: «Marcar traspaso» viene DESACTIVADA por defecto: el papel no se pinta nunca en
+    /// GARANTIZA: «Resaltar los cruces» viene DESACTIVADA por defecto: el papel no se pinta nunca en
     /// rojo salvo que el usuario active la marca de diagnóstico.
     #[test]
     fn the_penetration_marks_are_off_by_default() {
