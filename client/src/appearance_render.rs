@@ -433,6 +433,9 @@ mod tests {
         world.insert_resource(FinalFigureRes::default());
         world.insert_resource(RenderAppearance::default());
         world.init_resource::<TrackCache>();
+        let mut built = crate::build_task::Built3dRes::default();
+        built.show_foreign(crate::build_task::ForeignModel::Preset);
+        world.insert_resource(built);
         let natural = world.spawn((PaperSurface, Visibility::Inherited)).id();
         let side = world.spawn((PaperSide, Visibility::Hidden)).id();
 
@@ -458,6 +461,32 @@ mod tests {
         step(&mut world);
         assert_eq!(*world.get::<Visibility>(natural).unwrap(), Visibility::Inherited);
         assert_eq!(*world.get::<Visibility>(side).unwrap(), Visibility::Hidden);
+    }
+
+    /// GARANTIZA: el ejemplo del arranque NO se enseña como si fuera el patrón del usuario. El
+    /// papel aparece cuando se construye uno, o cuando la pista del suyo está al mando.
+    #[test]
+    fn el_papel_de_ejemplo_no_se_ve() {
+        use crate::build_task::{Built3dRes, ForeignModel};
+        let mut world = World::new();
+        world.insert_resource(crate::editor_ui::EditorModeRes(false));
+        world.insert_resource(FinalFigureRes::default());
+        world.insert_resource(RenderAppearance::default());
+        world.init_resource::<Built3dRes>();
+        let paper = world.spawn((PaperSurface, Visibility::Inherited)).id();
+        let seen = |world: &mut World| {
+            world.run_system_once(crate::editor_ui::editor_visibility).unwrap();
+            *world.get::<Visibility>(paper).unwrap() != Visibility::Hidden
+        };
+        assert!(!seen(&mut world), "recién abierto: el ejemplo");
+        world.resource_mut::<FinalFigureRes>().drives = true;
+        assert!(seen(&mut world), "la pista del documento");
+        world.resource_mut::<FinalFigureRes>().drives = false;
+        assert!(!seen(&mut world));
+        world.resource_mut::<Built3dRes>().show_foreign(ForeignModel::Preset);
+        assert!(seen(&mut world), "algo que se pidió ver");
+        world.resource_mut::<Built3dRes>().invalidate();
+        assert!(seen(&mut world), "olvidar el origen (F5) no borra el papel");
     }
 
     /// GARANTIZA, con el sistema real: «Capas por color» pinta el papel de la pista con el color de

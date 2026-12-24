@@ -141,21 +141,19 @@ Comprobado el 2026-12-24 con `trunk build --release` y Chrome en Windows:
 | Plegado 3D completo, de 0 a 100 % | Funciona, calculado en el Web Worker en alrededor de un minuto |
 | El proyecto sigue ahí al recargar | Sí |
 | Tamaño | 43,7 MB; 12,5 MB comprimida |
-| Publicada | **No.** No hay ninguna dirección ni paso que la suba |
+| Publicada | **No.** El paso que la sube (`web.yml`) solo se lanza a mano |
 
 Sin comprobar: Firefox, Safari, móviles y tabletas.
 
-Antes de publicarla hay que resolver:
+Lo que impedía publicarla, resuelto en `openspec/changes/web-beta`:
 
-1. **La página sale en negro mientras descarga.** Hace falta un indicador de carga y un mensaje si el
-   navegador no sirve o algo falla.
-2. **La ruta.** El paquete espera estar en la raíz del dominio; en una subcarpeta queda en negro si no
-   se compila con `--public-url`.
-3. **Los fallos no se guardan** en ningún sitio (sección 7).
-4. **Mientras se calcula el plegado se ve un papel de ejemplo**, no el del usuario. Se vio en la web
-   al entrar en «Vista 3D» sin simular antes; falta mirar si pasa en el escritorio.
-5. **Compilarla siempre en el CI.** Hecha en un equipo personal, el archivo lleva dentro rutas con el
-   nombre de su usuario.
+1. **Pantalla de carga** con el avance, y un mensaje si el navegador no sirve o la descarga falla.
+2. **La subcarpeta:** se compila con `--public-url`, y el cálculo del plegado busca sus archivos junto
+   a la página y no en la raíz del dominio.
+3. **Los fallos se guardan en el navegador** y se ofrecen para reportar al volver.
+4. **El 3D ya no enseña un papel de ejemplo** mientras calcula. También pasaba en escritorio.
+5. **`web.yml`** la compila siempre en GitHub y la publica solo a mano, desde `main`. Hecha en un equipo
+   personal, el archivo lleva dentro rutas con el nombre de su usuario.
 
 ### Dónde alojarla
 
