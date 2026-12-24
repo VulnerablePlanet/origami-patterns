@@ -257,7 +257,7 @@ impl LayerSteps {
         blend_at(&us, bar)
     }
 
-    /// Capas (fraccionarias en la ventana) del triángulo `tri`: «Densidad de capas».
+    /// Capas (fraccionarias en la ventana) del triángulo `tri`: «Sombreado por capas».
     pub fn shown(&self, tri: usize, b: StepBlend) -> f32 {
         let (from, to, w) = self.pair(tri, b);
         (1.0 - w) * from.max(1) as f32 + w * to.max(1) as f32

@@ -141,9 +141,6 @@ pub fn switch_root(world: &mut World, path: PathBuf) {
 
 /// Un paso del conductor, una vez por fotograma.
 pub fn folder_settings_driver(world: &mut World) {
-    if world.resource_mut::<ProjectsScreenRes>().take_folder_request() {
-        world.resource_mut::<FolderSettingsRes>().open();
-    }
     let mut switch = None;
     let mut explorer_error = None;
     let mut working = false;

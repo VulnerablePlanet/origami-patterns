@@ -87,6 +87,11 @@ impl ViewMode {
         ViewMode::LayerAlpha,
     ];
 
+    /// Los modos de capas que ofrece la vista 3D. «Número de capas por color» sigue en el código
+    /// pero OCULTO: los programas de origami enseñan el papel plegado por transparencia o por sus
+    /// dos caras, y no se encontró ninguno que coloree por número de capas.
+    pub const LAYERS_OFFERED: [ViewMode; 2] = [ViewMode::LayerDensity, ViewMode::LayerAlpha];
+
     /// Nombre en el selector.
     pub fn label(self) -> &'static str {
         match self {
@@ -94,8 +99,8 @@ impl ViewMode {
             ViewMode::FrontBack => "Anverso / reverso",
             ViewMode::FaceOrientation => "Orientación de las caras",
             ViewMode::LayerColor => "Número de capas por color",
-            ViewMode::LayerDensity => "Densidad de capas",
-            ViewMode::LayerAlpha => "Capas por transparencia",
+            ViewMode::LayerDensity => "Sombreado por capas",
+            ViewMode::LayerAlpha => "Transparencia",
         }
     }
 
@@ -147,7 +152,7 @@ impl ViewMode {
     }
 
     /// Si pinta el papel de la pista con los datos de capas que se calculan bajo demanda
-    /// (`layers_job`): «Número de capas por color» y «Densidad de capas».
+    /// (`layers_job`): «Número de capas por color» y «Sombreado por capas».
     pub fn needs_track_layers(self) -> bool {
         matches!(self, ViewMode::LayerColor | ViewMode::LayerDensity)
     }
@@ -200,7 +205,7 @@ pub struct RenderAppearance {
     pub ambient: f32,
     pub diffuse: f32,
     pub alpha_per_layer: f32,
-    /// Color base de «Densidad de capas»: de él salen el tono y la intensidad de la paleta de 5
+    /// Color base de «Sombreado por capas»: de él salen el tono y la intensidad de la paleta de 5
     /// niveles (ver [`crate::layer_shading`]).
     pub layer_base: [u8; 3],
     /// El modo que había antes de encender «Sombrear por capas» (para devolverlo al apagarlo). Se
@@ -256,12 +261,12 @@ impl RenderAppearance {
         app
     }
 
-    /// ¿Está encendido «Sombrear por capas» (el modo «Densidad de capas»)?
+    /// ¿Está encendido «Sombrear por capas» (el modo «Sombreado por capas»)?
     pub fn layer_shading(&self) -> bool {
         self.mode == ViewMode::LayerDensity
     }
 
-    /// El interruptor «Sombrear por capas»: encenderlo elige «Densidad de capas» y recuerda el
+    /// El interruptor «Sombrear por capas»: encenderlo elige «Sombreado por capas» y recuerda el
     /// modo anterior; apagarlo lo devuelve (o el natural si no había otro).
     pub fn set_layer_shading(&mut self, on: bool) {
         match (on, self.layer_shading()) {
@@ -276,7 +281,7 @@ impl RenderAppearance {
 
     /// Por qué `mode` no se puede usar ahora (`None` = disponible).
     pub fn unavailable_reason(mode: ViewMode, support: LayerSupport) -> Option<&'static str> {
-        // «Capas por color» y «Densidad de capas» pintan el papel de la pista en todo el recorrido
+        // «Capas por color» y «Sombreado por capas» pintan el papel de la pista en todo el recorrido
         // (la primera con la capa FINAL de cada cara, la segunda con la política de
         // [`crate::layer_shading`]): solo piden que la pista gobierne, no la barra al 100 %.
         if matches!(mode, ViewMode::LayerColor | ViewMode::LayerDensity) {
@@ -458,7 +463,7 @@ pub fn face_colors(
     }
 }
 
-/// La tabla de color de «Densidad de capas» (solo en ese modo): se hace UNA vez por pasada.
+/// La tabla de color de «Sombreado por capas» (solo en ese modo): se hace UNA vez por pasada.
 fn density_lut(app: &RenderAppearance, mode: ViewMode) -> Option<crate::layer_shading::DensityLut> {
     (mode == ViewMode::LayerDensity).then(|| crate::layer_shading::DensityLut::new(app.layer_base))
 }
@@ -557,15 +562,16 @@ pub fn paper_side_colors_into(
     away.reserve(normals.len());
     let lut = density_lut(app, mode);
     for (tri, n) in normals.chunks_exact(3).enumerate() {
-        let normal = Vec3::from(n[0]);
-        let [color_toward, color_away] = match (mode, steps) {
-            (ViewMode::LayerColor, Some((steps, blend))) => step_pair_colors(steps, blend, tri),
-            _ => {
-                let layer = if mode == ViewMode::LayerColor { 0 } else { 1 };
-                colors_of(app, lut.as_ref(), mode, normal, false, layer, 1)
-            }
-        };
-        for _ in 0..3 {
+        // La luz, en cada ESQUINA: con la de una sola para todo el triángulo, las aristas internas
+        // de la malla se veían como pliegues que no están en el patrón.
+        for corner in n {
+            let [color_toward, color_away] = match (mode, steps) {
+                (ViewMode::LayerColor, Some((steps, blend))) => step_pair_colors(steps, blend, tri),
+                _ => {
+                    let layer = if mode == ViewMode::LayerColor { 0 } else { 1 };
+                    colors_of(app, lut.as_ref(), mode, Vec3::from(*corner), false, layer, 1)
+                }
+            };
             toward.push(color_toward);
             away.push(color_away);
         }
@@ -813,7 +819,7 @@ mod tests {
         assert_eq!(gray_for_layers(2, 7.0), 0, "alfa fuera de rango se acota");
     }
 
-    /// GARANTIZA: «Densidad de capas» se pinta con la paleta del color base ELEGIDO (otro color =
+    /// GARANTIZA: «Sombreado por capas» se pinta con la paleta del color base ELEGIDO (otro color =
     /// otros tonos), con el nivel que corresponde a las capas reales de la región, y el color
     /// por defecto es el azul de la referencia.
     #[test]
@@ -830,7 +836,7 @@ mod tests {
         assert!(one[0][0] > d[0][0], "1 capa es más claro que 3");
     }
 
-    /// GARANTIZA: el interruptor «Sombrear por capas» enciende «Densidad de capas», apagarlo
+    /// GARANTIZA: el interruptor «Sombrear por capas» enciende «Sombreado por capas», apagarlo
     /// devuelve el modo que había antes (o el natural), y encenderlo dos veces no pierde ese modo.
     #[test]
     fn the_layer_shading_switch_remembers_the_previous_mode() {
@@ -1274,7 +1280,7 @@ mod tests {
         }
     }
 
-    /// GARANTIZA: los textos de «Densidad de capas» y «Número de capas por color» ya no hablan de
+    /// GARANTIZA: los textos de «Sombreado por capas» y «Número de capas por color» ya no hablan de
     /// aproximación: es exacto en cada estado plano.
     #[test]
     fn la_explicacion_de_la_densidad_no_dice_aproximacion() {
@@ -1390,6 +1396,24 @@ mod tests {
         paper_side_colors_into(&mut t, &mut a, &normals, &app, ViewMode::FaceOrientation, None);
         assert_eq!((t.as_ptr(), a.as_ptr()), (pt, pa), "sin reservar de nuevo");
         assert_eq!(t.len(), 6);
+    }
+
+    /// GARANTIZA: dos triángulos de la misma cara (misma normal en los nodos que comparten) salen
+    /// con el mismo color a los dos lados de su arista: no se ve un pliegue fantasma.
+    #[test]
+    fn an_edge_inside_a_face_does_not_show_as_a_fold() {
+        let l = light_direction();
+        let (a, b) = (l.to_array(), l.any_orthonormal_vector().to_array());
+        let shared = (l + l.any_orthonormal_vector() * 0.3).normalize().to_array();
+        // la arista común son las esquinas 1 y 2 del primero, y 1 y 0 del segundo
+        let normals = [a, shared, shared, shared, shared, b];
+        for mode in [ViewMode::FrontBack, ViewMode::FaceOrientation, ViewMode::LayerDensity] {
+            let app = RenderAppearance::default();
+            let (mut t, mut w) = (Vec::new(), Vec::new());
+            paper_side_colors_into(&mut t, &mut w, &normals, &app, mode, None);
+            assert_eq!((t[1], t[2], w[1]), (t[4], t[3], w[4]), "{mode:?}");
+            assert_ne!(t[0], t[5], "{mode:?}: la luz sí cambia a lo largo de la cara");
+        }
     }
 
     /// GARANTIZA: cada modo declara si es físico o ilustrativo y todos tienen texto.

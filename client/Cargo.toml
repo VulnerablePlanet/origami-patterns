@@ -124,6 +124,9 @@ ehttp = { version = "0.7", default-features = false }
 # cobertura Unicode completa: la restricción ASCII de las etiquetas pasa a
 # ser solo compatibilidad histórica).
 bevy_egui = "0.39"
+# Iconos de la interfaz (Phosphor, MIT), como fuente de egui. La 0.11 es la que casa con
+# egui 0.33, el de `bevy_egui` 0.39. Solo el trazo normal: cada variante pesa medio mega.
+egui-phosphor = "0.11"
 
 # Bevy con features MÍNIMAS para acortar la compilación: ventana + render 3D
 # (PBR) + gizmos + UI con texto (4.4). Sin audio, sin glTF, sin animación.
@@ -207,6 +210,11 @@ rfd = "0.15"
 # features por defecto para no cambiar las de bevy_winit.
 winit = { version = "0.30", default-features = false }
 png = "0.18.1"
+# La imagen de referencia del árbol (`tree_picture.rs`). Decodificadores sueltos y no el crate `image`
+# con más opciones: cambiarle las opciones recompila Bevy entero. `zune-jpeg` ya está en el árbol.
+zune-jpeg = "0.5"
+zune-core = "0.5"
+image-webp = "0.2"
 # Carpetas del sistema (datos, configuración, documentos) para ubicar la carpeta
 # de proyectos. Solo escritorio: `project-store` no la pide, `PlatformDirs` la
 # rellena el cliente.
@@ -224,6 +232,14 @@ base64 = "0.22"
 # Verificacion de la firma minisign del paquete (cambio `actualizacion-automatica`, lote 2). Sin
 # dependencias propias; SOLO en la tabla nativa: la web no compila `update_check`.
 minisign-verify = "0.3"
+# Servidor MCP para agentes externos (ADR-0017). SOLO en la tabla nativa: arrastra tokio con red,
+# que no compila a wasm32, y un navegador no puede escuchar en un puerto.
+agent-tools = { path = "../agent-tools" }
+mcp-server = { path = "../mcp-server" }
+# Chat integrado con la clave de API del usuario (ADR-0018). Solo escritorio.
+agent-chat = { path = "../agent-chat" }
+# Pegar imágenes y archivos en el chat. Ya está en el árbol, con estas opciones, por `bevy_egui`.
+arboard = { version = "3.6", default-features = false, features = ["image-data"] }
 
 # Nativo: pool de hilos real (std::thread + atomics), no soportado en wasm32
 # sin atomics — por eso NO va en la tabla común de arriba.

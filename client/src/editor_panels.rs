@@ -12,13 +12,17 @@
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 
+use crate::confirm;
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{
     AxiomOutput, EditorAxiomToolRes, EditorClipboardRes, EditorConstraintStateRes,
-    EditorContextMenuRes, EditorDocumentRes, EditorFeedbackRes, EditorFocusRes, EditorGridViewRes,
-    EditorHistoryRes, EditorModeRes, EditorPenRes, EditorRejectionRes, EditorSelectionRes,
-    EditorStageRes, EditorTool, EditorToolPanels, EditorToolRes, EditorTreeRes,
+    EditorContextMenuRes, EditorDocumentRes, EditorFeedbackRes, EditorFocusRes, EditorHistoryRes,
+    EditorModeRes, EditorPenRes, EditorRejectionRes, EditorSelectionRes, EditorStageRes,
+    EditorTool, EditorToolPanels, EditorToolRes,
 };
+use crate::icons;
+use crate::theme;
+use crate::tool_palette::{self, entry, Entry, Look};
 use crate::ui::UiActionMsg;
 use crate::ui_panel::UiAction;
 use editor_core::axiom_tool::{Axiom, AxiomTool};
@@ -28,8 +32,6 @@ use editor_core::document::{
     GridSpec, GuideAxis, Paper,
 };
 use editor_core::selection::Selection2D;
-use editor_core::stage::DesignStage;
-use editor_core::tree_sketch;
 use engine::planar::SegmentAssignment;
 
 /// Operación pendiente sobre capas (recolectada durante el pintado para no
@@ -54,8 +56,6 @@ enum LayerOp {
 /// no da error, se pinta como un cuadro vacío, y así estuvieron los botones de
 /// voltear (⇄ U+21C4, ⇅ U+21C5) y el punto de estado de las restricciones
 /// (● U+25CF). Ver `every_ui_icon_has_a_glyph`.
-const FLIP_H_ICON: &str = "↔";
-const FLIP_V_ICON: &str = "↕";
 const STATUS_DOT: &str = "⏺";
 /// «Más acciones» de las tarjetas del gestor de proyectos. Era «⋯» (U+22EF):
 /// solo lo trae Hack, la fuente MONOESPACIADA, y un botón se pinta con la
@@ -71,14 +71,17 @@ pub(crate) const CLOSE_ICON: &str = "🗙";
 pub(crate) const PANEL_MIN_WIDTH: f32 = 220.0;
 pub(crate) const PANEL_MAX_WIDTH: f32 = 360.0;
 
-/// El panel izquierdo del editor: ancho acotado y contenido desplazable. El
+/// El panel de propiedades, a la derecha (las herramientas flotan a la izquierda): ancho acotado y contenido desplazable. El
 /// limite se sostiene aunque aparezca otro widget que no se parta.
 pub(crate) fn editor_side_panel<R>(
     ctx: &egui::Context,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) -> egui::InnerResponse<egui::containers::scroll_area::ScrollAreaOutput<R>> {
-    egui::SidePanel::left("editor_panel")
-        .default_width(230.0)
+    egui::SidePanel::right("editor_panel")
+        .default_width(272.0)
+        .frame(
+            egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(12, 10)),
+        )
         .width_range(PANEL_MIN_WIDTH..=PANEL_MAX_WIDTH)
         .show(ctx, |ui| {
             // `ScrollArea::vertical` EXPANDE su ancho al del contenido que no se
@@ -121,65 +124,79 @@ pub fn editor_panels(
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
-    if !mode.0 {
+    // La pestaña del árbol tiene su propio panel (`tree_view`).
+    if !mode.0 || !stage.0.current().pattern_is_interactive() {
         context_menu.0 = None;
         return Ok(());
     }
     let mut mutated = false;
 
+    let menus = &mut *panels.menus;
+    menus.follow(&mut panels.mv);
     editor_side_panel(ctx, |ui| {
-        ui.add_space(4.0);
-        let current = stage.0.current();
-        // UNA fila para todo: las tres herramientas de pliegue y el ARBOL.
-        // Hubo una barra de fases aparte y se retiró: el modelo por fases es
-        // correcto y se queda por dentro (es lo que atenúa y lo que decide qué
-        // panel se ve), pero gastaba una franja de pantalla para enseñar una
-        // secuencia que el usuario ya tiene clara. Modelo por dentro, un solo
-        // editor por fuera.
-        ui.horizontal_wrapped(|ui| {
-            let mut tool_button =
-                |ui: &mut egui::Ui, which: EditorTool, label: &str, act: UiAction| {
-                    let active = current == DesignStage::Pattern && tool.0 == which;
-                    if ui.selectable_label(active, label).clicked() {
-                        // Elegir una herramienta de pliegue SIGNIFICA querer ajustar
-                        // el patrón, así que también sale de la fase árbol. Sin esto
-                        // el click no hacía nada visible y parecía roto.
-                        writer.write(UiActionMsg(UiAction::StagePattern));
-                        writer.write(UiActionMsg(act));
-                    }
-                };
-            tool_button(ui, EditorTool::Select, "Sel (S)", UiAction::ToolSelect);
-            tool_button(ui, EditorTool::Draw, "Dibujar (D)", UiAction::ToolDraw);
-            tool_button(ui, EditorTool::Axiom, "Axiomas (A)", UiAction::ToolAxiom);
-            tool_button(ui, EditorTool::Hand, "Mano (H)", UiAction::ToolHand);
-            ui.separator();
-            if ui
-                .selectable_label(current == DesignStage::Tree, "Arbol (T)")
-                .on_hover_text(current_hint(DesignStage::Tree))
-                .clicked()
-            {
-                writer.write(UiActionMsg(UiAction::StageTree));
-            }
-        });
-        ui.separator();
-
         // Solo lectura (T17.1): el resto del panel se ve pero no se puede tocar. La
-        // herramienta y la fase de arriba siguen vivas (mirar no cambia el documento).
+        // barra de herramientas sigue viva (mirar no cambia el documento).
         if !session.allows_edits() {
             ui.disable();
         }
-        // FASE ÁRBOL (8.10): el panel es SUYO entero. Lo que se quería arreglar
-        // es exactamente esto — el árbol vivía apretado entre la pluma y las
-        // capas, que no pintan nada mientras describes la forma del modelo.
-        if current == DesignStage::Tree {
-            if tree_panel(ui, &mut panels.tree, document.0.paper_size()) {
-                writer.write(UiActionMsg(UiAction::DesignFromTree));
-            }
-            ui.add_space(6.0);
+        // Empezar de cero: arriba y con su nombre. Antes estaba al final del apartado «Papel».
+        let clear = confirm::danger(ui, icons::CLEAR, "Empezar de cero")
+            .min_size(egui::vec2(ui.available_width(), 28.0));
+        if ui
+            .add_enabled(!document.0.is_blank_sheet(), clear)
+            .on_hover_text("Deja una hoja cuadrada en blanco. Pregunta antes de borrar")
+            .on_disabled_hover_text("La hoja ya está en blanco")
+            .clicked()
+        {
+            menus.asking_clear = true;
+        }
+        ui.add_space(4.0);
+        // Axiomas de Huzita-Justin (6.6): lo primero, y solo con la herramienta activa. Cambiar
+        // de axioma reinicia los picks; el estado y la geometría son PUROS
+        // (editor_core::axiom_tool).
+        if tool.0 == EditorTool::Axiom {
+            icons::section(ui, icons::AXIOM, "Axioma", true, |ui| {
+                axiom_panel(ui, &mut panels.axiom)
+            });
             ui.separator();
-            let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0, &mut panels.view.0);
-            mutated |= paper_mutated;
-            if paper_reset {
+        }
+
+        // Lo elegido: medidas y operaciones. Las restricciones paramétricas (6.7) se construyen
+        // desde la selección, con la herramienta Seleccionar.
+        icons::section(ui, icons::SELECT, "Selección", true, |ui| {
+            let selected: Vec<ElementId> = selection.0.selected().to_vec();
+            match selected[..] {
+                [] => {
+                    ui.weak("Elige un trazo para ver sus medidas.");
+                    return;
+                }
+                [id] => mutated |= inspector_single(ui, &mut document.0, id),
+                _ => {
+                    ui.label(format!("{} elementos", selected.len()));
+                }
+            }
+            mutated |=
+                bulk_actions(ui, &mut document.0, &mut selection.0, &mut clipboard.0, selected);
+        });
+        if tool.0 == EditorTool::Select {
+            icons::section(ui, icons::CONSTRAINTS, "Restricciones", false, |ui| {
+                mutated |=
+                    constraints_panel(ui, &mut document.0, &selection.0, &mut panels.constraints);
+            });
+        }
+
+        ui.separator();
+        icons::section(ui, icons::LAYERS, "Capas", true, |ui| {
+            mutated |= layers_panel(ui, &mut document.0);
+        });
+    });
+
+    if menus.asking_clear {
+        let body = clear_warning(&document.0);
+        if let Some(yes) = confirm::ask(ctx, "¿Empezar de cero?", &body, "Borrar todo") {
+            menus.asking_clear = false;
+            if yes && session.allows_edits() && document.0.reset_to_blank_sheet().is_ok() {
+                mutated = true;
                 forget_the_old_drawing(
                     &mut rejection.0,
                     &mut feedback.0,
@@ -187,169 +204,81 @@ pub fn editor_panels(
                     &mut panels.view.0,
                 );
             }
-            return;
         }
+    }
 
-        // Pluma. Elegir pluma —por BOTÓN o por tecla M/V/X— significa querer
-        // DIBUJAR con ella, así que además activa la herramienta Dibujar. Sin
-        // esto, cambiar de pluma con la herramienta Seleccionar activa no hacía
-        // nada visible: el arrastre seguía siendo rubber-band y parecía que la
-        // pluma se hubiera «quedado pegada» en la anterior.
-        ui.add_space(6.0);
-        ui.label("Pluma");
-        ui.horizontal(|ui| {
-            let mut choose = |ui: &mut egui::Ui, which: SegmentAssignment, label: &str| {
-                if ui.selectable_label(pen.0 == which, label).clicked() {
-                    pen.0 = which;
-                    writer.write(UiActionMsg(UiAction::ToolDraw));
+    let canvas = ctx.available_rect();
+    let entries = pattern_tools(ctx, tool.0, pen.0, panels.grid_view.show, panels.marks.0);
+    let bar = tool_palette::show(ctx, canvas, true, &entries);
+    match bar.pressed {
+        Some(BarAction::Tool(action)) => {
+            writer.write(UiActionMsg(action));
+        }
+        // Elegir pluma —por BOTÓN o por tecla M/V/X— significa querer DIBUJAR con ella, así que
+        // además activa la herramienta Dibujar: con Seleccionar activa, cambiar solo la pluma no
+        // hacía nada visible.
+        Some(BarAction::Pen(which)) if session.allows_edits() => {
+            pen.0 = which;
+            writer.write(UiActionMsg(UiAction::ToolDraw));
+        }
+        Some(BarAction::Pen(_)) | None => {}
+        Some(BarAction::Menu(which)) => {
+            menus.open = (menus.open != Some(which)).then_some(which);
+        }
+        // Sin vista, el siguiente fotograma vuelve a encuadrar la hoja.
+        Some(BarAction::Fit) => panels.view.0 = None,
+    }
+
+    let open = menus.open.and_then(|m| Some((m, bar.place_of(&BarAction::Menu(m))?)));
+    if let Some((which, beside)) = open {
+        let (icon, title) = which.label();
+        let stay = tool_palette::popover(ctx, canvas, beside, icon, title, |ui| {
+            // En solo lectura se puede mirar: rejilla, marcas y vista no son del documento.
+            let editable = session.allows_edits();
+            match which {
+                BarMenu::Folds => {
+                    if !editable {
+                        ui.disable();
+                    }
+                    let site = crate::mv_assign_ui::mv_assign_panel(
+                        ui,
+                        &mut panels.mv,
+                        &document.0,
+                        selection.0.selected(),
+                    );
+                    // Pulsar un sitio del informe lo enfoca y CENTRA el lienzo en él (spec).
+                    if let Some(p) = site {
+                        focus.0 = Some(p);
+                        panels.view.0 = Some(crate::mv_assign_ui::center_view_on(
+                            panels.view.0,
+                            document.0.paper_extent(),
+                            p,
+                        ));
+                    }
                 }
-            };
-            choose(ui, SegmentAssignment::Mountain, "Montaña (M)");
-            choose(ui, SegmentAssignment::Valley, "Valle (V)");
-            choose(ui, SegmentAssignment::Cut, "Corte (X)");
+                BarMenu::Paper => {
+                    ui.add_enabled_ui(editable, |ui| mutated |= paper_panel(ui, &mut document.0));
+                    view_controls(ui, &mut panels.view.0);
+                }
+                BarMenu::Grid => {
+                    ui.add_enabled_ui(editable, |ui| mutated |= grid_panel(ui, &mut document.0));
+                    ui.add_enabled(
+                        document.0.grid_spec() != GridSpec::Off,
+                        egui::Checkbox::new(&mut panels.grid_view.show, "Verla en el lienzo"),
+                    );
+                }
+                BarMenu::Marks => {
+                    ui.checkbox(&mut panels.marks.0, "Ver marcas en el lienzo")
+                        .on_hover_text("Vértices que no se aplanan y sitios de un aviso");
+                    ui.add_space(4.0);
+                    color_legend(ui);
+                }
+            }
         });
-        color_legend(ui);
-
-        // Montes y valles: calcular la asignación (para los patrones que solo traen la
-        // estructura, como los PDF de Lang). El cálculo corre en `drive_mv_assign`.
-        ui.add_space(6.0);
-        ui.separator();
-        // Pulsar un sitio del informe lo enfoca y CENTRA el lienzo en él (spec).
-        if let Some(p) = crate::mv_assign_ui::mv_assign_panel(
-            ui,
-            &mut panels.mv,
-            &document.0,
-            selection.0.selected(),
-        ) {
-            focus.0 = Some(p);
-            panels.view.0 = Some(crate::mv_assign_ui::center_view_on(
-                panels.view.0,
-                document.0.paper_extent(),
-                p,
-            ));
+        if !stay {
+            menus.open = None;
         }
-
-        // Axiomas de Huzita-Justin (6.6): visible solo con la herramienta
-        // activa. Cambiar de axioma reinicia los picks; el estado y la
-        // geometría son PUROS (editor_core::axiom_tool).
-        if tool.0 == EditorTool::Axiom {
-            ui.add_space(6.0);
-            ui.separator();
-            axiom_panel(ui, &mut panels.axiom);
-        }
-
-        // Papel (7.0): forma y tamaño. Cambiarlo recorta la geometría al nuevo
-        // bbox (nunca la borra). Es estado del documento (viaja con el proyecto).
-        ui.add_space(6.0);
-        ui.separator();
-        let (paper_mutated, paper_reset) = paper_panel(ui, &mut document.0, &mut panels.view.0);
-        mutated |= paper_mutated;
-        if paper_reset {
-            forget_the_old_drawing(
-                &mut rejection.0,
-                &mut feedback.0,
-                &mut focus.0,
-                &mut panels.view.0,
-            );
-        }
-
-        // Rejilla configurable (6.4 + 7.1): divisiones, familias y visibilidad.
-        ui.add_space(6.0);
-        ui.separator();
-        mutated |= grid_panel(ui, &mut document.0, &mut panels.grid_view);
-        marks_toggle(ui, &mut panels.marks);
-
-        // Capas.
-        ui.add_space(6.0);
-        ui.separator();
-        ui.label("Capas");
-        let mut ops: Vec<LayerOp> = Vec::new();
-        let active = document.0.active_layer();
-        let layer_count = document.0.layers().len();
-        for layer in document.0.layers() {
-            ui.horizontal(|ui| {
-                let mut visible = layer.visible;
-                if ui.checkbox(&mut visible, "").on_hover_text("visible").changed() {
-                    ops.push(LayerOp::SetVisible(layer.id, visible));
-                }
-                let mut locked = layer.locked;
-                if ui.toggle_value(&mut locked, "B").on_hover_text("bloqueada").changed() {
-                    ops.push(LayerOp::SetLocked(layer.id, locked));
-                }
-                if ui.selectable_label(layer.id == active, &layer.name).clicked() {
-                    ops.push(LayerOp::SetActive(layer.id));
-                }
-                // Eliminar: deshabilitado con una sola capa (el documento
-                // siempre necesita una donde dibujar).
-                let can_remove = layer_count > 1;
-                if ui
-                    .add_enabled(can_remove, egui::Button::new("x").small())
-                    .on_hover_text("eliminar la capa y su contenido")
-                    .on_disabled_hover_text("no se puede eliminar la ultima capa")
-                    .clicked()
-                {
-                    ops.push(LayerOp::Remove(layer.id));
-                }
-            });
-        }
-        if ui.button("+ Nueva capa").clicked() {
-            ops.push(LayerOp::Add);
-        }
-        for op in ops {
-            let ok = match op {
-                LayerOp::SetActive(id) => document.0.set_active_layer(id).is_ok(),
-                LayerOp::SetVisible(id, v) => document.0.set_layer_visible(id, v).is_ok(),
-                LayerOp::SetLocked(id, l) => document.0.set_layer_locked(id, l).is_ok(),
-                LayerOp::Remove(id) => document.0.remove_layer(id).is_ok(),
-                LayerOp::Add => {
-                    let n = document.0.layers().len() + 1;
-                    document.0.add_layer(format!("Capa {n}"));
-                    true
-                }
-            };
-            mutated |= ok;
-        }
-
-        // Inspector.
-        ui.add_space(6.0);
-        ui.separator();
-        ui.label("Inspector");
-        let selected: Vec<ElementId> = selection.0.selected().to_vec();
-        match selected.as_slice() {
-            [] => {
-                ui.weak("Sin selección");
-            }
-            [id] => {
-                mutated |= inspector_single(ui, &mut document.0, *id);
-                mutated |= bulk_actions(
-                    ui,
-                    &mut document.0,
-                    &mut selection.0,
-                    &mut clipboard.0,
-                    vec![*id],
-                );
-            }
-            many => {
-                ui.label(format!("{} elementos", many.len()));
-                mutated |= bulk_actions(
-                    ui,
-                    &mut document.0,
-                    &mut selection.0,
-                    &mut clipboard.0,
-                    many.to_vec(),
-                );
-            }
-        }
-
-        // Restricciones paramétricas (6.7): en la herramienta Seleccionar,
-        // se construyen desde la selección y se resuelven aquí mismo.
-        if tool.0 == EditorTool::Select {
-            ui.add_space(6.0);
-            ui.separator();
-            mutated |=
-                constraints_panel(ui, &mut document.0, &selection.0, &mut panels.constraints);
-        }
-    });
+    }
 
     // Menú contextual (herramienta Seleccionar, RMB).
     if let Some((x, y)) = context_menu.0 {
@@ -454,12 +383,218 @@ pub fn editor_panels(
     Ok(())
 }
 
+/// Lo que hace cada botón de la barra flotante del patrón.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum BarAction {
+    Tool(UiAction),
+    Pen(SegmentAssignment),
+    Menu(BarMenu),
+    Fit,
+}
+
+/// Los botones de la barra que abren una ventanita de opciones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarMenu {
+    Folds,
+    Paper,
+    Grid,
+    Marks,
+}
+
+impl BarMenu {
+    fn label(self) -> (&'static str, &'static str) {
+        match self {
+            BarMenu::Folds => (icons::FOLDS, "Montes y valles"),
+            BarMenu::Paper => (icons::SHEET, "Papel y vista"),
+            BarMenu::Grid => (icons::GRID, "Rejilla"),
+            BarMenu::Marks => (icons::MARKS, "Colores y marcas"),
+        }
+    }
+}
+
+/// Qué ventanita de la barra está abierta (una como mucho) y si se está preguntando antes de
+/// empezar de cero.
+#[derive(Resource, Debug, Default)]
+pub struct EditorMenusRes {
+    pub open: Option<BarMenu>,
+    pub asking_clear: bool,
+}
+
+impl EditorMenusRes {
+    /// Abre «Montes y valles» si el editor lo pidió, y da la petición por atendida.
+    pub fn follow(&mut self, mv: &mut crate::mv_assign_ui::MvAssignRes) {
+        if std::mem::take(&mut mv.show_panel) {
+            self.open = Some(BarMenu::Folds);
+        }
+    }
+}
+
+/// Lo que se va a perder, contado.
+fn clear_warning(document: &EditorDocument) -> String {
+    let lines = match document.len() {
+        0 => "No hay trazos, pero se quitan".to_string(),
+        1 => "Se borra 1 trazo, junto con".to_string(),
+        n => format!("Se borran {n} trazos, junto con"),
+    };
+    format!(
+        "{lines} las guías, los recortes del papel y los ajustes de la rejilla. La hoja vuelve a \
+         ser cuadrada. Ctrl+Z lo recupera."
+    )
+}
+
+/// La barra flotante del patrón: herramientas, plumas (con el color de su pliegue) y vista.
+fn pattern_tools(
+    ctx: &egui::Context,
+    tool: EditorTool,
+    pen: SegmentAssignment,
+    grid: bool,
+    marks: bool,
+) -> Vec<Entry<BarAction>> {
+    let p = theme::of(ctx);
+    let lent = (ctx.input(|i| i.key_down(egui::Key::Space)) && !ctx.wants_keyboard_input())
+        .then_some(EditorTool::Hand);
+    let tool_entry = |icon, name, key, hint, which: EditorTool, action| {
+        entry(
+            icon,
+            name,
+            key,
+            hint,
+            Look::of_tool(which, &tool, lent.as_ref()),
+            BarAction::Tool(action),
+        )
+    };
+    let options = |which: BarMenu, hint, look| {
+        let (icon, name) = which.label();
+        tool_palette::menu(icon, name, hint, look, BarAction::Menu(which))
+    };
+    let pen_entry = |icon, name, key, which, tint| Entry::Button {
+        icon,
+        name,
+        key,
+        hint: "Pluma: elegirla activa Dibujar",
+        // La pluma solo está en uso mientras se dibuja; con otra herramienta, espera.
+        look: match (pen == which, tool == EditorTool::Draw && lent.is_none()) {
+            (true, true) => Look::InUse,
+            (true, false) => Look::Waiting,
+            _ => Look::Idle,
+        },
+        tint: Some(tint),
+        opens: false,
+        does: BarAction::Pen(which),
+    };
+    vec![
+        tool_entry(
+            icons::SELECT,
+            "Seleccionar",
+            "S",
+            "Elige y mueve trazos y extremos",
+            EditorTool::Select,
+            UiAction::ToolSelect,
+        ),
+        tool_entry(
+            icons::DRAW,
+            "Dibujar",
+            "D",
+            "Arrastra para trazar un pliegue con la pluma elegida",
+            EditorTool::Draw,
+            UiAction::ToolDraw,
+        ),
+        tool_entry(
+            icons::AXIOM,
+            "Axiomas",
+            "A",
+            "Construye pliegues a partir de puntos y rectas",
+            EditorTool::Axiom,
+            UiAction::ToolAxiom,
+        ),
+        tool_entry(
+            icons::HAND,
+            "Mano",
+            "H",
+            "Mueve el papel. También con Espacio o con el botón central",
+            EditorTool::Hand,
+            UiAction::ToolHand,
+        ),
+        Entry::Separator,
+        pen_entry(icons::MOUNTAIN, "Montaña", "M", SegmentAssignment::Mountain, p.mountain),
+        pen_entry(icons::VALLEY, "Valle", "V", SegmentAssignment::Valley, p.valley),
+        pen_entry(icons::CUT, "Corte", "X", SegmentAssignment::Cut, p.cut),
+        Entry::Separator,
+        options(BarMenu::Folds, "Calcular, invertir y revisar la asignación", Look::Idle),
+        options(BarMenu::Paper, "Tamaño, voltear y girar la vista", Look::Idle),
+        options(BarMenu::Grid, "Divisiones, diagonales y si se ve", Look::of_switch(grid)),
+        options(
+            BarMenu::Marks,
+            "Qué significa cada color y si se ven las marcas",
+            Look::of_switch(marks),
+        ),
+        Entry::Separator,
+        entry(icons::FIT, "Encuadrar el papel", "F", "", Look::Idle, BarAction::Fit),
+    ]
+}
+
+/// Panel de CAPAS: cuál recibe lo que se dibuja, cuáles se ven y cuáles están bloqueadas.
+/// Devuelve si mutó el documento.
+fn layers_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
+    let mut ops: Vec<LayerOp> = Vec::new();
+    let active = document.active_layer();
+    let layer_count = document.layers().len();
+    for layer in document.layers() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let (icon, label) = if layer.visible {
+                (icons::VISIBLE, "Ocultar")
+            } else {
+                (icons::HIDDEN, "Mostrar")
+            };
+            if icons::button(ui, icon, label, false).clicked() {
+                ops.push(LayerOp::SetVisible(layer.id, !layer.visible));
+            }
+            let (icon, label) = if layer.locked {
+                (icons::LOCKED, "Desbloquear")
+            } else {
+                (icons::UNLOCKED, "Bloquear")
+            };
+            if icons::button(ui, icon, label, false).clicked() {
+                ops.push(LayerOp::SetLocked(layer.id, !layer.locked));
+            }
+            if ui.selectable_label(layer.id == active, &layer.name).clicked() {
+                ops.push(LayerOp::SetActive(layer.id));
+            }
+            // Con una sola capa no se ofrece: el documento siempre necesita dónde dibujar.
+            if layer_count > 1
+                && icons::button(ui, icons::DELETE, "Eliminar la capa y su contenido", false)
+                    .clicked()
+            {
+                ops.push(LayerOp::Remove(layer.id));
+            }
+        });
+    }
+    if ui.button(icons::with_text(icons::ADD, "Nueva capa")).clicked() {
+        ops.push(LayerOp::Add);
+    }
+    let mut mutated = false;
+    for op in ops {
+        mutated |= match op {
+            LayerOp::SetActive(id) => document.set_active_layer(id).is_ok(),
+            LayerOp::SetVisible(id, v) => document.set_layer_visible(id, v).is_ok(),
+            LayerOp::SetLocked(id, l) => document.set_layer_locked(id, l).is_ok(),
+            LayerOp::Remove(id) => document.remove_layer(id).is_ok(),
+            LayerOp::Add => {
+                let n = document.layers().len() + 1;
+                document.add_layer(format!("Capa {n}"));
+                true
+            }
+        };
+    }
+    mutated
+}
+
 /// Panel de la herramienta de AXIOMAS (6.6): selector O1–O7, prompt del
 /// siguiente clic, deshacer/reiniciar y estado del último resultado. No muta
 /// el documento (la inserción la hace `editor_axiom_input` al completar el
 /// axioma); solo dirige el `AxiomTool` puro.
 fn axiom_panel(ui: &mut egui::Ui, axiom: &mut EditorAxiomToolRes) {
-    ui.label("Axioma");
     let current = axiom.tool.as_ref().map(|t| t.axiom());
     ui.horizontal_wrapped(|ui| {
         for a in Axiom::ALL {
@@ -541,7 +676,6 @@ fn constraints_panel(
     selection: &Selection2D,
     state: &mut EditorConstraintStateRes,
 ) -> bool {
-    ui.label("Restricciones");
     let mut mutated = false;
     let mut resolve = false;
 
@@ -550,7 +684,7 @@ fn constraints_panel(
     for i in 0..document.constraints().len() {
         let c = document.constraints()[i];
         ui.horizontal(|ui| {
-            let (glyph, color) = status_badge(state.statuses.get(i).copied());
+            let (glyph, color) = status_badge(state.statuses.get(i).copied(), &theme::of(ui.ctx()));
             ui.colored_label(color, glyph);
             ui.label(c.label());
             if ui.small_button("×").on_hover_text("eliminar").clicked() {
@@ -653,12 +787,15 @@ fn constraints_panel(
 }
 
 /// Glifo y color del estado de una restricción para la lista.
-fn status_badge(status: Option<ConstraintStatus>) -> (&'static str, egui::Color32) {
+fn status_badge(
+    status: Option<ConstraintStatus>,
+    p: &theme::Palette,
+) -> (&'static str, egui::Color32) {
     match status {
-        None => ("○", egui::Color32::GRAY),
-        Some(ConstraintStatus::Satisfied) => (STATUS_DOT, egui::Color32::from_rgb(80, 200, 100)),
-        Some(ConstraintStatus::Redundant) => (STATUS_DOT, egui::Color32::from_rgb(230, 200, 60)),
-        Some(ConstraintStatus::Violated) => (STATUS_DOT, egui::Color32::from_rgb(230, 80, 60)),
+        None => ("○", p.text_weak),
+        Some(ConstraintStatus::Satisfied) => (STATUS_DOT, p.ok),
+        Some(ConstraintStatus::Redundant) => (STATUS_DOT, p.warning),
+        Some(ConstraintStatus::Violated) => (STATUS_DOT, p.error),
     }
 }
 
@@ -727,21 +864,26 @@ fn add_symmetry(document: &mut EditorDocument, a: ElementId, b: ElementId, axis:
     });
 }
 
-/// Leyenda de colores (7.2), convención de ORIPA. Los valores replican las
-/// constantes de `editor_ui` (montaña roja, valle azul, corte púrpura,
-/// referencia gris, selección verde) — mantener en sincronía si cambian.
+/// Leyenda de colores (7.2), convención de ORIPA, con los del tema.
 fn color_legend(ui: &mut egui::Ui) {
-    let item = |ui: &mut egui::Ui, rgb: (u8, u8, u8), label: &str| {
-        ui.colored_label(egui::Color32::from_rgb(rgb.0, rgb.1, rgb.2), "\u{25A0}");
-        ui.label(label);
+    let item = |ui: &mut egui::Ui, color: egui::Color32, label: &str| {
+        // Todo en un solo texto: al partirse la fila, el color no se queda sin su nombre.
+        let mut job = egui::text::LayoutJob::default();
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let text = ui.visuals().text_color();
+        for (piece, ink) in [("\u{25A0} ", color), (label, text)] {
+            job.append(piece, 0.0, egui::TextFormat::simple(font.clone(), ink));
+        }
+        ui.add(egui::Label::new(job).extend());
     };
+    let p = theme::of(ui.ctx());
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        item(ui, (217, 64, 51), "Montaña");
-        item(ui, (51, 115, 229), "Valle");
-        item(ui, (158, 89, 217), "Corte");
-        item(ui, (140, 140, 148), "Ref.");
-        item(ui, (64, 217, 102), "Selección");
+        ui.spacing_mut().item_spacing.x = 10.0;
+        item(ui, p.mountain, "Montaña");
+        item(ui, p.valley, "Valle");
+        item(ui, p.cut, "Corte");
+        item(ui, p.reference, "Referencia");
+        item(ui, p.selected, "Selección");
     });
     // Los MARCADORES de vértice, que hasta ahora no estaban en ninguna leyenda:
     // aparecían bolas de colores en el lienzo sin decir qué eran.
@@ -755,19 +897,13 @@ fn color_legend(ui: &mut egui::Ui) {
     ui.add_space(4.0);
     ui.label("Vértices");
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
-        item(ui, (64, 184, 89), "Se aplana");
-        item(ui, (255, 153, 26), "No del todo");
-        item(ui, (242, 38, 26), "Ángulos desiguales");
+        ui.spacing_mut().item_spacing.x = 10.0;
+        item(ui, egui::Color32::from_rgb(64, 184, 89), "Se aplana");
+        item(ui, egui::Color32::from_rgb(255, 153, 26), "No del todo");
+        item(ui, egui::Color32::from_rgb(242, 38, 26), "Ángulos desiguales");
     });
     ui.weak("Ninguno impide plegar en 3D: describen si el vértice puede APLANARSE.");
 }
-
-/// Iconos de los botones de giro. Con nombre para que un test compruebe que las
-/// fuentes de egui TIENEN glifo para ellos: uno sin glifo no da error, se pinta
-/// como un cuadro vacío (medido con egui 0.33.3: ↺ y ↻ sí lo tienen).
-const ROTATE_CCW_ICON: &str = "↺ 15°";
-const ROTATE_CW_ICON: &str = "↻ 15°";
 
 /// Lado admisible del papel en el panel: solo POSITIVO, sin tope.
 ///
@@ -807,17 +943,8 @@ fn forget_the_old_drawing(
 /// la geometría al nuevo bbox (nunca la borra). Un papel poligonal importado se
 /// muestra de solo lectura, con la opción de reemplazarlo por cuadrado/rect.
 /// Devuelve si mutó el documento.
-fn paper_panel(
-    ui: &mut egui::Ui,
-    document: &mut EditorDocument,
-    view: &mut Option<crate::editor_view::EditorView>,
-) -> (bool, bool) {
+fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
     let mut mutated = false;
-    // Empezar de cero limpia TAMBIÉN el diagnóstico del último rechazo: su
-    // marcador rosa señala un punto de un dibujo que ya no existe, y dejarlo
-    // apuntando al vacío es peor que no señalar nada.
-    let mut reset = false;
-    ui.label("Papel");
     let (w, h) = document.paper_extent();
 
     // SIN selector cuadrado/rectángulo (Fase 8): la FORMA del papel no es un
@@ -886,7 +1013,7 @@ fn paper_panel(
     ui.horizontal(|ui| {
         ui.label("Voltear");
         if ui
-            .button(FLIP_H_ICON)
+            .button(icons::with_text(icons::SYMMETRY, "Lados"))
             .on_hover_text(
                 "espejo izquierda-derecha del papel y del dibujo; no cambia montaña por valle (Ctrl+Z lo deshace)",
             )
@@ -896,7 +1023,7 @@ fn paper_panel(
             mutated = true;
         }
         if ui
-            .button(FLIP_V_ICON)
+            .button(icons::with_text(icons::FLIP_VERTICAL, "Arriba y abajo"))
             .on_hover_text(
                 "espejo arriba-abajo del papel y del dibujo; no cambia montaña por valle (Ctrl+Z lo deshace)",
             )
@@ -907,54 +1034,38 @@ fn paper_panel(
         }
     });
 
-    // GIRO DE LA VISTA, de 15 en 15 grados (ver `EditorView::rotated_by_steps`).
-    // Sustituye al tirador de la esquina, que giraba a mano alzada: un ángulo
-    // arbitrario no sirve para nada en un patrón. Gira la VISTA, no el dibujo,
-    // como girar el papel real sobre la mesa.
+    mutated
+}
+
+/// GIRO DE LA VISTA, de 15 en 15 grados (ver `EditorView::rotated_by_steps`).
+/// Sustituye al tirador de la esquina, que giraba a mano alzada: un ángulo
+/// arbitrario no sirve para nada en un patrón. Gira la VISTA, no el dibujo,
+/// como girar el papel real sobre la mesa.
+fn view_controls(ui: &mut egui::Ui, view: &mut Option<crate::editor_view::EditorView>) {
     if let Some(v) = view.as_mut() {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.label("Vista");
-            if ui.button(ROTATE_CCW_ICON).on_hover_text("gira la vista 15° (Shift+R)").clicked() {
+            if ui
+                .button(icons::with_text(icons::ROTATE_LEFT, "15°"))
+                .on_hover_text("gira la vista 15° (Shift+R)")
+                .clicked()
+            {
                 *v = v.rotated_by_steps(-1);
             }
-            if ui.button(ROTATE_CW_ICON).on_hover_text("gira la vista 15° (R)").clicked() {
+            if ui
+                .button(icons::with_text(icons::ROTATE_RIGHT, "15°"))
+                .on_hover_text("gira la vista 15° (R)")
+                .clicked()
+            {
                 *v = v.rotated_by_steps(1);
             }
-            if ui.button("0°").on_hover_text("endereza la vista").clicked() {
+            if ui.button("Enderezar").on_hover_text("vuelve a 0°").clicked() {
                 *v = v.with_rotation(0.0);
             }
             ui.monospace(format!("{:>4}°", v.rotation_degrees()));
         });
     }
-
-    // EMPEZAR DE CERO: siempre visible — es la red de seguridad de una
-    // herramienta destructiva. Deja la hoja en blanco (cuadrada, sin trazos ni
-    // guías); la lógica vive en `EditorDocument::reset_to_blank_sheet`, aquí solo
-    // se pulsa. La etiqueta dice lo que HACE: borra el dibujo, no solo el papel.
-    // Entra en el historial, así que `Ctrl+Z` lo revierte.
-    ui.add_space(2.0);
-    if ui
-        .button("Empezar de cero")
-        .on_hover_text(
-            "hoja cuadrada en blanco: borra recortes, trazos y guias (Ctrl+Z lo deshace)",
-        )
-        .clicked()
-        && document.reset_to_blank_sheet().is_ok()
-    {
-        mutated = true;
-        reset = true;
-    }
-    (mutated, reset)
-}
-
-/// La casilla «Ver marcas»: oculta los marcadores de fallo del lienzo (vértices que no cumplen
-/// y sitios de un aviso) sin tocar el aviso ni el documento. Es de vista.
-fn marks_toggle(ui: &mut egui::Ui, marks: &mut crate::final_figure_ui::MarksVisibleRes) {
-    ui.checkbox(&mut marks.0, "Ver marcas").on_hover_text(
-        "muestra u oculta en el lienzo los marcadores de fallo (vértices que no cumplen y los \
-         sitios de un aviso)",
-    );
 }
 
 /// Panel de REJILLA (6.4 + 7.1): divisiones con x2/÷2 (como ORIPA), familias
@@ -962,28 +1073,25 @@ fn marks_toggle(ui: &mut egui::Ui, marks: &mut crate::final_figure_ui::MarksVisi
 /// mostrar/ocultar (vista). Las divisiones y familias son estado del documento
 /// (viajan con el proyecto); la visibilidad es de vista. Devuelve si mutó el
 /// documento.
-fn grid_panel(
-    ui: &mut egui::Ui,
-    document: &mut EditorDocument,
-    grid_view: &mut EditorGridViewRes,
-) -> bool {
+fn grid_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
     let mut mutated = false;
-    ui.horizontal(|ui| {
-        ui.label("Rejilla");
-        ui.checkbox(&mut grid_view.show, "Ver");
-    });
-    // «Sin rejilla» (Fase 5, Front E, tarea 5.7): refleja `GridSpec::Off`
+    // «Usar rejilla» (Fase 5, Front E, tarea 5.7): refleja `GridSpec::Off`
     // (Front B, Decisión 1) — un estado EXPLÍCITO del documento, no una
     // cuenta de familias a cero. Presets y control fino se apagan
     // visualmente mientras está activo: tocarlos la reactivaría de todos
     // modos (`set_grid_families` enciende, ver su doc-comment), así que
     // dejarlos habilitados invitaría a una acción que no hace lo que
     // parece.
-    let mut off = document.grid_spec() == GridSpec::Off;
-    if ui.checkbox(&mut off, "Sin rejilla").changed() {
-        document.set_grid_spec(toggled_grid_spec(off));
+    let mut on = document.grid_spec() != GridSpec::Off;
+    if ui
+        .checkbox(&mut on, "Usar rejilla")
+        .on_hover_text("sin ella, los trazos tampoco se ajustan a sus cruces")
+        .changed()
+    {
+        document.set_grid_spec(toggled_grid_spec(!on));
         mutated = true;
     }
+    let off = !on;
     ui.add_enabled_ui(!off, |ui| {
         // PRESETS: las mallas habituales del diseño de patrones. 8 y sus múltiplos
         // son las del box-pleating; tenerlas a un clic evita teclear lo de siempre.
@@ -1006,17 +1114,17 @@ fn grid_panel(
         let mut fams = document.grid_families();
         let mut changed = false;
         ui.horizontal(|ui| {
-            ui.label("V");
+            ui.label("Columnas");
             changed |= ui
                 .add(egui::DragValue::new(&mut fams.vertical).range(0..=64))
                 .on_hover_text("columnas (lineas verticales); 0 = apagada")
                 .changed();
-            ui.label("H");
+            ui.label("Filas");
             changed |= ui
                 .add(egui::DragValue::new(&mut fams.horizontal).range(0..=64))
                 .on_hover_text("filas (lineas horizontales); 0 = apagada")
                 .changed();
-            ui.label("45");
+            ui.label("45°");
             changed |= ui
                 .add(egui::DragValue::new(&mut fams.diag45).range(0..=64))
                 .on_hover_text("diagonales a 45 grados; 0 = apagada")
@@ -1030,7 +1138,7 @@ fn grid_panel(
     mutated
 }
 
-/// El `GridSpec` resultante de (des)marcar «Sin rejilla» (tarea 5.7): apagar
+/// El `GridSpec` resultante de (des)marcar «Usar rejilla» (tarea 5.7): apagar
 /// es SIEMPRE `Off`; volver a encenderla vuelve a HEREDAR (`Inherit`), no
 /// restaura ninguna familia explícita anterior — `set_grid_spec(Off)` ya las
 /// pone a cero por construcción (Front B), así que no hay nada que
@@ -1099,63 +1207,46 @@ fn bulk_actions(
     ids: Vec<ElementId>,
 ) -> bool {
     let mut mutated = false;
+    let p = theme::of(ui.ctx());
+    let side = ui.spacing().interact_size.y + 2.0;
     ui.horizontal(|ui| {
-        if ui.button("Agrupar").clicked() && document.group(&ids).is_some() {
-            mutated = true;
+        ui.label("Cambiar a");
+        for (icon, label, tint, a) in [
+            (icons::MOUNTAIN, "Montaña", p.mountain, SegmentAssignment::Mountain),
+            (icons::VALLEY, "Valle", p.valley, SegmentAssignment::Valley),
+            (icons::CUT, "Corte", p.cut, SegmentAssignment::Cut),
+        ] {
+            mutated |= icons::sized_button(ui, icon, label, false, side, Some(tint)).clicked()
+                && document.set_assignment_bulk(&ids, a) > 0;
         }
-        if ui.button("Desagrupar").clicked() {
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        // Transformaciones (6.3) alrededor del centro del bbox de la selección:
+        // rotar 90° y los dos espejos (la simetría especular es EL gesto de
+        // diseño del origami). Las operaciones puras viven en editor_core.
+        if let Some(center) = selection_center(document, &ids) {
+            mutated |= icons::button(ui, icons::ROTATE_LEFT, "Rotar 90°", false).clicked()
+                && document.rotate_elements(&ids, center, std::f64::consts::FRAC_PI_2) > 0;
+            mutated |= icons::button(ui, icons::SYMMETRY, "Espejo izquierda-derecha", false)
+                .clicked()
+                && document.mirror_elements(&ids, GuideAxis::Vertical, center.0) > 0;
+            mutated |= icons::button(ui, icons::FLIP_VERTICAL, "Espejo arriba-abajo", false)
+                .clicked()
+                && document.mirror_elements(&ids, GuideAxis::Horizontal, center.1) > 0;
+        }
+        mutated |= icons::button(ui, icons::GROUP, "Agrupar", false).clicked()
+            && document.group(&ids).is_some();
+        if icons::button(ui, icons::UNGROUP, "Desagrupar", false).clicked() {
             document.ungroup(&ids);
             mutated = true;
         }
-    });
-    ui.horizontal(|ui| {
-        ui.label("Asignar:");
-        for (label, a) in [
-            ("M", SegmentAssignment::Mountain),
-            ("V", SegmentAssignment::Valley),
-            ("Corte", SegmentAssignment::Cut),
-        ] {
-            if ui.button(label).clicked() && document.set_assignment_bulk(&ids, a) > 0 {
-                mutated = true;
-            }
-        }
-    });
-    // Transformaciones (6.3) alrededor del centro del bbox de la selección:
-    // rotar 90° y los dos espejos (la simetría especular es EL gesto de
-    // diseño del origami). Las operaciones puras viven en editor_core.
-    if let Some(center) = selection_center(document, &ids) {
-        ui.horizontal(|ui| {
-            ui.label("Transformar:");
-            if ui.button("Rotar 90°").clicked()
-                && document.rotate_elements(&ids, center, std::f64::consts::FRAC_PI_2) > 0
-            {
-                mutated = true;
-            }
-            if ui.button("Espejo |").on_hover_text("reflejar respecto al eje vertical").clicked()
-                && document.mirror_elements(
-                    &ids,
-                    editor_core::document::GuideAxis::Vertical,
-                    center.0,
-                ) > 0
-            {
-                mutated = true;
-            }
-            if ui.button("Espejo —").on_hover_text("reflejar respecto al eje horizontal").clicked()
-                && document.mirror_elements(
-                    &ids,
-                    editor_core::document::GuideAxis::Horizontal,
-                    center.1,
-                ) > 0
-            {
-                mutated = true;
-            }
-        });
-    }
-    ui.horizontal(|ui| {
-        if ui.button("Copiar").clicked() {
+        if icons::button(ui, icons::COPY, "Copiar (Ctrl+C)", false).clicked() {
             *clipboard = document.copy_elements(&ids);
         }
-        if ui.button("Borrar").clicked() && document.delete_elements(&ids) > 0 {
+        if icons::button(ui, icons::DELETE, "Borrar (Supr)", false).clicked()
+            && document.delete_elements(&ids) > 0
+        {
             selection.retain_existing(|id| document.element(id).is_some());
             mutated = true;
         }
@@ -1189,80 +1280,6 @@ fn assignment_label(a: SegmentAssignment) -> &'static str {
     }
 }
 
-/// Panel de la herramienta de ÁRBOL. Devuelve `true` si se pide DISEÑAR.
-///
-/// El semáforo no lo decide este panel: lo decide `TreeSketch::status`, que es
-/// puro y está testeado contra el motor. Aquí solo se pinta. Duplicar la regla
-/// «cuándo se puede generar» en la UI es exactamente cómo se acaba con un botón
-/// habilitado que revienta al pulsarlo.
-fn tree_panel(ui: &mut egui::Ui, tree: &mut EditorTreeRes, paper: f64) -> bool {
-    ui.label("Arbol (muñeco de palos)");
-    ui.weak(
-        "Click en vacio: nueva punta desde el nodo blanco. Click en un nodo: seleccionarlo. Arrastrar: moverlo. Supr: borrarlo.",
-    );
-    ui.add_space(4.0);
-
-    let status = tree.sketch.status();
-    let (color, text) = match &status {
-        tree_sketch::SketchStatus::Empty => (
-            egui::Color32::GRAY,
-            "Dibuja al menos dos nodos: uno por cada punta del modelo.".to_string(),
-        ),
-        tree_sketch::SketchStatus::Incomplete { unconnected } => (
-            egui::Color32::from_rgb(230, 170, 60),
-            format!("{unconnected} nodo(s) sueltos: unelos al resto del muñeco."),
-        ),
-        tree_sketch::SketchStatus::Ready { leaves } => (
-            egui::Color32::from_rgb(90, 200, 110),
-            format!("Listo: {leaves} puntas. Cada punta sera una solapa del modelo."),
-        ),
-        tree_sketch::SketchStatus::Invalid { reason } => {
-            (egui::Color32::from_rgb(230, 90, 80), reason.clone())
-        }
-    };
-    ui.colored_label(color, text);
-
-    if let Some(err) = &tree.last_error {
-        ui.colored_label(egui::Color32::from_rgb(230, 90, 80), err);
-    }
-
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label(format!("Nodos: {}", tree.sketch.nodes().len()));
-        ui.label(format!("Huesos: {}", tree.sketch.edges().len()));
-    });
-    ui.weak(format!("Papel actual: {paper:.2} (se usa tal cual para el empaquetado)"));
-
-    ui.add_space(6.0);
-    // La frontera REAL, medida y fijada en tests. El semaforo de arriba dice si
-    // el ARBOL es valido; esto dice si el motor sabra convertirlo, que es otra
-    // pregunta y hoy la respuesta es «casi nunca». Callarlo seria vender humo.
-    ui.colored_label(
-        egui::Color32::from_rgb(230, 170, 60),
-        "El diseño automatico esta INCOMPLETO: hoy solo convierte la estrella de 4 puntas. Los demas arboles fallan con motivo.",
-    );
-    ui.add_space(4.0);
-    let generate = ui
-        .add_enabled(status.is_ready(), egui::Button::new("Generar patron"))
-        .on_hover_text(
-            "Empaqueta las puntas en el papel y rellena con la molecula universal. La escala que encuentra es una COTA INFERIOR del optimo: el empaquetado optimo es NP-duro.",
-        )
-        .clicked();
-
-    if ui.button("Borrar arbol").clicked() {
-        tree.sketch = tree_sketch::TreeSketch::new();
-        tree.selected = None;
-        tree.last_error = None;
-    }
-    generate
-}
-
-/// Pista de una fase, para el tooltip del botón. La fase sigue existiendo en el
-/// modelo aunque ya no tenga barra propia.
-fn current_hint(s: DesignStage) -> &'static str {
-    s.hint()
-}
-
 #[cfg(test)]
 mod tests {
     /// GARANTIZA: MOSTRAR el panel del papel no cambia el documento.
@@ -1288,7 +1305,7 @@ mod tests {
             let mut mutado = false;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    mutado = super::paper_panel(ui, &mut doc, &mut None).0;
+                    mutado = super::paper_panel(ui, &mut doc);
                 });
             });
             assert!(!mutado, "mostrar el panel no es editar");
@@ -1304,7 +1321,7 @@ mod tests {
     use super::*;
 
     /// GARANTIZA (tarea 5.7, Decisión 1 del diseño de importación de
-    /// patrones): el control «Sin rejilla» del panel de rejilla apaga por
+    /// patrones): el control «Usar rejilla» del panel de rejilla apaga por
     /// `GridSpec::Off` — NUNCA por una cuenta de familias a cero — y
     /// encenderla de nuevo vuelve a HEREDAR (`Inherit`), no restaura
     /// ninguna familia explícita previa: `set_grid_spec(Off)` ya las pone a
@@ -1423,15 +1440,7 @@ mod icon_tests {
     fn every_ui_icon_has_a_glyph() {
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            for icono in [
-                FLIP_H_ICON,
-                FLIP_V_ICON,
-                STATUS_DOT,
-                ROTATE_CCW_ICON,
-                ROTATE_CW_ICON,
-                MORE_ACTIONS_ICON,
-                CLOSE_ICON,
-            ] {
+            for icono in [STATUS_DOT, MORE_ACTIONS_ICON, CLOSE_ICON] {
                 for c in icono.chars() {
                     let tiene = ctx.fonts_mut(|f| f.has_glyph(&egui::FontId::default(), c));
                     assert!(tiene, "sin glifo en las fuentes de egui: {c} (U+{:04X})", c as u32);
@@ -1442,51 +1451,45 @@ mod icon_tests {
 }
 
 #[cfg(test)]
-mod marks_toggle_tests {
+mod pattern_tools_tests {
     use super::*;
-    use crate::final_figure_ui::MarksVisibleRes;
 
-    fn frame(
-        ctx: &egui::Context,
-        input: egui::RawInput,
-        marks: &mut MarksVisibleRes,
-    ) -> egui::Rect {
-        let mut rect = egui::Rect::NOTHING;
-        let _ = ctx.run(input, |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    marks_toggle(ui, marks);
-                    rect = ui.min_rect();
-                });
-            });
-        });
-        rect
+    fn look(entries: &[Entry<BarAction>], wanted: BarAction) -> Look {
+        entries
+            .iter()
+            .find_map(|e| match e {
+                Entry::Button { does, look, .. } if *does == wanted => Some(*look),
+                _ => None,
+            })
+            .expect("el botón existe")
     }
 
-    /// GARANTIZA (#20): un clic en «Ver marcas» las apaga y otro las vuelve a encender.
+    /// GARANTIZA: el aviso dice cuánto se va a perder, y cómo recuperarlo.
     #[test]
-    fn clicking_the_checkbox_flips_the_marks() {
+    fn the_warning_counts_what_will_be_lost() {
+        let mut doc = EditorDocument::default();
+        assert!(doc.is_blank_sheet());
+        doc.add_crease((0.0, 0.0), (1.0, 1.0), SegmentAssignment::Mountain).unwrap();
+        assert!(clear_warning(&doc).starts_with("Se borra 1 trazo,"));
+        doc.add_crease((0.0, 1.0), (1.0, 0.0), SegmentAssignment::Valley).unwrap();
+        let text = clear_warning(&doc);
+        assert!(text.starts_with(&format!("Se borran {} trazos,", doc.len())), "{text}");
+        assert!(text.contains("Ctrl+Z"));
+    }
+
+    /// GARANTIZA (#20 y la barra flotante): las marcas y la rejilla se encienden aparte de la
+    /// herramienta, y la pluma solo figura en uso mientras se dibuja.
+    #[test]
+    fn the_bar_tells_the_tool_the_pen_and_the_switches_apart() {
         let ctx = egui::Context::default();
-        let mut marks = MarksVisibleRes::default();
-        assert!(marks.0, "visibles por defecto");
-        let rect = frame(&ctx, egui::RawInput::default(), &mut marks);
-        let at = rect.left_center() + egui::vec2(6.0, 0.0);
-        for round in 0..2 {
-            let button = |pressed| egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed,
-                modifiers: egui::Modifiers::NONE,
-            };
-            // Un fotograma por evento: egui decide el clic con el estado del anterior.
-            for event in [egui::Event::PointerMoved(at), button(true), button(false)] {
-                frame(
-                    &ctx,
-                    egui::RawInput { events: vec![event], ..Default::default() },
-                    &mut marks,
-                );
-            }
-            assert_eq!(marks.0, round == 1, "tras el clic {}", round + 1);
-        }
+        let mountain = SegmentAssignment::Mountain;
+        let draw = pattern_tools(&ctx, EditorTool::Draw, mountain, true, false);
+        assert_eq!(look(&draw, BarAction::Tool(UiAction::ToolDraw)), Look::InUse);
+        assert_eq!(look(&draw, BarAction::Pen(mountain)), Look::InUse);
+        assert_eq!(look(&draw, BarAction::Menu(BarMenu::Grid)), Look::On);
+        assert_eq!(look(&draw, BarAction::Menu(BarMenu::Marks)), Look::Idle);
+        let select = pattern_tools(&ctx, EditorTool::Select, mountain, true, true);
+        assert_eq!(look(&select, BarAction::Pen(mountain)), Look::Waiting);
+        assert_eq!(look(&select, BarAction::Menu(BarMenu::Marks)), Look::On);
     }
 }

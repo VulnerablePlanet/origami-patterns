@@ -1,4 +1,4 @@
-//! Sombreado por densidad de capas (cambio `color-y-sombreado-3d`, modo «Densidad de capas»).
+//! Sombreado por densidad de capas (cambio `color-y-sombreado-3d`, modo «Sombreado por capas»).
 //! Todo PURO (sin ECS ni assets): del color base del papel y del número de capas de cada región a
 //! colores de vértice. Los sistemas de Bevy que lo pintan viven en [`crate::appearance_render`].
 //!
@@ -198,8 +198,10 @@ pub fn density_colors_into(
             (Some(s), Some(b)) => s.shown(tri, b),
             _ => 1.0,
         };
-        let [t, a] = density_face_colors(lut, layers, Vec3::from(n[0]));
-        for _ in 0..3 {
+        // La luz va por esquina (ver `appearance::paper_side_colors_into`); las capas, por
+        // triángulo.
+        for corner in n {
+            let [t, a] = density_face_colors(lut, layers, Vec3::from(*corner));
             toward.push(t);
             away.push(a);
         }
@@ -209,6 +211,18 @@ pub fn density_colors_into(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GARANTIZA: el sombreado por capas, el que viene de serie, respeta el liso de la malla: la
+    /// arista interna de una cara tiene el mismo color en sus dos triángulos.
+    #[test]
+    fn the_light_goes_by_corner() {
+        let (a, b, c) = ([0.0, 1.0, 0.0], [0.6, 0.8, 0.0], [1.0, 0.0, 0.0]);
+        let (mut t, mut w) = (Vec::new(), Vec::new());
+        let lut = DensityLut::new([0x60, 0x94, 0xCC]);
+        density_colors_into(&mut t, &mut w, &[a, b, b, b, b, c], &lut, None, 0.5);
+        assert_eq!((t[1], w[1]), (t[4], w[4]));
+        assert_ne!(t[0], t[1]);
+    }
 
     /// Los cinco colores base de la validación, con tonos muy distintos.
     const BASES: [(&str, [u8; 3]); 5] = [

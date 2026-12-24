@@ -9,7 +9,7 @@ use crate::project_store::env::{SystemClock, UuidIds};
 use crate::project_store::startup::resolve_startup_root;
 use crate::project_store::{StoreClientRes, StoreReply, StoreRequest};
 use crate::projects_startup::ProjectsStartupPlugin;
-use crate::projects_ui::{Intent, ProjectsScreenRes, RootChoice};
+use crate::projects_ui::{ProjectsScreenRes, RootChoice};
 use project_store::block_on::block_on;
 use project_store::root::PlatformDirs;
 use project_store::settings::AppSettings;
@@ -152,16 +152,11 @@ fn nombres_vistos(app: &mut App) -> Vec<String> {
 // ---- Abrir el panel y el explorador ----
 
 #[test]
-fn el_boton_de_la_lista_abre_el_panel_y_el_explorador_recibe_la_carpeta_actual() {
+fn el_explorador_recibe_la_carpeta_actual() {
     let e = entorno();
     let (mut app, falsos) = app_con(&e);
     assert!(!panel(&app).is_open());
-    let mut c = StoreClientRes::inline();
-    app.world_mut().resource_mut::<ProjectsScreenRes>().apply_intent(
-        Intent::OpenFolderSettings,
-        0.0,
-        &mut c,
-    );
+    panel_mut(&mut app).open();
     app.update();
     assert!(panel(&app).is_open());
     assert_eq!(panel(&app).env().current_root, e.actual());

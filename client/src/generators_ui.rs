@@ -176,15 +176,11 @@ pub fn generator_dialog(ctx: &egui::Context, generator: &mut EditorGeneratorRes)
                     ui.weak("El empaquetado busca donde van las puntas.");
                     ui.weak("La escala resultante es una COTA INFERIOR del optimo.");
                     // La frontera real, MEDIDA (engine/tests/design_coverage_test).
-                    // Ofrecer 3..8 sin decir esto era prometer lo que no hay: solo
-                    // sale adelante la de 4, que es la que pone una punta en cada
-                    // esquina del cuadrado y no deja ninguna huerfana.
                     ui.colored_label(
-                        egui::Color32::from_rgb(230, 170, 60),
-                        "HOY solo sale adelante la de 4 puntas.",
+                        crate::theme::of(ui.ctx()).warning,
+                        "Por este camino solo sale adelante la de 4 puntas.",
                     );
-                    ui.weak("Las demas fallan con motivo: falta tratar las esquinas");
-                    ui.weak("del papel sin punta. Para 3..8 usa 'TreeMaker (estrella)'.");
+                    ui.weak("Para las demas figuras usa la pestaña Árbol.");
                 }
                 GeneratorKind::Waterbomb => {
                     ugrid_row(ui, "Celdas por lado", &mut p.wb_cells, 1, 12);
@@ -201,7 +197,7 @@ pub fn generator_dialog(ctx: &egui::Context, generator: &mut EditorGeneratorRes)
             }
             if !generator.status.is_empty() {
                 ui.separator();
-                ui.colored_label(egui::Color32::from_rgb(230, 120, 60), &generator.status);
+                ui.colored_label(crate::theme::of(ui.ctx()).warning, &generator.status);
             }
         },
     );
@@ -262,7 +258,9 @@ pub fn handle_generator(
         GeneratorKind::Waterbomb => generators::waterbomb(p.wb_cells, p.wb_cell),
     };
     match result {
-        Ok(doc) => {
+        Ok(mut doc) => {
+            // Cambian los pliegues, no la figura: el árbol del proyecto se queda.
+            doc.set_tree(document.0.tree().clone());
             crate::file_io::adopt_document(
                 doc,
                 None,

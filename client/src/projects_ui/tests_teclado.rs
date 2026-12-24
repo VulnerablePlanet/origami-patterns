@@ -164,7 +164,9 @@ fn tab_recorre_la_pantalla_de_arriba_abajo_y_da_la_vuelta() {
             break;
         }
     }
-    let mut esperado = crate::keyboard::tests::tab_order(true, 3);
+    let mut esperado = crate::keyboard::tests::tab_order(3);
+    // El foco inicial no es el primer puesto (el engranaje), sino «Nuevo proyecto».
+    esperado.rotate_left(1);
     esperado.push(Stop::NewProject);
     assert_eq!(visitados, esperado);
 }

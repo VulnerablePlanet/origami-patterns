@@ -274,8 +274,8 @@ pub enum Intent {
     BeginRename(ProjectId),
     RenameConfirm,
     RenameCancel,
-    /// «Carpeta de proyectos…» (solo escritorio).
-    OpenFolderSettings,
+    /// Los ajustes de la aplicación (los atiende `settings`).
+    OpenSettings,
     /// Lleva el foco a una tarjeta (flechas, o tras eliminar la que lo tenía).
     FocusCard(ProjectId),
     /// Ctrl+F.
@@ -442,8 +442,7 @@ pub struct ProjectsScreenRes {
     root_choice: Option<RootChoice>,
     /// Lo que se añade a «No se encuentra tu carpeta»: por qué no sirvió la elegida.
     root_note: Option<String>,
-    /// Se pulsó «Carpeta de proyectos…» (lo atiende `folder_settings`).
-    folder_requested: bool,
+    settings_requested: bool,
     /// El ajuste de carpeta está moviendo proyectos: nada de abrir ni crear.
     folder_busy: bool,
     /// La tarjeta a la que el pintado debe dar el foco (y llevar a la vista).
@@ -512,7 +511,7 @@ impl Default for ProjectsScreenRes {
             root_problem: None,
             root_choice: None,
             root_note: None,
-            folder_requested: false,
+            settings_requested: false,
             folder_busy: false,
             focus_target: None,
             search_focus_pending: false,
@@ -746,9 +745,9 @@ impl ProjectsScreenRes {
         self.root_note = note;
     }
 
-    /// ¿Se pidió abrir «Carpeta de proyectos…»? (una sola vez)
-    pub fn take_folder_request(&mut self) -> bool {
-        std::mem::take(&mut self.folder_requested)
+    /// ¿Se pidieron los ajustes? (una sola vez)
+    pub fn take_settings_request(&mut self) -> bool {
+        std::mem::take(&mut self.settings_requested)
     }
 
     /// La tarjeta a la que hay que dar el foco, si hay una pendiente.
@@ -1859,7 +1858,7 @@ impl ProjectsScreenRes {
             }
             Intent::RenameConfirm => self.confirm_rename(client),
             Intent::RenameCancel => self.cancel_rename(),
-            Intent::OpenFolderSettings => self.folder_requested = true,
+            Intent::OpenSettings => self.settings_requested = true,
             Intent::FocusCard(id) => self.focus_target = Some(id),
             Intent::FocusSearch => self.search_focus_pending = true,
             Intent::RetryList => self.retry_list(client),
@@ -2032,6 +2031,13 @@ pub(crate) fn adopt_opened(world: &mut World, opened: PendingOpen) {
     *world.resource_mut::<ProjectSessionRes>() =
         ProjectSessionRes::begin(id, writable, fingerprint, document.clone(), adopted_view)
             .named(name);
+    // Sin pliegues todavía, lo primero es la FORMA: se empieza por la pestaña del árbol.
+    if document.is_empty() {
+        world
+            .resource_mut::<crate::editor_ui::EditorStageRes>()
+            .0
+            .go(editor_core::stage::DesignStage::Tree);
+    }
     world.resource_mut::<EditorDocumentRes>().0 = document;
     world.resource_mut::<FileStatusRes>().0 = message;
 }
@@ -2113,14 +2119,16 @@ pub fn projects_actions(
     time: Res<Time>,
     keys: Option<Res<ButtonInput<KeyCode>>>,
     alert: Option<Res<crate::import_alert::ImportAlertRes>>,
+    settings: Option<Res<crate::settings::SettingsRes>>,
     mut state: ResMut<ProjectsScreenRes>,
     client: Option<NonSendMut<StoreClientRes>>,
 ) {
     let Some(mut client) = client else { return };
     let now = time.elapsed_secs_f64();
-    // Con el diálogo de alerta abierto el teclado es suyo (Escape, Intro): ningún
-    // atajo de la lista actúa por detrás.
-    let keys = keys.filter(|_| !alert.is_some_and(|a| a.is_open()));
+    // Con el diálogo de alerta o los ajustes abiertos el teclado es suyo (Escape, Intro):
+    // ningún atajo de la lista actúa por detrás.
+    let modal = alert.is_some_and(|a| a.is_open()) || settings.is_some_and(|s| s.is_open());
+    let keys = keys.filter(|_| !modal);
     if let Some(keys) = keys {
         let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
         if ctrl && keys.just_pressed(KeyCode::KeyN) {
@@ -2384,6 +2392,7 @@ mod tests {
         world.init_resource::<FileStatusRes>();
         world.init_resource::<ProjectSessionRes>();
         world.init_resource::<SavedOrbitRes>();
+        world.init_resource::<crate::editor_ui::EditorStageRes>();
         world.init_resource::<ViewTransitionRes>();
         adopt_opened(&mut world, nuevo);
         let session = world.resource::<ProjectSessionRes>();

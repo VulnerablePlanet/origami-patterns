@@ -388,9 +388,9 @@ pub struct MvAssignRes {
     pub message: Option<(u64, MvMessage)>,
     /// `(huella, la asignacion no parece monte/valle)`: el aviso del panel, por patron.
     hint: Option<(u64, bool)>,
-    /// El editor pide que el panel baje hasta la sección «Montes y valles»
-    /// (llega con el aviso «Faltan los montes y valles»); el panel lo consume.
-    pub scroll_to_section: bool,
+    /// El editor pide abrir las opciones de «Montes y valles» (llega con el aviso «Faltan los
+    /// montes y valles»); lo consume `EditorMenusRes::follow`.
+    pub show_panel: bool,
 }
 
 impl MvAssignRes {
@@ -1198,7 +1198,7 @@ fn by_roles(document: &EditorDocument) -> bool {
     engine::assignment::domain::structural_mode(Some(&roles))
 }
 
-/// La seccion «Montes y valles» del panel del editor (la dibuja `editor_panels`, que ya
+/// Las opciones de «Montes y valles» de la barra flotante (las dibuja `editor_panels`, que ya
 /// desactiva el panel en solo lectura). Devuelve el sitio del informe que se pulso: quien la
 /// llama lo enfoca y centra el lienzo en el ([`center_view_on`]).
 pub fn mv_assign_panel(
@@ -1209,16 +1209,11 @@ pub fn mv_assign_panel(
 ) -> Option<(f64, f64)> {
     let selected = selected_ids.len();
     let mut focus = None;
-    let title = ui.label("Montes y valles");
-    if mv.scroll_to_section {
-        title.scroll_to_me(Some(egui::Align::TOP));
-        mv.scroll_to_section = false;
-    }
     let hash = document.validation_hash();
     let unassigned = mv.looks_unassigned(hash) == Some(true);
     if unassigned {
         ui.colored_label(
-            egui::Color32::from_rgb(255, 166, 26),
+            crate::theme::of(ui.ctx()).warning,
             "Este patrón no trae montes y valles (sus colores no lo son): calcúlalos para que \
              pliegue.",
         );
@@ -1270,7 +1265,7 @@ pub fn mv_assign_panel(
             if *h == hash =>
         {
             ui.strong(kind.title());
-            ui.colored_label(egui::Color32::from_rgb(235, 90, 80), summary);
+            ui.colored_label(crate::theme::of(ui.ctx()).error, summary);
             egui::ScrollArea::vertical().id_salt("mv_assign_items").max_height(160.0).show(
                 ui,
                 |ui| {

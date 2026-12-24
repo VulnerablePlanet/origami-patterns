@@ -27,6 +27,8 @@
 //! decisión documentada en [`editor`]) y "Construir 3D" (Enter) que delega la
 //! geometría en `engine::planar` y el veredicto en `validate_crease_pattern`.
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 pub mod app;
 pub mod app_screen;
 pub mod appearance;
@@ -34,7 +36,10 @@ pub mod appearance_render;
 pub mod build_task;
 pub mod camera_controller;
 pub mod candidates;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod chat;
 pub mod collision_feedback;
+pub mod confirm;
 pub mod crease_link;
 pub mod drag;
 pub mod editor;
@@ -54,11 +59,13 @@ pub mod fold_animation;
 pub mod fold_diagnosis;
 pub mod fold_fraction;
 pub mod fold_model;
+pub mod fold_view;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod folder_settings;
 pub mod generators_ui;
 pub mod gizmo_arc;
 pub mod history;
+pub mod icons;
 pub mod import_alert;
 pub mod input_gate;
 pub mod input_map;
@@ -78,6 +85,7 @@ pub mod mv_assign_ui;
 mod native_responsiveness;
 #[cfg(test)]
 mod packaging_guards;
+pub mod paper_grab;
 pub mod paper_grain;
 pub mod pattern_lines;
 pub mod physics_pacing;
@@ -92,16 +100,23 @@ pub mod projects_view;
 pub mod read_only;
 pub mod refinement_policy;
 pub mod rename;
+pub mod report;
 pub mod selection;
+pub mod settings;
 #[cfg(test)]
 mod text_guards;
+pub mod theme;
 pub mod toasts;
+pub mod tool_palette;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod track_disk_cache;
 pub mod track_layers;
 pub mod track_stages;
 pub mod track_systems;
 pub mod track_view;
+pub mod tree_design;
+pub mod tree_picture;
+pub mod tree_view;
 pub mod ui;
 pub mod ui_panel;
 #[cfg(not(target_arch = "wasm32"))]

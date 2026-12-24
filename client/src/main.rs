@@ -38,6 +38,14 @@ fn main() {
     if let Err(why) = client::linux_integration::register_appimage_from_env() {
         warn!("no se pudo registrar el AppImage en el escritorio: {why}");
     }
+    // Tema y demás preferencias: antes del primer fotograma, para que no se vea cambiar.
+    app.insert_resource(client::settings::PreferencesRes::from_system());
+    // Si la última vez se cerró por un fallo, se ofrece contarlo. Solo donde hay registro a archivo.
+    #[cfg(all(not(target_arch = "wasm32"), not(debug_assertions)))]
+    app.insert_resource(client::report::window::ReportRes::after(client::logging::last_crash(
+        &client::logging::LogDirs::from_system(),
+        std::process::id(),
+    )));
     // Proyectos: la aplicación arranca en la lista. En escritorio, con el almacén en su
     // carpeta; en la web, con el almacén del navegador (OPFS, o memoria con un aviso
     // rojo permanente si el navegador no lo ofrece).
@@ -49,6 +57,12 @@ fn main() {
     // web vive en memoria mientras dura la sesión).
     #[cfg(not(target_arch = "wasm32"))]
     app.insert_resource(client::final_figure::TrackDiskRes::from_system());
+    // Agentes externos (Claude Code, Codex…) por MCP: apagado hasta que el usuario lo encienda.
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_plugins(client::agents::AgentsPlugin::from_system());
+    // Chat integrado: no arranca nada hasta que se abre su panel.
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_plugins(client::chat::ChatPlugin::real());
     // Archivos recibidos como argumentos (doble clic en un `.origami`, «Abrir con…»).
     #[cfg(not(target_arch = "wasm32"))]
     {

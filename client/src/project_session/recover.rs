@@ -439,7 +439,7 @@ pub fn paint_banner(ctx: &egui::Context, banner: &Banner) -> Option<BannerAction
     egui::TopBottomPanel::top("project_banner").show(ctx, |ui| {
         ui.horizontal_wrapped(|ui| {
             let color = if banner.warning {
-                egui::Color32::from_rgb(220, 170, 60)
+                crate::theme::of(ui.ctx()).warning
             } else {
                 ui.visuals().text_color()
             };

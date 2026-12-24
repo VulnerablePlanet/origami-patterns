@@ -27,6 +27,7 @@ use crate::import::document_from_crease_pattern;
 use data::grammar::{self, GrammarParams};
 use engine::box_pleating::accordion_strip;
 use engine::cp::{CreaseAssignment, CreasePattern};
+use engine::grid_design::{GridDesignOptions, GridDesigner};
 use engine::molecule::universal_molecule;
 use engine::planar::SegmentAssignment;
 use engine::tree::{Tree, TreeEdge};
@@ -34,6 +35,9 @@ use engine::tree::{Tree, TreeEdge};
 /// Rejilla por defecto de los documentos generados (ayuda de herramienta; no
 /// toca la geometría, coherente con el importador).
 const GRID_DIVISIONS: u32 = 8;
+
+/// Rejilla de papel hasta la que el editor enseña también las medias unidades.
+const MAX_HALF_UNIT_GRID: u32 = 32;
 
 /// Tolerancia geométrica del chequeo de polígono activo de la molécula.
 const MOLECULE_TOL: f64 = 1e-6;
@@ -248,9 +252,8 @@ pub fn tree_star(legs: usize, leg_length: f64) -> Result<EditorDocument, Generat
 ///
 /// Se diferencia de [`tree_star`] en lo que importa: allí el polígono activo se
 /// escribía A MANO (el regular, que para una estrella es el óptimo conocido) y
-/// el empaquetado no intervenía. Aquí lo BUSCA `engine::design::design_from_tree`,
-/// que es el camino que sirve para árboles cualesquiera — el que hace falta para
-/// diseñar algo que no sea una estrella.
+/// el empaquetado no intervenía. Aquí lo BUSCA `engine::design::design_from_tree`.
+/// Para un árbol cualquiera, [`tree_pattern`]: este camino resuelve muy pocos.
 ///
 /// # Límites, que el usuario debe conocer
 ///
@@ -280,30 +283,86 @@ pub fn tree_design(
     design_document(&tree, paper)
 }
 
-/// Diseña el patrón de un ÁRBOL DIBUJADO A MANO (8.10, herramienta de árbol).
-///
-/// Es la misma puerta que [`tree_design`], con el árbol que venga en vez de una
-/// estrella prefabricada. Que compartan `design_document` no es ahorro de
-/// líneas: es que el camino del motor debe ser UNO, para que el patrón de un
-/// muñeco dibujado y el de la estrella del menú no puedan divergir.
-///
-/// LÍMITE MEDIDO (`engine/tests/design_coverage_test.rs`): hoy solo sale
-/// adelante la estrella de 4 puntas en papel cuadrado. Cualquier otro árbol
-/// falla con un motivo tipado — no produce un patrón malo en silencio, que es lo
-/// único que no se puede permitir.
-pub fn tree_design_from_sketch(
-    sketch: &crate::tree_sketch::TreeSketch,
-    paper: f64,
-) -> Result<EditorDocument, GeneratorError> {
-    if !paper.is_finite() || paper <= 0.0 {
-        return Err(GeneratorError::InvalidParams(format!("papel finito y > 0; {paper}")));
-    }
-    let tree = sketch.to_tree().map_err(|e| GeneratorError::Engine(e.to_string()))?;
-    design_document(&tree, paper)
+/// Un patrón sacado de un árbol dibujado, listo para editar.
+#[derive(Debug, Clone)]
+pub struct TreePattern {
+    pub document: EditorDocument,
+    /// Lado del papel en unidades de rejilla.
+    pub grid: u32,
+    /// Lo que más se aparta un hueso de su longitud al llevarlo a la rejilla (0,05 = 5 %).
+    pub length_error: f64,
+    /// ¿Salió simétrico? `None` si no se pidió o el árbol no lo es.
+    pub symmetric: Option<bool>,
 }
 
-/// El camino del motor, compartido: empaquetado → polígonos activos → molécula
-/// universal → documento editable.
+/// Del ÁRBOL DIBUJADO al patrón, por plegado en rejilla ([`engine::grid_design`]), como trabajo
+/// reanudable: con muchas puntas son segundos, y la ventana no puede esperar.
+#[derive(Debug, Clone)]
+pub struct TreePatternJob(GridDesigner);
+
+/// La pareja de cada nodo si el dibujo es simétrico de izquierda a derecha.
+fn drawn_twins(sketch: &crate::tree_sketch::TreeSketch) -> Option<Vec<usize>> {
+    (0..sketch.nodes().len()).map(|i| sketch.twin(i)).collect()
+}
+
+impl TreePatternJob {
+    pub fn new(
+        sketch: &crate::tree_sketch::TreeSketch,
+        paper: f64,
+        symmetric: bool,
+    ) -> Result<TreePatternJob, GeneratorError> {
+        if !paper.is_finite() || paper <= 0.0 {
+            return Err(GeneratorError::InvalidParams(format!("papel finito y > 0; {paper}")));
+        }
+        let tree = sketch.to_tree().map_err(|e| GeneratorError::Engine(e.to_string()))?;
+        let options = GridDesignOptions { symmetric, ..Default::default() };
+        let designer = GridDesigner::new(&tree, paper, options)
+            .map_err(|e| GeneratorError::Engine(e.to_string()))?;
+        Ok(TreePatternJob(match drawn_twins(sketch) {
+            Some(twins) => designer.with_twins(twins),
+            None => designer,
+        }))
+    }
+
+    /// Un paso, de décimas de segundo como mucho. `None` = hay que seguir.
+    pub fn step(
+        &mut self,
+        keep_going: &mut dyn FnMut() -> bool,
+    ) -> Option<Result<TreePattern, GeneratorError>> {
+        Some(match self.0.step(keep_going)? {
+            Ok(design) => {
+                let grid = design.grid.unsigned_abs();
+                // La rejilla del editor pasa por los vértices del patrón, que van de media en
+                // media unidad; si quedaría demasiado densa, por las unidades.
+                let divisions = if grid <= MAX_HALF_UNIT_GRID { 2 * grid } else { grid };
+                document_from_crease_pattern(&design.pattern, divisions)
+                    .map(|document| TreePattern {
+                        document,
+                        grid,
+                        length_error: design.length_error,
+                        symmetric: self.0.is_symmetric().then_some(design.axis.is_some()),
+                    })
+                    .map_err(|e| GeneratorError::Import(format!("{e:?}")))
+            }
+            Err(e) => Err(GeneratorError::Engine(e.to_string())),
+        })
+    }
+}
+
+/// [`TreePatternJob`] de una vez, simétrico si el árbol lo es.
+pub fn tree_pattern(
+    sketch: &crate::tree_sketch::TreeSketch,
+    paper: f64,
+) -> Result<TreePattern, GeneratorError> {
+    let mut job = TreePatternJob::new(sketch, paper, true)?;
+    loop {
+        if let Some(result) = job.step(&mut || true) {
+            return result;
+        }
+    }
+}
+
+/// El camino de los círculos: empaquetado → polígonos activos → molécula universal → documento.
 fn design_document(tree: &Tree, paper: f64) -> Result<EditorDocument, GeneratorError> {
     let design = engine::design::design_from_tree(
         tree,
@@ -766,7 +825,7 @@ mod tests {
             sketch.status()
         );
 
-        let doc = tree_design_from_sketch(&sketch, 2.0).expect("el muñeco debe disenarse");
+        let doc = tree_pattern(&sketch, 2.0).expect("el muñeco debe disenarse").document;
         assert!(!doc.elements().is_empty(), "el documento trae geometria editable");
         let cp = doc.to_crease_pattern().expect("y reconstruye a un CP");
         let report = validate_crease_pattern(&cp, &ValidationConfig::default());
@@ -789,10 +848,33 @@ mod tests {
         sketch.add_node(Point2::new(1.0, 1.0)); // isla: nunca se unio
 
         assert!(!sketch.status().is_ready());
-        let err = tree_design_from_sketch(&sketch, 2.0).expect_err("no puede disenar una isla");
+        let err = tree_pattern(&sketch, 2.0).expect_err("no puede disenar una isla");
         assert!(
             matches!(err, GeneratorError::Engine(_)),
             "motivo del MOTOR, no un panico: {err:?}"
         );
+    }
+
+    /// TODAS las plantillas de la pestaña Árbol dan un patrón que pliega plano una vez pasado
+    /// por el documento, con sus longitudes exactas y los vértices sobre la rejilla.
+    #[test]
+    fn every_template_becomes_a_flat_foldable_document() {
+        use crate::tree_templates::TreeTemplate;
+        use engine::flat_diagnosis::{diagnose_flat, FlatVerdict};
+        for template in TreeTemplate::ALL {
+            let made = tree_pattern(&template.build(), 1.0)
+                .unwrap_or_else(|e| panic!("{}: {e}", template.label()));
+            let cp = made.document.to_crease_pattern().unwrap();
+            let verdict = diagnose_flat(&cp, &Default::default()).verdict;
+            assert_eq!(verdict, FlatVerdict::Flat, "{}", template.label());
+            assert_eq!(made.symmetric, Some(true), "{}", template.label());
+            assert!(made.length_error < 1e-9, "{}: {}", template.label(), made.length_error);
+            let step = 1.0 / f64::from(made.document.grid_divisions());
+            for v in &cp.vertices {
+                for c in [v.position.x, v.position.y] {
+                    assert!(((c / step).round() * step - c).abs() < 1e-6, "{}", template.label());
+                }
+            }
+        }
     }
 }

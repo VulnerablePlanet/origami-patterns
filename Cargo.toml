@@ -1,12 +1,14 @@
 [workspace]
 resolver = "2"
-members = ["engine", "data", "ai-service", "client", "persistence", "editor-core", "formats", "project-store", "figure-protocol", "figure-worker"]
+members = ["engine", "data", "ai-service", "client", "persistence", "editor-core", "formats", "project-store", "figure-protocol", "figure-worker", "agent-tools", "mcp-server", "agent-chat"]
+# Copias de terceros con parches: no son paquetes nuestros (ni su formato ni sus avisos).
+exclude = ["third_party"]
 
-# Metadatos compartidos por los 10 paquetes (change `instalador-escritorio`).
+# Metadatos compartidos por los 13 paquetes (change `instalador-escritorio`).
 # `version` es LA versión del producto: el CI de release exige que la etiqueta
 # `vX.Y.Z` coincida con ella. `publish = false`: nada se sube a crates.io.
 [workspace.package]
-version = "0.2.2"
+version = "0.3.0"
 license = "Apache-2.0"
 authors = ["Sergio Andres Botero Castro <boterocastrosergioandres@gmail.com>"]
 repository = "https://github.com/VulnerablePlanet/origami-patterns"
@@ -69,3 +71,7 @@ overflow-checks = true
 # eso, comentar el bloque.
 [profile.dev.package.engine]
 opt-level = 3
+
+# La aplicación se cerraba en Windows al desconectar una pantalla. Ver third_party/bevy_winit/PATCH.md.
+[patch.crates-io]
+bevy_winit = { path = "third_party/bevy_winit" }

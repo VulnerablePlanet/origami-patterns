@@ -79,8 +79,8 @@ pub(crate) fn press_escape(app: &mut App, pressed: bool) {
 }
 
 /// Un fotograma de arrastre con el botón izquierdo (o la suelta), por mensajes de entrada.
-fn drag(app: &mut App, pressed: bool) {
-    use bevy::input::mouse::{MouseButtonInput, MouseMotion};
+fn drag(app: &mut App, step: u32, pressed: bool) {
+    use bevy::input::mouse::MouseButtonInput;
     use bevy::input::ButtonState;
     let window = app
         .world_mut()
@@ -93,7 +93,8 @@ fn drag(app: &mut App, pressed: bool) {
         window,
     });
     if pressed {
-        app.world_mut().write_message(MouseMotion { delta: Vec2::new(15.0, 0.0) });
+        let position = Vec2::new(400.0 + 15.0 * step as f32, 300.0);
+        app.world_mut().write_message(CursorMoved { window, position, delta: None });
     }
 }
 
@@ -176,15 +177,15 @@ fn mide_el_hilo_principal_de_simular_en_3d() {
         if let Some(at) = orbit_at {
             if t0.elapsed().as_secs_f64() >= at && orbit_frames < 12 {
                 if orbit_frames == 0 {
-                    yaw0 = app.world().resource::<crate::app::OrbitRes>().0.yaw;
+                    yaw0 = app.world().resource::<crate::app::OrbitRes>().0.yaw();
                 }
-                drag(&mut app, orbit_frames < 11);
+                drag(&mut app, orbit_frames, orbit_frames < 11);
                 orbit_frames += 1;
                 if orbit_frames == 12 {
                     println!(
                         "ORBITA a los {:.3}s: yaw {yaw0:.3} -> {:.3}, hover {} ({})",
                         t0.elapsed().as_secs_f64(),
-                        app.world().resource::<crate::app::OrbitRes>().0.yaw,
+                        app.world().resource::<crate::app::OrbitRes>().0.yaw(),
                         app.world().resource::<crate::ui::UiHoverRes>().0,
                         state(&app)
                     );

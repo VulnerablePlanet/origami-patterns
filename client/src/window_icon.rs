@@ -84,6 +84,16 @@ impl Plugin for WindowIconPlugin {
 mod tests {
     use super::*;
 
+    /// GARANTIZA (parche de `third_party/bevy_winit`): preguntar por una pantalla que Windows
+    /// acaba de quitar responde «ya no está» en vez de cerrar la aplicación.
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn una_pantalla_desconectada_no_cierra_la_aplicacion() {
+        use bevy::winit::monitor_info::read;
+        assert_eq!(read(0), None);
+        assert_eq!(read(0x7FFF_0001), None);
+    }
+
     #[test]
     fn el_icono_embebido_decodifica_a_64x64_rgba() {
         let px = decode_icon(WINDOW_ICON_PNG).expect("decodifica");

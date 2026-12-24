@@ -161,7 +161,7 @@ pub enum CancelTarget {
     Simulation,
     /// El afinado: se para y se queda lo ya afinado (como la red de seguridad del coste).
     Refinement,
-    /// El plegado completo (figura y pista): como el «Cancelar» del panel «Plegado».
+    /// El plegado completo (figura y pista): como el «Cancelar» dla vista 3D.
     FullFold,
 }
 
@@ -293,7 +293,7 @@ pub enum ForeignModel {
 }
 
 impl ForeignModel {
-    /// Cómo se nombra al modelo en el panel «Plegado» («una forma predefinida»…).
+    /// Cómo se nombra al modelo en la vista 3D («una forma predefinida»…).
     pub fn label(self) -> &'static str {
         match self {
             ForeignModel::Preset => "una forma predefinida",
@@ -317,7 +317,7 @@ impl Built3dRes {
     }
 
     /// Anota que lo que se ve es un modelo AJENO al documento: la copia se olvida
-    /// (ver [`Built3dRes::invalidate`]) y el panel «Plegado» deja de hablar del
+    /// (ver [`Built3dRes::invalidate`]) y la vista 3D deja de hablar del
     /// patrón del editor. [`Built3dRes::record`] lo restablece.
     pub fn show_foreign(&mut self, kind: ForeignModel) {
         self.0 = None;

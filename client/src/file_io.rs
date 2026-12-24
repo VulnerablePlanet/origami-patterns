@@ -23,13 +23,14 @@ use bevy_egui::{egui, EguiContexts};
 use crate::app::ViewTransitionRes;
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{
-    enter_pattern_editor, EditorDocumentRes, EditorFeedbackRes, EditorHistoryRes,
+    enter_editor_at, enter_pattern_editor, EditorDocumentRes, EditorFeedbackRes, EditorHistoryRes,
     EditorRejectionRes, EditorSelectionRes, EditorStageRes, EditorViewRes, RejectionInfo,
 };
 use crate::editor_view::EditorView;
 use crate::history::{History, DEFAULT_CAPACITY};
 use crate::import_alert::{ImportAlert, ImportAlertRes, ImportFailure};
 use editor_core::document::EditorDocument;
+use editor_core::stage::DesignStage;
 use formats::style::ExportProfile;
 
 /// Clave/nombre del autoguardado en cada plataforma.
@@ -140,7 +141,7 @@ pub struct NewProjectConfirmRes(pub bool);
 /// autoguardado y la recuperación ([`EditorDocument::is_empty`]): un documento
 /// vacío no pierde nada, así que se empieza sin preguntar.
 pub fn needs_new_project_confirmation(doc: &EditorDocument) -> bool {
-    !doc.is_empty()
+    !doc.is_blank()
 }
 
 /// Serializa el proyecto actual (documento + vista) como `.origami`.
@@ -153,7 +154,20 @@ fn project_json(document: &EditorDocumentRes, view: &EditorViewRes) -> String {
     )
 }
 
+/// El nombre de esa copia.
+const REPORT_COPY: &str = "patron-del-reporte.json";
+
+/// Guarda una copia del patrón para adjuntarla a un reporte. Es un `.origami` con extensión
+/// `.json`, porque GitHub no admite adjuntar `.origami`; el editor la abre igual.
+pub(crate) fn save_report_copy(
+    document: &EditorDocumentRes,
+    view: &EditorViewRes,
+) -> Result<bool, String> {
+    platform::save_text(REPORT_COPY, "json", &project_json(document, view))
+}
+
 /// Cambia a un documento en blanco y lo avisa en la barra de estado.
+#[allow(clippy::too_many_arguments)]
 fn start_blank_project(
     document: &mut EditorDocumentRes,
     history: &mut EditorHistoryRes,
@@ -161,8 +175,12 @@ fn start_blank_project(
     view: &mut EditorViewRes,
     feedback: &mut EditorFeedbackRes,
     status: &mut FileStatusRes,
+    stage: &mut EditorStageRes,
+    transition: &mut ViewTransitionRes,
 ) {
     adopt_document(EditorDocument::default(), None, document, history, selection, view, feedback);
+    // Un proyecto nuevo empieza por la forma, igual que los del gestor de proyectos.
+    enter_editor_at(DesignStage::Tree, stage, transition);
     status.0 = Some("proyecto nuevo".to_string());
 }
 
@@ -518,6 +536,8 @@ pub fn handle_file_actions(
                     &mut view,
                     &mut feedback,
                     &mut status,
+                    &mut stage,
+                    &mut transition,
                 );
             }
         }
@@ -532,6 +552,8 @@ pub fn handle_file_actions(
                 &mut view,
                 &mut feedback,
                 &mut status,
+                &mut stage,
+                &mut transition,
             );
         }
         FileAction::NewProjectExportThenStart if confirm.0 => {
@@ -546,6 +568,8 @@ pub fn handle_file_actions(
                         &mut view,
                         &mut feedback,
                         &mut status,
+                        &mut stage,
+                        &mut transition,
                     );
                 }
                 // Cerró el selector sin guardar: NO se descarta, el diálogo sigue.
@@ -823,7 +847,7 @@ pub fn expire_loaded_status(
 /// LA REJILLA NO DESAPARECE por cargar un archivo. Si la rejilla resuelta no
 /// pinta NI UNA linea interior (todas las familias en 0 o 1: una division son
 /// solo los bordes del papel) se pone una a la ESCALA de lo dibujado, y la
-/// division base (la que se hereda al reencender «Sin rejilla») se alinea con ella.
+/// division base (la que se hereda al reencender «Usar rejilla») se alinea con ella.
 ///
 /// Respeta `GridSpec::Off`: apagarla a mano en el panel es decision del usuario
 /// y se conserva. Lo que un archivo no puede hacer es dejarla pelada por un
@@ -1181,7 +1205,7 @@ fn avisos_de_asignacion(rebuilt: &engine::cp::CreasePattern) -> Vec<String> {
             "los colores de este archivo no parecen montaña/valle: {} de {} vértices incumplen \
              Maekawa (en un patrón con montaña/valle de verdad casi ninguno lo hace); seguramente \
              marcan TIPOS de pliegue y la asignación importada es una suposición: antes de \
-             plegar pulsa «Calcular montes y valles» (sección «Montes y valles» del panel del \
+             plegar pulsa «Calcular montes y valles» (en la barra de herramientas del \
              editor) o revísala a mano",
             d.maekawa_violations, d.even_evaluated
         ));
@@ -1538,7 +1562,7 @@ pub fn file_windows(
                 );
             });
             if let Some(e) = &paste.error {
-                ui.colored_label(egui::Color32::from_rgb(230, 90, 80), e);
+                ui.colored_label(crate::theme::of(ui.ctx()).error, e);
             }
             if ui.button("Cargar").clicked() {
                 match import_bytes_con_nombre(paste.text.as_bytes(), paste.kind, None) {
@@ -1620,7 +1644,7 @@ pub fn check_recovery_in_memory_mode(mut done: Local<bool>, mut recovery: ResMut
     }
     if let Some(json) = platform::autosave_read() {
         let is_meaningful =
-            formats::project::load_project(&json).map(|f| !f.document.is_empty()).unwrap_or(false);
+            formats::project::load_project(&json).map(|f| !f.document.is_blank()).unwrap_or(false);
         if is_meaningful {
             recovery.0 = Some(json);
         }
@@ -1657,6 +1681,14 @@ pub fn autosave_tick(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GARANTIZA: la copia que se adjunta a un reporte se abre como proyecto pese a ser `.json`.
+    #[test]
+    fn la_copia_del_reporte_se_vuelve_a_abrir() {
+        let json = project_json(&EditorDocumentRes::default(), &EditorViewRes::default());
+        let plan = plan_incoming(REPORT_COPY, json.as_bytes()).map_err(|e| e.to_string());
+        assert!(matches!(plan, Ok(IncomingPlan::Project)));
+    }
 
     /// S5: Safari puede abortar una descarga si se revoca su URL nada más `click()`;
     /// «Exportar todo» hace una por proyecto. Se espera lo bastante para que el

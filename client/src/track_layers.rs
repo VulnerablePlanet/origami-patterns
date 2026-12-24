@@ -5,7 +5,7 @@
 //! # Cuándo se calcula
 //!
 //! Es trabajo OPCIONAL: lo pide [`crate::layers_job`] bajo demanda y en segundo plano, nunca en el
-//! camino de la barra. Los modos «Número de capas por color» y «Densidad de capas» pintan con
+//! camino de la barra. Los modos «Número de capas por color» y «Sombreado por capas» pintan con
 //! `counts` (la cuenta de capas de la región, igual por los dos lados del papel); `per_triangle`
 //! (la posición en la pila) queda disponible pero ya no se pinta.
 //!
@@ -39,7 +39,7 @@ pub struct TrackLayers {
     pub per_triangle: Vec<u32>,
     /// Capas de la región de cada triángulo de la pista (la pila de caras sobre esos puntos en la
     /// figura final, el dato de la celda del overlay); 0 = sin dato. Es la cuenta que usa
-    /// «Densidad de capas»; no depende de qué sea «abajo» en pantalla.
+    /// «Sombreado por capas»; no depende de qué sea «abajo» en pantalla.
     pub counts: Vec<u32>,
     /// El mayor número de capas de una región.
     pub max: u32,
@@ -247,7 +247,7 @@ pub(crate) mod tests {
             assert_eq!(layers.max, mesh.stats.max_stack, "max_stack del motor");
             assert!(layers.max >= 2);
             assert!(layers.per_triangle.iter().all(|&l| l <= layers.max));
-            // La cuenta de la región de cada triángulo (la que usa «Densidad de capas»): una por
+            // La cuenta de la región de cada triángulo (la que usa «Sombreado por capas»): una por
             // triángulo, nunca por debajo de su capa ni por encima del máximo, y el máximo sale.
             assert_eq!(layers.counts.len(), track.triangles.len());
             assert!(layers.counts.iter().all(|&c| (1..=layers.max).contains(&c)));
