@@ -562,15 +562,16 @@ pub fn paper_side_colors_into(
     away.reserve(normals.len());
     let lut = density_lut(app, mode);
     for (tri, n) in normals.chunks_exact(3).enumerate() {
-        let normal = Vec3::from(n[0]);
-        let [color_toward, color_away] = match (mode, steps) {
-            (ViewMode::LayerColor, Some((steps, blend))) => step_pair_colors(steps, blend, tri),
-            _ => {
-                let layer = if mode == ViewMode::LayerColor { 0 } else { 1 };
-                colors_of(app, lut.as_ref(), mode, normal, false, layer, 1)
-            }
-        };
-        for _ in 0..3 {
+        // La luz, en cada ESQUINA: con la de una sola para todo el triángulo, las aristas internas
+        // de la malla se veían como pliegues que no están en el patrón.
+        for corner in n {
+            let [color_toward, color_away] = match (mode, steps) {
+                (ViewMode::LayerColor, Some((steps, blend))) => step_pair_colors(steps, blend, tri),
+                _ => {
+                    let layer = if mode == ViewMode::LayerColor { 0 } else { 1 };
+                    colors_of(app, lut.as_ref(), mode, Vec3::from(*corner), false, layer, 1)
+                }
+            };
             toward.push(color_toward);
             away.push(color_away);
         }
@@ -1395,6 +1396,24 @@ mod tests {
         paper_side_colors_into(&mut t, &mut a, &normals, &app, ViewMode::FaceOrientation, None);
         assert_eq!((t.as_ptr(), a.as_ptr()), (pt, pa), "sin reservar de nuevo");
         assert_eq!(t.len(), 6);
+    }
+
+    /// GARANTIZA: dos triángulos de la misma cara (misma normal en los nodos que comparten) salen
+    /// con el mismo color a los dos lados de su arista: no se ve un pliegue fantasma.
+    #[test]
+    fn an_edge_inside_a_face_does_not_show_as_a_fold() {
+        let l = light_direction();
+        let (a, b) = (l.to_array(), l.any_orthonormal_vector().to_array());
+        let shared = (l + l.any_orthonormal_vector() * 0.3).normalize().to_array();
+        // la arista común son las esquinas 1 y 2 del primero, y 1 y 0 del segundo
+        let normals = [a, shared, shared, shared, shared, b];
+        for mode in [ViewMode::FrontBack, ViewMode::FaceOrientation, ViewMode::LayerDensity] {
+            let app = RenderAppearance::default();
+            let (mut t, mut w) = (Vec::new(), Vec::new());
+            paper_side_colors_into(&mut t, &mut w, &normals, &app, mode, None);
+            assert_eq!((t[1], t[2], w[1]), (t[4], t[3], w[4]), "{mode:?}");
+            assert_ne!(t[0], t[5], "{mode:?}: la luz sí cambia a lo largo de la cara");
+        }
     }
 
     /// GARANTIZA: cada modo declara si es físico o ilustrativo y todos tienen texto.

@@ -185,6 +185,9 @@ pub struct PhysicsView {
     /// Las hojas de cada pliegue de `cp` en la malla de la sesión y el levantado de sus líneas
     /// (se construye una vez, en [`PhysicsView::new`]).
     pub pattern_lines: crate::pattern_lines::PatternLines,
+    /// Sombreado liso dentro de cada cara (ver [`fold_model::smooth_groups`]): la malla del papel
+    /// tiene aristas que no son pliegues, y con sombreado plano se veían como pliegues fantasma.
+    pub smooth: fold_model::SmoothGroups,
     /// ¿Ya se miró si la figura llega a plegarse? La medida solo existe con el
     /// recorrido TERMINADO, que tarda unos frames, así que no se puede resolver
     /// al construir la sesión — se resuelve una vez, cuando está listo.
@@ -233,8 +236,16 @@ impl PhysicsView {
         // Una sesión que nace con el recorrido ya completo adoptó el del solver rígido (la de
         // física lo va calculando a trozos): F5 puede reutilizarlo en vez de preguntar otra vez.
         let rigid_adopted = session.trajectory_is_ready();
+        let folds: Vec<(usize, usize)> = session
+            .hinges
+            .iter()
+            .filter(|h| h.kind == engine::physics::HingeKind::Fold)
+            .map(|h| (h.i, h.j))
+            .collect();
+        let smooth = fold_model::smooth_groups(&session.mesh.triangles, &folds);
         Self {
             rigid_adopted,
+            smooth,
             session,
             cp,
             pattern_lines,
@@ -1959,11 +1970,21 @@ fn sync_physics_mesh(
         }
     }
     refresh_elastic_warning(view, &figure, &mut feedback.0);
-    let sess = &mut view.session;
-    let positions: Vec<Vec3> = sess.positions().iter().map(fold_model::engine_to_render).collect();
-    let buffers = fold_model::build_mesh_buffers(&sess.mesh.triangles, &positions);
+    let triangles = &view.session.mesh.triangles;
+    let positions: Vec<Vec3> =
+        view.session.positions().iter().map(fold_model::engine_to_render).collect();
+    let (mut corners, mut normals) = (Vec::new(), Vec::new());
+    fold_model::fill_smooth_shaded(
+        triangles,
+        &positions,
+        &view.smooth,
+        &mut Vec::new(),
+        &mut corners,
+        &mut normals,
+    );
     if let Some(mesh) = meshes.get_mut(&paper.0) {
-        write_paper(mesh, buffers.positions, buffers.normals, buffers.indices);
+        let indices = (0..corners.len() as u32).collect();
+        write_paper(mesh, corners, normals, indices);
     }
 }
 
@@ -3431,6 +3452,42 @@ mod refinement_gate_tests {
             }
         }
         panic!("el recorrido no termina");
+    }
+
+    /// GARANTIZA: en la vista previa de la física, los dos triángulos de una arista que NO es
+    /// pliegue comparten normal en sus nodos (no se ve un pliegue fantasma), y en un pliegue de
+    /// verdad la arista sigue dura.
+    #[test]
+    fn the_physics_preview_only_shows_real_folds() {
+        use engine::physics::HingeKind;
+        let mut w = world();
+        until_trajectory(&mut w);
+        let paper = w
+            .resource_mut::<Assets<Mesh>>()
+            .add(Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default()));
+        w.insert_resource(PaperMesh(paper.clone()));
+        w.resource_mut::<PhysicsSessionRes>().0.as_mut().unwrap().session.set_fold_progress(0.5);
+        w.run_system_once(sync_physics_mesh).unwrap();
+        let mesh = w.resource::<Assets<Mesh>>().get(&paper).unwrap();
+        let normals = mesh.attribute(Mesh::ATTRIBUTE_NORMAL).unwrap().as_float3().unwrap();
+        let session = &view(&w).session;
+        let corner = |t: usize, node: usize| {
+            let k = session.mesh.triangles[t].iter().position(|v| *v == node).unwrap();
+            Vec3::from(normals[3 * t + k])
+        };
+        let widest = |kind: HingeKind| {
+            let mut widest = 0.0_f32;
+            for h in session.hinges.iter().filter(|h| h.kind == kind) {
+                let sides: Vec<usize> = (0..session.mesh.triangles.len())
+                    .filter(|t| [h.i, h.j].iter().all(|v| session.mesh.triangles[*t].contains(v)))
+                    .collect();
+                let apart = corner(sides[0], h.i).angle_between(corner(sides[1], h.i));
+                widest = widest.max(apart.to_degrees());
+            }
+            widest
+        };
+        assert!(widest(HingeKind::Bending) < 0.1, "{}", widest(HingeKind::Bending));
+        assert!(widest(HingeKind::Fold) > 10.0, "{}", widest(HingeKind::Fold));
     }
 
     fn complete_track() -> TrackState {
