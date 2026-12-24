@@ -582,7 +582,7 @@ pub const NEEDS_ASSIGNMENT_TITLE: &str = "Faltan los montes y valles";
 /// calcularlos (los errores de monte/valle serian ruido: aun no hay asignacion).
 pub const NEEDS_ASSIGNMENT: &str = concat!(
     "Este patrón no trae montes y valles (sus colores no lo son). ",
-    "Ve al editor y calcúlalos en la sección «Montes y valles» para que pliegue."
+    "Ve al editor y calcúlalos en «Montes y valles», en la barra de herramientas, para que pliegue."
 );
 
 /// El aviso de un error del patrón. Si el patron no trae montes y valles, ABRE con esa causa y no
@@ -882,7 +882,7 @@ mod tests {
         };
         let sin = pintado(true);
         assert!(sin.iter().any(|x| x == NEEDS_ASSIGNMENT_TITLE), "{sin:?}");
-        assert!(sin.iter().any(|x| x.contains("sección «Montes y valles»")), "{sin:?}");
+        assert!(sin.iter().any(|x| x.contains("«Montes y valles», en la barra")), "{sin:?}");
         assert!(
             !sin.iter().any(|x| x.contains("mal la asignación") || x.contains("no cuadran")),
             "ningun error de asignacion: {sin:?}"

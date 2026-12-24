@@ -52,6 +52,8 @@ pub enum Entry<T> {
         look: Look,
         /// Color del dibujo en reposo (las plumas llevan el de su pliegue).
         tint: Option<egui::Color32>,
+        /// Abre una ventanita con más opciones (ver [`popover`]).
+        opens: bool,
         does: T,
     },
     Separator,
@@ -66,12 +68,36 @@ pub fn entry<T>(
     look: Look,
     does: T,
 ) -> Entry<T> {
-    Entry::Button { icon, name, key, hint, look, tint: None, does }
+    Entry::Button { icon, name, key, hint, look, tint: None, opens: false, does }
+}
+
+/// Un botón que abre su ventanita de opciones.
+pub fn menu<T>(
+    icon: &'static str,
+    name: &'static str,
+    hint: &'static str,
+    look: Look,
+    does: T,
+) -> Entry<T> {
+    Entry::Button { icon, name, key: "", hint, look, tint: None, opens: true, does }
 }
 
 const SIDE: f32 = 32.0;
 const GAP: f32 = 3.0;
 const MARGIN: f32 = 12.0;
+
+/// Lo que deja la barra al pintarse.
+pub struct Shown<T> {
+    pub pressed: Option<T>,
+    /// Dónde quedó cada botón: junto a él se abre su ventanita.
+    buttons: Vec<(T, egui::Rect)>,
+}
+
+impl<T: PartialEq> Shown<T> {
+    pub fn place_of(&self, button: &T) -> Option<egui::Rect> {
+        self.buttons.iter().find(|(b, _)| b == button).map(|(_, rect)| *rect)
+    }
+}
 
 /// Pinta la barra en la esquina superior izquierda de `canvas` y devuelve lo pulsado. Si el
 /// lienzo es bajo, los botones pasan a otra columna en vez de salirse.
@@ -80,41 +106,77 @@ pub fn show<T: Copy>(
     canvas: egui::Rect,
     enabled: bool,
     entries: &[Entry<T>],
-) -> Option<T> {
-    let p = theme::of(ctx);
-    let mut pressed = None;
+) -> Shown<T> {
+    let mut shown = Shown { pressed: None, buttons: Vec::new() };
     let room = canvas.height() - 2.0 * MARGIN - 12.0;
     egui::Area::new(egui::Id::new("barra de herramientas"))
         .order(egui::Order::Middle)
         .fixed_pos(canvas.left_top() + egui::vec2(MARGIN, MARGIN))
         .show(ctx, |ui| {
-            egui::Frame::new()
-                .fill(p.raised)
-                .stroke(egui::Stroke::new(1.0_f32, p.line))
-                .corner_radius(10.0)
-                .inner_margin(5.0)
-                .shadow(egui::Shadow {
-                    offset: [0, 2],
-                    blur: 12,
-                    spread: 0,
-                    color: egui::Color32::from_black_alpha(70),
-                })
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = egui::Vec2::splat(GAP);
-                    ui.horizontal_top(|ui| {
-                        for column in columns(entries, room) {
-                            ui.vertical(|ui| {
-                                for entry in column {
-                                    if let Some(does) = paint(ui, entry, enabled) {
-                                        pressed = Some(does);
-                                    }
-                                }
-                            });
-                        }
+            floating_frame(ctx).inner_margin(5.0).show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::Vec2::splat(GAP);
+                ui.horizontal_top(|ui| {
+                    for column in columns(entries, room) {
+                        ui.vertical(|ui| {
+                            for entry in column {
+                                paint(ui, entry, enabled, &mut shown);
+                            }
+                        });
+                    }
+                });
+            });
+        });
+    shown
+}
+
+fn floating_frame(ctx: &egui::Context) -> egui::Frame {
+    let p = theme::of(ctx);
+    egui::Frame::new()
+        .fill(p.raised)
+        .stroke(egui::Stroke::new(1.0_f32, p.line))
+        .corner_radius(10.0)
+        .shadow(egui::Shadow {
+            offset: [0, 2],
+            blur: 12,
+            spread: 0,
+            color: egui::Color32::from_black_alpha(70),
+        })
+}
+
+const POPOVER_WIDTH: f32 = 272.0;
+
+/// La ventanita de opciones de un botón, a su derecha. Sigue abierta mientras se trabaja en el
+/// lienzo, para ver el efecto de lo que se toca; `false` = se pidió cerrarla.
+pub fn popover(
+    ctx: &egui::Context,
+    canvas: egui::Rect,
+    beside: egui::Rect,
+    icon: &str,
+    title: &str,
+    add: impl FnOnce(&mut egui::Ui),
+) -> bool {
+    let mut open = true;
+    let inside = canvas.shrink(MARGIN);
+    egui::Area::new(egui::Id::new(("ventanita", title)))
+        .order(egui::Order::Middle)
+        .fixed_pos(egui::pos2(beside.right() + 14.0, beside.top() - 5.0))
+        .constrain_to(inside)
+        .show(ctx, |ui| {
+            floating_frame(ctx).inner_margin(10.0).show(ui, |ui| {
+                ui.set_width(POPOVER_WIDTH);
+                ui.horizontal(|ui| {
+                    ui.strong(icons::with_text(icon, title));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        open = !icons::button(ui, icons::REMOVE, "Cerrar", false).clicked();
                     });
                 });
+                ui.add_space(4.0);
+                egui::ScrollArea::vertical()
+                    .max_height((inside.height() - 60.0).max(80.0))
+                    .show(ui, add);
+            });
         });
-    pressed
+    open
 }
 
 /// Reparte los botones en columnas que quepan en `room`.
@@ -139,13 +201,13 @@ fn columns<T>(entries: &[Entry<T>], room: f32) -> Vec<&[Entry<T>]> {
     out
 }
 
-fn paint<T: Copy>(ui: &mut egui::Ui, entry: &Entry<T>, enabled: bool) -> Option<T> {
+fn paint<T: Copy>(ui: &mut egui::Ui, entry: &Entry<T>, enabled: bool, shown: &mut Shown<T>) {
     let p = theme::of(ui.ctx());
-    let Entry::Button { icon, name, key, hint, look, tint, does } = entry else {
+    let Entry::Button { icon, name, key, hint, look, tint, opens, does } = entry else {
         let (rect, _) = ui.allocate_exact_size(egui::vec2(SIDE, 5.0), egui::Sense::hover());
         let stroke = egui::Stroke::new(1.0_f32, p.line);
         ui.painter().hline(rect.shrink(4.0).x_range(), rect.center().y, stroke);
-        return None;
+        return;
     };
     let label = if key.is_empty() { (*name).to_string() } else { format!("{name} ({key})") };
     let button = ui
@@ -176,6 +238,14 @@ fn paint<T: Copy>(ui: &mut egui::Ui, entry: &Entry<T>, enabled: bool) -> Option<
         );
         ui.painter().rect_filled(mark, 1.5, p.accent);
     }
+    if *opens {
+        // La esquina doblada: aquí hay más opciones.
+        let corner = button.rect.right_bottom() - egui::Vec2::splat(3.0);
+        let [left, up] = [corner - egui::vec2(6.0, 0.0), corner - egui::vec2(0.0, 6.0)];
+        let ear =
+            egui::Shape::convex_polygon(vec![corner, left, up], p.text_weak, egui::Stroke::NONE);
+        ui.painter().add(ear);
+    }
     // Al lado de la barra: debajo taparía los botones que siguen.
     let mut tooltip = egui::Tooltip::for_enabled(&button);
     tooltip.popup = tooltip.popup.align(egui::RectAlign::RIGHT_START).gap(12.0);
@@ -186,7 +256,10 @@ fn paint<T: Copy>(ui: &mut egui::Ui, entry: &Entry<T>, enabled: bool) -> Option<
             ui.weak(*hint);
         }
     });
-    button.clicked().then_some(*does)
+    if button.clicked() {
+        shown.pressed = Some(*does);
+    }
+    shown.buttons.push((*does, button.rect));
 }
 
 #[cfg(test)]

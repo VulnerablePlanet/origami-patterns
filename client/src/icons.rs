@@ -78,6 +78,8 @@ pub const FILE: &str = ph::FILE_TEXT;
 pub const MORE: &str = ph::CARET_DOWN;
 pub const SEARCH: &str = ph::MAGNIFYING_GLASS;
 pub const REMOVE: &str = ph::X;
+pub const FOLDS: &str = ph::WAVE_TRIANGLE;
+pub const CLEAR: &str = ph::BROOM;
 
 /// Todos, para comprobar que la fuente los tiene.
 #[cfg(test)]
@@ -151,6 +153,8 @@ const ALL: &[&str] = &[
     MORE,
     SEARCH,
     REMOVE,
+    FOLDS,
+    CLEAR,
 ];
 
 /// El icono de una acción del catálogo.

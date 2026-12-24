@@ -6,7 +6,7 @@
 //! en esos módulos; este archivo solo enchufa el ECS.
 
 use bevy::asset::RenderAssetUsages;
-use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
+use bevy::input::mouse::{AccumulatedMouseScroll, MouseScrollUnit};
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::window::{CursorIcon, PrimaryWindow, SystemCursorIcon};
@@ -27,6 +27,7 @@ use crate::generators_ui;
 use crate::gizmo_arc::{self, HingeArc};
 use crate::history::{History, DEFAULT_CAPACITY};
 use crate::input_map::{self, CameraDragAction, InputPreset, PointerState};
+use crate::paper_grab::{write_paper, Grab, PaperShape};
 use crate::physics_pacing;
 use crate::picking::{self, PickRadii, PickRay, PickScene, PickTarget};
 use crate::presets;
@@ -50,8 +51,6 @@ use engine::projection::ProjectionConfig;
 #[allow(unused_imports)]
 use bevy::gizmos_render::GizmoRenderPlugin as _GizmoRenderIsLinked;
 
-/// Sensibilidad de la órbita en radianes por píxel.
-const ORBIT_SENSITIVITY: f32 = 0.005;
 /// Velocidad del zoom exponencial por "línea" de rueda.
 const ZOOM_SPEED: f32 = 0.15;
 /// Píxeles de rueda que equivalen a una línea (trackpads reportan píxeles).
@@ -150,6 +149,24 @@ pub struct LeftDragRes {
     /// colaría como click y seleccionaría lo que hubiera detrás. Esta marca
     /// sobrevive a esa limpieza porque solo la reinicia la PULSACIÓN siguiente.
     pub claimed_by_gesture: bool,
+}
+
+/// Lo que ha avanzado el CURSOR en este fotograma, en píxeles de la ventana.
+///
+/// No es `AccumulatedMouseMotion`: ese trae las cuentas crudas del ratón, sin la velocidad ni la
+/// escala de Windows, y con él el papel no iba al paso del cursor.
+#[derive(Resource, Default)]
+pub struct CursorStepRes {
+    pub delta: Vec2,
+    last: Option<Vec2>,
+}
+
+/// El papel que se tiene cogido con el ratón en la vista 3D.
+#[derive(Resource, Default)]
+pub struct PaperGrabRes {
+    grab: Option<Grab>,
+    /// La pulsación empezó sobre la interfaz: es suya hasta que se suelte.
+    from_ui: bool,
 }
 
 /// Handle de la malla del papel, para reescribir sus atributos al cambiar de frame.
@@ -469,8 +486,12 @@ impl Plugin for ClientPlugin {
             .init_resource::<crate::import_alert::ImportAlertRes>()
             .init_resource::<ui::HelpOverlayRes>()
             .init_resource::<ui::UiHoverRes>()
+            .init_resource::<ui::ModalOpenRes>()
+            .init_resource::<editor_panels::EditorMenusRes>()
             .init_resource::<ui::UiFreeAreaRes>()
             .init_resource::<LeftDragRes>()
+            .init_resource::<CursorStepRes>()
+            .init_resource::<PaperGrabRes>()
             .init_resource::<EditorModeRes>()
             .init_resource::<editor_ui::EditorDocumentRes>()
             .init_resource::<editor_ui::EditorToolRes>()
@@ -581,7 +602,7 @@ impl Plugin for ClientPlugin {
                         // `update_picking` decide si fue click). Si corriera
                         // despues, el reinicio de la pulsacion borraria la
                         // marca del gesto del mismo frame.
-                        accumulate_left_drag,
+                        (track_cursor, accumulate_left_drag).chain(),
                         // El editor conmuta ANTES de `view_toggle` para que la
                         // transición de vista que fuerza arranque este frame.
                         editor_ui::editor_toggle,
@@ -858,7 +879,7 @@ fn setup(
 
     // Cámara orbital: el estado de verdad es OrbitState; el Transform se
     // sincroniza cada frame en `sync_camera_transform`.
-    let mut orbit = OrbitState { yaw: 0.6, ..OrbitState::default() };
+    let mut orbit = OrbitState::looking(0.6, -0.5);
     orbit.frame_points(&positions, FALLBACK_FOV, FALLBACK_ASPECT, 0.5);
     commands.spawn((
         Camera3d::default(),
@@ -935,7 +956,7 @@ fn view_toggle(
     } else {
         let (fov_y, aspect) = perspective_params(&camera);
         let layout = view_transition::flat_layout_positions(&model.0.cp);
-        let top = view_transition::top_down_orbit(&layout, saved_orbit.yaw, fov_y, aspect);
+        let top = view_transition::top_down_orbit(&layout, saved_orbit.yaw(), fov_y, aspect);
         orbit.0 = view_transition::blend_orbit(&saved_orbit, &top, transition.0.blend());
     }
 }
@@ -1372,6 +1393,18 @@ fn fold_animation_input(
     }
 }
 
+/// Mide lo que avanza el cursor. Con un botón pulsado sigue contando fuera de la ventana.
+fn track_cursor(mut moved: MessageReader<CursorMoved>, mut step: ResMut<CursorStepRes>) {
+    let mut delta = Vec2::ZERO;
+    for event in moved.read() {
+        delta += step.last.map_or(Vec2::ZERO, |last| event.position - last);
+        step.last = Some(event.position);
+    }
+    if step.delta != delta {
+        step.delta = delta;
+    }
+}
+
 /// Acumula el recorrido del puntero mientras el botón izquierdo está pulsado
 /// (5.8): es lo que decide si el gesto fue un CLICK (selecciona) o un ARRASTRE
 /// (giró la cámara).
@@ -1384,15 +1417,11 @@ fn fold_animation_input(
 /// Se reinicia al PULSAR y no al soltar: así el valor sobrevive intacto al frame
 /// del `just_released`, que es justo cuando `update_picking` lo lee para decidir
 /// si aquello fue un click.
-/// Usa `AccumulatedMouseMotion` (el MISMO recurso que lee `camera_input`) y no
-/// un `MessageReader<MouseMotion>`: el recurso se puede leer desde varios
-/// systems sin que ninguno consuma los mensajes del otro, y así el recorrido que
-/// se contabiliza aquí es EXACTAMENTE el que hizo girar la cámara allí. Con dos
-/// fuentes distintas podrían discrepar y el umbral decidiría sobre un movimiento
-/// que la cámara no vio.
+/// Usa el MISMO paso del cursor que `camera_input`: así el recorrido que decide si fue un click
+/// es exactamente el que movió la cámara.
 fn accumulate_left_drag(
     buttons: Res<ButtonInput<MouseButton>>,
-    motion: Res<AccumulatedMouseMotion>,
+    step: Res<CursorStepRes>,
     mut drag: ResMut<LeftDragRes>,
 ) {
     if buttons.just_pressed(MouseButton::Left) {
@@ -1400,7 +1429,7 @@ fn accumulate_left_drag(
         drag.claimed_by_gesture = false;
     }
     if buttons.pressed(MouseButton::Left) {
-        drag.travel += motion.delta.length();
+        drag.travel += step.delta.length();
     }
 }
 
@@ -1641,9 +1670,7 @@ fn sync_paper_mesh(
     let positions = display_positions(&model.0, &transition.0);
     let buffers = fold_model::build_mesh_buffers(&triangles, &positions);
     if let Some(mesh) = meshes.get_mut(&paper.0) {
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, buffers.positions);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, buffers.normals);
-        mesh.insert_indices(Indices::U32(buffers.indices));
+        write_paper(mesh, buffers.positions, buffers.normals, buffers.indices);
     }
 }
 
@@ -1926,9 +1953,7 @@ fn sync_physics_mesh(
     let positions: Vec<Vec3> = sess.positions().iter().map(fold_model::engine_to_render).collect();
     let buffers = fold_model::build_mesh_buffers(&sess.mesh.triangles, &positions);
     if let Some(mesh) = meshes.get_mut(&paper.0) {
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, buffers.positions);
-        mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, buffers.normals);
-        mesh.insert_indices(Indices::U32(buffers.indices));
+        write_paper(mesh, buffers.positions, buffers.normals, buffers.indices);
     }
 }
 
@@ -2215,7 +2240,7 @@ fn camera_input(
     preset: Res<PresetRes>,
     buttons: Res<ButtonInput<MouseButton>>,
     keys: Res<ButtonInput<KeyCode>>,
-    motion: Res<AccumulatedMouseMotion>,
+    step: Res<CursorStepRes>,
     scroll: Res<AccumulatedMouseScroll>,
     window: Single<&Window, With<PrimaryWindow>>,
     camera: Single<(&Camera, &GlobalTransform, &Projection)>,
@@ -2225,41 +2250,63 @@ fn camera_input(
     gesture: Res<GestureRes>,
     transition: Res<ViewTransitionRes>,
     ui_hover: Res<ui::UiHoverRes>,
+    (paper, meshes): (Res<PaperMesh>, Res<Assets<Mesh>>),
+    mut held: ResMut<PaperGrabRes>,
 ) {
+    // De quién es la pulsación se decide al pulsar y vale hasta soltar: un arrastre que empieza en
+    // el papel no se corta al pasar sobre un panel, ni uno que empieza en un panel gira el papel.
+    const BUTTONS: [MouseButton; 3] = [MouseButton::Left, MouseButton::Middle, MouseButton::Right];
+    if buttons.any_just_pressed(BUTTONS) {
+        *held = PaperGrabRes { grab: None, from_ui: ui_hover.0 };
+    } else if !buttons.any_pressed(BUTTONS) && (held.grab.is_some() || held.from_ui) {
+        *held = PaperGrabRes::default();
+    }
     // Fuera de la vista 3D asentada la cámara la conduce `view_toggle`
     // (cenital fija en 2D, interpolada durante la transición).
     if !transition.0.is_settled_3d() {
         return;
     }
-    // El ratón sobre la INTERFAZ es de la interfaz, no de la cámara. Sin esto,
-    // arrastrar el slider de plegado orbitaba el papel A LA VEZ que movía el
-    // mando: el síntoma era «muevo el indicador y el papel rueda», y la rotación
-    // no venía de la física —el centro de masa no se mueve— sino de aquí.
-    //
-    // `UiHoverRes` existe justamente para esto y lo respetan todos los systems
-    // de interacción del editor 2D; este se lo había saltado. `wants_pointer_input`
-    // cubre además el arrastre que EMPIEZA sobre el slider y sale de su área,
-    // que es el gesto natural al mover el mando de lado a lado.
-    if ui_hover.0 {
-        return;
-    }
     let (camera, camera_transform, projection) = *camera;
     let (fov_y, aspect) = perspective_params(projection);
     let pointer = pointer_state(&buttons, &keys);
+    // El papel que SE VE, sea quien sea quien lo mueva: modelo rígido, física o pista.
+    let shape = || meshes.get(&paper.0).map(PaperShape::of_mesh).unwrap_or_default();
+    let ray = || cursor_pick_ray(camera, camera_transform, &window);
 
     // Arrastres según el preset activo (suspendidos durante un gesto de
     // interacción: mover la cámara bajo un arrastre del gizmo lo rompería).
-    if motion.delta != Vec2::ZERO && matches!(gesture.0, ActiveGesture::None) {
-        match input_map::drag_action(preset.0, pointer) {
-            CameraDragAction::Orbit => orbit.0.orbit(motion.delta, ORBIT_SENSITIVITY),
-            CameraDragAction::Pan => orbit.0.pan(motion.delta, window.height(), fov_y),
+    let action = input_map::drag_action(preset.0, pointer);
+    if action != CameraDragAction::None
+        && !held.from_ui
+        && step.delta != Vec2::ZERO
+        && matches!(gesture.0, ActiveGesture::None)
+    {
+        let center = orbit.0.target;
+        let grab = *held.grab.get_or_insert_with(|| {
+            Grab::new(&shape(), ray().as_ref()).unwrap_or(Grab {
+                center,
+                radius: 1.0,
+                point: center,
+            })
+        });
+        match action {
+            CameraDragAction::Orbit => {
+                let px = orbit.0.world_per_px(grab.center, window.height(), fov_y);
+                orbit.0.turn(step.delta, grab.center, grab.radians_per_px(px));
+            }
+            CameraDragAction::Pan => {
+                orbit.0.pan(step.delta, grab.point, window.height(), fov_y);
+            }
             CameraDragAction::ZoomDrag => {
-                // Zoom por arrastre vertical (Maya): ancla en el target.
-                let anchor = orbit.0.target;
-                orbit.0.zoom_about(anchor, -motion.delta.y * 0.02, ZOOM_SPEED);
+                // Zoom por arrastre vertical (Maya): ancla en el centro del papel.
+                orbit.0.zoom_about(grab.center, -step.delta.y * 0.02, ZOOM_SPEED);
             }
             CameraDragAction::None => {}
         }
+    }
+    // La rueda y las teclas, con el ratón sobre la interfaz, son de la interfaz.
+    if ui_hover.0 {
+        return;
     }
 
     // Rueda: desde 4.3 la rueda "a secas" pliega (`fold_scroll`); aquí solo
@@ -2271,8 +2318,8 @@ fn camera_input(
     if let input_map::ScrollAction::Zoom(lines) =
         input_map::scroll_action(preset.0, pointer, scroll_lines(&scroll))
     {
-        let anchor = cursor_pick_ray(camera, camera_transform, &window)
-            .and_then(|ray| surface_hit(&ray, &model.0))
+        let anchor = ray()
+            .and_then(|ray| shape().hit(&ray))
             .unwrap_or_else(|| plane_anchor(&orbit.0, camera, camera_transform, &window));
         orbit.0.zoom_about(anchor, lines, ZOOM_SPEED);
     }
@@ -2281,7 +2328,18 @@ fn camera_input(
     if keys.just_pressed(KeyCode::KeyF) {
         let positions = model.0.current_positions();
         let selected: Vec<Vec3> = selection_points(&selection.0, &model.0.cp, &positions);
-        let points = if selected.is_empty() { positions } else { selected };
+        // Sin selección se encuadra el papel entero, y de paso se endereza la vista.
+        let points = if selected.is_empty() {
+            orbit.0.level();
+            let visible = shape().points();
+            if visible.is_empty() {
+                positions
+            } else {
+                visible
+            }
+        } else {
+            selected
+        };
         orbit.0.frame_points(&points, fov_y, aspect, 0.5);
     }
 }
@@ -2305,19 +2363,6 @@ fn cursor_pick_ray(
     window: &Window,
 ) -> Option<PickRay> {
     pick_ray_at(camera, camera_transform, window.cursor_position()?)
-}
-
-/// Impacto más cercano del rayo contra la malla del papel, si existe.
-fn surface_hit(ray: &PickRay, model: &FoldModel) -> Option<Vec3> {
-    let positions = model.current_positions();
-    fold_model::triangulate_fan(&model.cp)
-        .iter()
-        .filter_map(|tri| {
-            picking::moller_trumbore(ray, positions[tri[0]], positions[tri[1]], positions[tri[2]])
-        })
-        .map(|hit| hit.t)
-        .min_by(f32::total_cmp)
-        .map(|t| ray.origin + ray.dir * t)
 }
 
 /// Puntos de mundo de la selección actual (vértices + extremos de creases).
@@ -3486,5 +3531,96 @@ mod refinement_gate_tests {
         assert!(!view(&w).session.is_refining(), "otro documento: se libera");
         w.run_system_once(sync_physics_mesh).unwrap();
         assert!(!view(&w).session.is_refining(), "y no se reanuda");
+    }
+}
+
+#[cfg(test)]
+mod paper_drag_tests {
+    use super::*;
+    use bevy::asset::RenderAssetUsages;
+    use bevy::ecs::system::RunSystemOnce;
+
+    /// Un papel plegado lejos de donde mira la cámara, y el botón izquierdo recién pulsado.
+    fn world(over_ui: bool) -> World {
+        let mut w = World::new();
+        let mut meshes = Assets::<Mesh>::default();
+        let corners = [[2.0, 0.0, 2.0], [3.0, 0.0, 2.0], [2.0, 1.0, 3.0]];
+        let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, corners.to_vec());
+        w.insert_resource(PaperMesh(meshes.add(mesh)));
+        w.insert_resource(meshes);
+        let model = FoldModel::from_json(crate::fold_model::MIURA_3X3_JSON).unwrap();
+        w.insert_resource(FoldModelRes(model));
+        w.insert_resource(PresetRes(InputPreset::Blender));
+        w.insert_resource(OrbitRes(OrbitState::default()));
+        w.insert_resource(ui::UiHoverRes(over_ui));
+        w.init_resource::<ButtonInput<KeyCode>>();
+        w.init_resource::<AccumulatedMouseScroll>();
+        w.init_resource::<SelectionRes>();
+        w.init_resource::<GestureRes>();
+        w.insert_resource(ViewTransitionRes(ViewTransition::new(0.3)));
+        w.init_resource::<CursorStepRes>();
+        w.init_resource::<PaperGrabRes>();
+        let mut buttons = ButtonInput::<MouseButton>::default();
+        buttons.press(MouseButton::Left);
+        w.insert_resource(buttons);
+        w.spawn((Window::default(), PrimaryWindow));
+        w.spawn((Camera::default(), GlobalTransform::default(), Projection::default()));
+        w
+    }
+
+    fn drag(w: &mut World, delta: Vec2) -> OrbitState {
+        w.resource_mut::<CursorStepRes>().delta = delta;
+        w.run_system_once(camera_input).unwrap();
+        w.resource_mut::<ButtonInput<MouseButton>>().clear();
+        w.resource::<OrbitRes>().0
+    }
+
+    /// GARANTIZA: al arrastrar gira el papel que SE VE, sobre su propio centro, y no el punto al
+    /// que miraba la cámara (el centro de la caja del papel al cargarlo).
+    #[test]
+    fn dragging_turns_the_visible_paper_on_itself() {
+        let mut w = world(false);
+        let center = Vec3::new(7.0, 1.0, 7.0) / 3.0;
+        let in_view = |o: OrbitState| o.view_matrix().transform_point3(center);
+        let before = w.resource::<OrbitRes>().0;
+        let after = drag(&mut w, Vec2::new(90.0, 40.0));
+        assert!(after.rotation().angle_between(before.rotation()) > 0.05, "gira");
+        assert!(in_view(after).distance(in_view(before)) < 1e-3, "sin moverse del sitio");
+    }
+
+    /// GARANTIZA: un arrastre es de quien lo empezó. El del papel sigue al pasar sobre un panel, y
+    /// el que empieza en un panel no gira el papel aunque salga de él.
+    #[test]
+    fn a_drag_belongs_to_whoever_started_it() {
+        let mut w = world(false);
+        let first = drag(&mut w, Vec2::new(10.0, 0.0));
+        w.resource_mut::<ui::UiHoverRes>().0 = true;
+        assert_ne!(drag(&mut w, Vec2::new(10.0, 0.0)), first, "sigue girando sobre el panel");
+
+        let mut w = world(true);
+        let first = drag(&mut w, Vec2::new(10.0, 0.0));
+        w.resource_mut::<ui::UiHoverRes>().0 = false;
+        assert_eq!(drag(&mut w, Vec2::new(10.0, 0.0)), first, "es del panel hasta soltar");
+    }
+
+    /// GARANTIZA: se cuentan los píxeles que recorre el cursor, y el primer aviso no da un salto.
+    #[test]
+    fn the_step_is_what_the_cursor_moved() {
+        let mut app = App::new();
+        app.add_message::<CursorMoved>().init_resource::<CursorStepRes>();
+        app.add_systems(Update, track_cursor);
+        let window = app.world_mut().spawn_empty().id();
+        let mut go = |points: &[(f32, f32)]| {
+            for &(x, y) in points {
+                let position = Vec2::new(x, y);
+                app.world_mut().write_message(CursorMoved { window, position, delta: None });
+            }
+            app.update();
+            app.world().resource::<CursorStepRes>().delta
+        };
+        assert_eq!(go(&[(500.0, 300.0)]), Vec2::ZERO);
+        assert_eq!(go(&[(505.0, 300.0), (512.0, 296.0)]), Vec2::new(12.0, -4.0));
+        assert_eq!(go(&[]), Vec2::ZERO, "quieto no arrastra lo anterior");
     }
 }

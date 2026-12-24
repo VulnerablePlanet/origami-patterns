@@ -835,7 +835,7 @@ pub fn expire_loaded_status(
 /// LA REJILLA NO DESAPARECE por cargar un archivo. Si la rejilla resuelta no
 /// pinta NI UNA linea interior (todas las familias en 0 o 1: una division son
 /// solo los bordes del papel) se pone una a la ESCALA de lo dibujado, y la
-/// division base (la que se hereda al reencender «Sin rejilla») se alinea con ella.
+/// division base (la que se hereda al reencender «Usar rejilla») se alinea con ella.
 ///
 /// Respeta `GridSpec::Off`: apagarla a mano en el panel es decision del usuario
 /// y se conserva. Lo que un archivo no puede hacer es dejarla pelada por un
@@ -1193,7 +1193,7 @@ fn avisos_de_asignacion(rebuilt: &engine::cp::CreasePattern) -> Vec<String> {
             "los colores de este archivo no parecen montaña/valle: {} de {} vértices incumplen \
              Maekawa (en un patrón con montaña/valle de verdad casi ninguno lo hace); seguramente \
              marcan TIPOS de pliegue y la asignación importada es una suposición: antes de \
-             plegar pulsa «Calcular montes y valles» (sección «Montes y valles» del panel del \
+             plegar pulsa «Calcular montes y valles» (en la barra de herramientas del \
              editor) o revísala a mano",
             d.maekawa_violations, d.even_evaluated
         ));

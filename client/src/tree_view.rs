@@ -17,6 +17,7 @@ use editor_core::tree_sketch::{SketchStatus, TreeSketch};
 use editor_core::tree_templates::TreeTemplate;
 use nalgebra::{Point2, Vector2};
 
+use crate::confirm;
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{
     EditorDocumentRes, EditorFeedbackRes, EditorHistoryRes, EditorStageRes, EditorTool,
@@ -136,6 +137,8 @@ pub struct EditorTreeRes {
     pub show_lengths: bool,
     camera: Option<TreeCamera>,
     clip: Option<BranchClip>,
+    /// Preguntando si se borra todo.
+    asking_clear: bool,
     repeat_total: usize,
     /// El árbol que esta vista vio por última vez: si cambia por fuera (deshacer, otro
     /// documento) los índices seleccionados ya no significan nada.
@@ -157,6 +160,7 @@ impl Default for EditorTreeRes {
             show_lengths: true,
             camera: None,
             clip: None,
+            asking_clear: false,
             repeat_total: 4,
             seen: TreeSketch::new(),
         }
@@ -561,6 +565,15 @@ fn show(
             panel(ui, sketch, state, &mut commands, &mut actions);
         });
     });
+    if state.asking_clear {
+        let body = "Se borra el esqueleto entero. El patrón 2D no se toca, y Ctrl+Z lo recupera.";
+        if let Some(yes) = confirm::ask(ctx, "¿Borrar toda la figura?", body, "Borrar todo") {
+            state.asking_clear = false;
+            if yes && writable {
+                commands.push(TreeCommand::Clear);
+            }
+        }
+    }
     let area = ctx.available_rect();
     let starting = sketch.is_empty() && !state.blank;
     if !starting {
@@ -663,7 +676,7 @@ fn tool_bar(
         entry(icons::FIT, "Ver toda la figura", "F", "", Look::Idle, BarAction::Fit),
     ];
     // En solo lectura se puede mirar: la barra sigue viva y el lienzo no deja cambiar nada.
-    match tool_palette::show(ctx, area, true, &entries) {
+    match tool_palette::show(ctx, area, true, &entries).pressed {
         Some(BarAction::Tool(t)) => *tool = t,
         Some(BarAction::Symmetry) if writable => state.symmetry = !state.symmetry,
         Some(BarAction::Snap) => state.snap = !state.snap,
@@ -794,13 +807,9 @@ fn panel(
                 }
             }
         });
-        if !sketch.is_empty()
-            && ui
-                .button(icons::with_text(icons::DELETE, "Borrar todo"))
-                .on_hover_text("Ctrl+Z lo deshace")
-                .clicked()
+        if !sketch.is_empty() && ui.add(confirm::danger(ui, icons::DELETE, "Borrar todo")).clicked()
         {
-            commands.push(TreeCommand::Clear);
+            state.asking_clear = true;
         }
     });
 }

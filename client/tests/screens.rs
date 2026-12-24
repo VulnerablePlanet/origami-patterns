@@ -10,12 +10,14 @@ use bevy::gizmos::AppGizmoBuilder;
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiInput, EguiPostUpdateSet, EguiPreUpdateSet, EguiRenderOutput};
 use client::app_screen::{AppScreen, AppScreenRes};
+use client::editor_panels::{BarMenu, EditorMenusRes};
 use client::settings::{PreferencesRes, Section, SettingsRes};
 use client::theme::custom::{self, CustomTheme, ThemeChoice};
 use client::theme::ThemeId;
 use client::ui::UiActionMsg;
 use client::ui_panel::UiAction;
 use editor_core::tree_templates::TreeTemplate;
+use engine::planar::SegmentAssignment;
 use std::collections::HashMap;
 
 const SIZE: egui::Vec2 = egui::vec2(1360.0, 820.0);
@@ -212,6 +214,24 @@ fn pattern_and_fold_screens() {
     theme(&mut app, ThemeId::Light);
     shoot(&mut app, "patron-claro");
     theme(&mut app, ThemeId::Graphite);
+    let trace = |app: &mut App| {
+        let mut doc = app.world_mut().resource_mut::<client::editor_ui::EditorDocumentRes>();
+        let (w, h) = doc.0.paper_extent();
+        doc.0.add_crease((0.0, 0.0), (w, h), SegmentAssignment::Mountain).unwrap();
+    };
+    trace(&mut app);
+    for (menu, name) in [
+        (BarMenu::Folds, "barra-montes"),
+        (BarMenu::Paper, "barra-papel"),
+        (BarMenu::Grid, "barra-rejilla"),
+        (BarMenu::Marks, "barra-marcas"),
+    ] {
+        app.world_mut().resource_mut::<EditorMenusRes>().open = Some(menu);
+        shoot(&mut app, name);
+    }
+    app.insert_resource(EditorMenusRes { open: None, asking_clear: true });
+    shoot(&mut app, "empezar-de-cero");
+    app.insert_resource(EditorMenusRes::default());
     act(&mut app, UiAction::ToggleEditor);
     shoot(&mut app, "plegado");
 }

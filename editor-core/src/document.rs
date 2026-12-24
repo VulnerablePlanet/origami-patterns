@@ -506,6 +506,15 @@ impl EditorDocument {
         self.set_paper(Paper::Square { size: DEFAULT_PAPER_SIZE })
     }
 
+    /// ¿Es ya la hoja que deja [`Self::reset_to_blank_sheet`]? Entonces no hay nada que borrar.
+    pub fn is_blank_sheet(&self) -> bool {
+        self.elements.is_empty()
+            && self.guides.is_empty()
+            && self.grid_spec() == GridSpec::Inherit
+            && self.grid_divisions() == DEFAULT_GRID_DIVISIONS
+            && self.paper == Paper::Square { size: DEFAULT_PAPER_SIZE }
+    }
+
     /// Corta el papel con el segmento `a → b` y CONSERVA EL TROZO MAYOR.
     ///
     /// Es la operación destructiva que hace del papel «lo que queda tras los
@@ -2508,8 +2517,10 @@ mod tests {
             d.add_crease((0.0, 0.0), (300.0, 300.0), SegmentAssignment::Mountain).unwrap();
             d.flip(FlipAxis::Horizontal);
 
+            assert!(!d.is_blank_sheet(), "hay algo que borrar");
             d.reset_to_blank_sheet().unwrap();
 
+            assert!(d.is_blank_sheet() && nueva.is_blank_sheet(), "ya no queda nada");
             assert!(d.elements().is_empty(), "sin trazos");
             assert!(matches!(d.paper(), Paper::Square { .. }), "papel cuadrado");
             assert_eq!(d.paper_extent(), nueva.paper_extent(), "el tamaño de una hoja nueva");

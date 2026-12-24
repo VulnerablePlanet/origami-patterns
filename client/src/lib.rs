@@ -39,6 +39,7 @@ pub mod candidates;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod chat;
 pub mod collision_feedback;
+pub mod confirm;
 pub mod crease_link;
 pub mod drag;
 pub mod editor;
@@ -83,6 +84,7 @@ pub mod mv_assign_ui;
 mod native_responsiveness;
 #[cfg(test)]
 mod packaging_guards;
+pub mod paper_grab;
 pub mod paper_grain;
 pub mod pattern_lines;
 pub mod physics_pacing;

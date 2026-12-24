@@ -485,6 +485,7 @@ pub struct EditorToolPanels<'w> {
     pub view: ResMut<'w, EditorViewRes>,
     /// «Calcular montes y valles».
     pub mv: ResMut<'w, crate::mv_assign_ui::MvAssignRes>,
+    pub menus: ResMut<'w, crate::editor_panels::EditorMenusRes>,
 }
 
 /// Paneo en curso: posición del cursor EN PANTALLA del fotograma anterior.
@@ -1174,7 +1175,7 @@ pub fn editor_fold_physics(
 
 /// Pre-chequeo INSTANTÁNEO de «Simular en 3D» / «Plegar física»: si el patrón
 /// parece no traer montes y valles (el mismo criterio que el panel), avisa con
-/// `NeedsAssignment`, pide al panel que baje a «Montes y valles» y devuelve
+/// `NeedsAssignment`, abre las opciones de «Montes y valles» y devuelve
 /// `true` (quien llama NO lanza nada). El modelo 3D no se toca.
 fn require_assignment(
     out: &mut BuildOutcome,
@@ -1186,7 +1187,7 @@ fn require_assignment(
     }
     out.feedback.0 = BuildFeedback::NeedsAssignment;
     out.rejection.0 = None;
-    mv.scroll_to_section = true;
+    mv.show_panel = true;
     true
 }
 
@@ -2257,8 +2258,8 @@ pub fn editor_build_finish(
             let (fov_y, aspect) = perspective_params(&camera);
             let folded: Vec<Vec3> =
                 sesion.positions().iter().map(crate::fold_model::engine_to_render).collect();
-            let mut framed = saved.0.unwrap_or(orbit_fallback());
-            framed.pitch = DEFAULT_FOLDED_PITCH;
+            let framed = saved.0.unwrap_or(orbit_fallback());
+            let mut framed = framed.turned_to(framed.yaw(), DEFAULT_FOLDED_PITCH);
             framed.frame_points(&folded, fov_y, aspect, 0.5);
             saved.0 = Some(framed);
             out.feedback.0 = match physics_warning(&report, reason) {
@@ -2461,7 +2462,7 @@ fn rejection_from_report(
 /// Órbita de reserva si no había cámara guardada (imposible en la práctica:
 /// entrar al editor siempre guarda una; defensivo, no camino real).
 fn orbit_fallback() -> crate::camera_controller::OrbitState {
-    crate::camera_controller::OrbitState { yaw: 0.6, ..Default::default() }
+    crate::camera_controller::OrbitState::looking(0.6, -0.5)
 }
 
 /// La malla del documento plegable se OCULTA en modo editor (la escena del
@@ -3053,24 +3054,22 @@ mod reuse_tests {
         assert_eq!(world.resource::<EditorFeedbackRes>().0, BuildFeedback::NeedsAssignment);
     }
 
-    /// GARANTIZA: el aviso pide que el panel baje a «Montes y valles», y el panel
-    /// consume la petición (una sola vez).
+    /// GARANTIZA: el aviso abre las opciones de «Montes y valles», una sola vez: cerradas a mano no
+    /// se vuelven a abrir solas.
     #[test]
-    fn scroll_to_mv_section() {
+    fn missing_folds_open_their_options_once() {
+        use crate::editor_panels::{BarMenu, EditorMenusRes};
         let mut world = world(unassigned_doc(), doc(), BuildRequest::Rigid);
         world.resource_mut::<Built3dRes>().invalidate();
         world.resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
         world.run_system_once(editor_build).unwrap();
-        assert!(world.resource::<crate::mv_assign_ui::MvAssignRes>().scroll_to_section);
-        let doc = world.resource::<EditorDocumentRes>().0.clone();
-        let ctx = bevy_egui::egui::Context::default();
         let mut mv = world.resource_mut::<crate::mv_assign_ui::MvAssignRes>();
-        let _ = ctx.run(bevy_egui::egui::RawInput::default(), |ctx| {
-            bevy_egui::egui::CentralPanel::default().show(ctx, |ui| {
-                crate::mv_assign_ui::mv_assign_panel(ui, &mut mv, &doc, &[]);
-            });
-        });
-        assert!(!mv.scroll_to_section, "el panel consume la petición");
+        let mut menus = EditorMenusRes::default();
+        menus.follow(&mut mv);
+        assert_eq!(menus.open, Some(BarMenu::Folds));
+        menus.open = None;
+        menus.follow(&mut mv);
+        assert_eq!(menus.open, None);
     }
 
     /// GARANTIZA: sin nada anotado (tras un preset, un rechazo, …) se calcula.

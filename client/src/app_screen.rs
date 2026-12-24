@@ -27,6 +27,7 @@ use project_store::ProjectId;
 
 use crate::app::{FoldAnimationRes, GestureRes, PhysicsSessionRes, SelectionRes};
 use crate::build_task::{Built3dRes, EditorBuildTaskRes};
+use crate::editor_panels::EditorMenusRes;
 use crate::editor_ui::{
     EditorAxiomToolRes, EditorConstraintStateRes, EditorContextMenuRes, EditorCursorRes,
     EditorDocumentRes, EditorFeedbackRes, EditorFocusRes, EditorGestureRes, EditorGridViewRes,
@@ -151,6 +152,7 @@ macro_rules! for_each_session_resource {
             // Gestos y menús a medias.
             EditorSelectGestureRes,
             EditorContextMenuRes,
+            EditorMenusRes,
             EditorRejectionRes,
             EditorFocusRes,
             EditorViewRes,

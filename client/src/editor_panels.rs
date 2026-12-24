@@ -12,6 +12,7 @@
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 
+use crate::confirm;
 use crate::editor::BuildFeedback;
 use crate::editor_ui::{
     AxiomOutput, EditorAxiomToolRes, EditorClipboardRes, EditorConstraintStateRes,
@@ -55,8 +56,6 @@ enum LayerOp {
 /// no da error, se pinta como un cuadro vacío, y así estuvieron los botones de
 /// voltear (⇄ U+21C4, ⇅ U+21C5) y el punto de estado de las restricciones
 /// (● U+25CF). Ver `every_ui_icon_has_a_glyph`.
-const FLIP_H_ICON: &str = "↔";
-const FLIP_V_ICON: &str = "↕";
 const STATUS_DOT: &str = "⏺";
 /// «Más acciones» de las tarjetas del gestor de proyectos. Era «⋯» (U+22EF):
 /// solo lo trae Hack, la fuente MONOESPACIADA, y un botón se pinta con la
@@ -132,12 +131,26 @@ pub fn editor_panels(
     }
     let mut mutated = false;
 
+    let menus = &mut *panels.menus;
+    menus.follow(&mut panels.mv);
     editor_side_panel(ctx, |ui| {
         // Solo lectura (T17.1): el resto del panel se ve pero no se puede tocar. La
         // barra de herramientas sigue viva (mirar no cambia el documento).
         if !session.allows_edits() {
             ui.disable();
         }
+        // Empezar de cero: arriba y con su nombre. Antes estaba al final del apartado «Papel».
+        let clear = confirm::danger(ui, icons::CLEAR, "Empezar de cero")
+            .min_size(egui::vec2(ui.available_width(), 28.0));
+        if ui
+            .add_enabled(!document.0.is_blank_sheet(), clear)
+            .on_hover_text("Deja una hoja cuadrada en blanco. Pregunta antes de borrar")
+            .on_disabled_hover_text("La hoja ya está en blanco")
+            .clicked()
+        {
+            menus.asking_clear = true;
+        }
+        ui.add_space(4.0);
         // Axiomas de Huzita-Justin (6.6): lo primero, y solo con la herramienta activa. Cambiar
         // de axioma reinicia los picks; el estado y la geometría son PUROS
         // (editor_core::axiom_tool).
@@ -172,33 +185,18 @@ pub fn editor_panels(
             });
         }
 
-        // Montes y valles: calcular la asignación (para los patrones que solo traen la
-        // estructura, como los PDF de Lang). El cálculo corre en `drive_mv_assign`.
         ui.separator();
-        // Pulsar un sitio del informe lo enfoca y CENTRA el lienzo en él (spec).
-        if let Some(p) = crate::mv_assign_ui::mv_assign_panel(
-            ui,
-            &mut panels.mv,
-            &document.0,
-            selection.0.selected(),
-        ) {
-            focus.0 = Some(p);
-            panels.view.0 = Some(crate::mv_assign_ui::center_view_on(
-                panels.view.0,
-                document.0.paper_extent(),
-                p,
-            ));
-        }
-
-        // Papel (7.0): forma y tamaño. Cambiarlo recorta la geometría al nuevo
-        // bbox (nunca la borra). Es estado del documento (viaja con el proyecto).
-        ui.separator();
-        let paper = icons::section(ui, icons::SHEET, "Papel", true, |ui| {
-            paper_panel(ui, &mut document.0, &mut panels.view.0)
+        icons::section(ui, icons::LAYERS, "Capas", true, |ui| {
+            mutated |= layers_panel(ui, &mut document.0);
         });
-        if let Some((paper_mutated, paper_reset)) = paper {
-            mutated |= paper_mutated;
-            if paper_reset {
+    });
+
+    if menus.asking_clear {
+        let body = clear_warning(&document.0);
+        if let Some(yes) = confirm::ask(ctx, "¿Empezar de cero?", &body, "Borrar todo") {
+            menus.asking_clear = false;
+            if yes && session.allows_edits() && document.0.reset_to_blank_sheet().is_ok() {
+                mutated = true;
                 forget_the_old_drawing(
                     &mut rejection.0,
                     &mut feedback.0,
@@ -207,24 +205,12 @@ pub fn editor_panels(
                 );
             }
         }
+    }
 
-        // Rejilla configurable (6.4 + 7.1): divisiones, familias y visibilidad.
-        ui.separator();
-        icons::section(ui, icons::GRID, "Rejilla", true, |ui| {
-            mutated |= grid_panel(ui, &mut document.0);
-        });
-
-        ui.separator();
-        icons::section(ui, icons::LAYERS, "Capas", true, |ui| {
-            mutated |= layers_panel(ui, &mut document.0);
-        });
-
-        ui.separator();
-        icons::section(ui, icons::LEGEND, "Colores y marcas", false, color_legend);
-    });
-
+    let canvas = ctx.available_rect();
     let entries = pattern_tools(ctx, tool.0, pen.0, panels.grid_view.show, panels.marks.0);
-    match tool_palette::show(ctx, ctx.available_rect(), true, &entries) {
+    let bar = tool_palette::show(ctx, canvas, true, &entries);
+    match bar.pressed {
         Some(BarAction::Tool(action)) => {
             writer.write(UiActionMsg(action));
         }
@@ -236,10 +222,62 @@ pub fn editor_panels(
             writer.write(UiActionMsg(UiAction::ToolDraw));
         }
         Some(BarAction::Pen(_)) | None => {}
-        Some(BarAction::Grid) => panels.grid_view.show = !panels.grid_view.show,
-        Some(BarAction::Marks) => panels.marks.0 = !panels.marks.0,
+        Some(BarAction::Menu(which)) => {
+            menus.open = (menus.open != Some(which)).then_some(which);
+        }
         // Sin vista, el siguiente fotograma vuelve a encuadrar la hoja.
         Some(BarAction::Fit) => panels.view.0 = None,
+    }
+
+    let open = menus.open.and_then(|m| Some((m, bar.place_of(&BarAction::Menu(m))?)));
+    if let Some((which, beside)) = open {
+        let (icon, title) = which.label();
+        let stay = tool_palette::popover(ctx, canvas, beside, icon, title, |ui| {
+            // En solo lectura se puede mirar: rejilla, marcas y vista no son del documento.
+            let editable = session.allows_edits();
+            match which {
+                BarMenu::Folds => {
+                    if !editable {
+                        ui.disable();
+                    }
+                    let site = crate::mv_assign_ui::mv_assign_panel(
+                        ui,
+                        &mut panels.mv,
+                        &document.0,
+                        selection.0.selected(),
+                    );
+                    // Pulsar un sitio del informe lo enfoca y CENTRA el lienzo en él (spec).
+                    if let Some(p) = site {
+                        focus.0 = Some(p);
+                        panels.view.0 = Some(crate::mv_assign_ui::center_view_on(
+                            panels.view.0,
+                            document.0.paper_extent(),
+                            p,
+                        ));
+                    }
+                }
+                BarMenu::Paper => {
+                    ui.add_enabled_ui(editable, |ui| mutated |= paper_panel(ui, &mut document.0));
+                    view_controls(ui, &mut panels.view.0);
+                }
+                BarMenu::Grid => {
+                    ui.add_enabled_ui(editable, |ui| mutated |= grid_panel(ui, &mut document.0));
+                    ui.add_enabled(
+                        document.0.grid_spec() != GridSpec::Off,
+                        egui::Checkbox::new(&mut panels.grid_view.show, "Verla en el lienzo"),
+                    );
+                }
+                BarMenu::Marks => {
+                    ui.checkbox(&mut panels.marks.0, "Ver marcas en el lienzo")
+                        .on_hover_text("Vértices que no se aplanan y sitios de un aviso");
+                    ui.add_space(4.0);
+                    color_legend(ui);
+                }
+            }
+        });
+        if !stay {
+            menus.open = None;
+        }
     }
 
     // Menú contextual (herramienta Seleccionar, RMB).
@@ -350,9 +388,58 @@ pub fn editor_panels(
 enum BarAction {
     Tool(UiAction),
     Pen(SegmentAssignment),
+    Menu(BarMenu),
+    Fit,
+}
+
+/// Los botones de la barra que abren una ventanita de opciones.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BarMenu {
+    Folds,
+    Paper,
     Grid,
     Marks,
-    Fit,
+}
+
+impl BarMenu {
+    fn label(self) -> (&'static str, &'static str) {
+        match self {
+            BarMenu::Folds => (icons::FOLDS, "Montes y valles"),
+            BarMenu::Paper => (icons::SHEET, "Papel y vista"),
+            BarMenu::Grid => (icons::GRID, "Rejilla"),
+            BarMenu::Marks => (icons::MARKS, "Colores y marcas"),
+        }
+    }
+}
+
+/// Qué ventanita de la barra está abierta (una como mucho) y si se está preguntando antes de
+/// empezar de cero.
+#[derive(Resource, Debug, Default)]
+pub struct EditorMenusRes {
+    pub open: Option<BarMenu>,
+    pub asking_clear: bool,
+}
+
+impl EditorMenusRes {
+    /// Abre «Montes y valles» si el editor lo pidió, y da la petición por atendida.
+    pub fn follow(&mut self, mv: &mut crate::mv_assign_ui::MvAssignRes) {
+        if std::mem::take(&mut mv.show_panel) {
+            self.open = Some(BarMenu::Folds);
+        }
+    }
+}
+
+/// Lo que se va a perder, contado.
+fn clear_warning(document: &EditorDocument) -> String {
+    let lines = match document.len() {
+        0 => "No hay trazos, pero se quitan".to_string(),
+        1 => "Se borra 1 trazo, junto con".to_string(),
+        n => format!("Se borran {n} trazos, junto con"),
+    };
+    format!(
+        "{lines} las guías, los recortes del papel y los ajustes de la rejilla. La hoja vuelve a \
+         ser cuadrada. Ctrl+Z lo recupera."
+    )
 }
 
 /// La barra flotante del patrón: herramientas, plumas (con el color de su pliegue) y vista.
@@ -376,6 +463,10 @@ fn pattern_tools(
             BarAction::Tool(action),
         )
     };
+    let options = |which: BarMenu, hint, look| {
+        let (icon, name) = which.label();
+        tool_palette::menu(icon, name, hint, look, BarAction::Menu(which))
+    };
     let pen_entry = |icon, name, key, which, tint| Entry::Button {
         icon,
         name,
@@ -388,6 +479,7 @@ fn pattern_tools(
             _ => Look::Idle,
         },
         tint: Some(tint),
+        opens: false,
         does: BarAction::Pen(which),
     };
     vec![
@@ -428,15 +520,15 @@ fn pattern_tools(
         pen_entry(icons::VALLEY, "Valle", "V", SegmentAssignment::Valley, p.valley),
         pen_entry(icons::CUT, "Corte", "X", SegmentAssignment::Cut, p.cut),
         Entry::Separator,
-        entry(icons::GRID, "Ver la rejilla", "", "", Look::of_switch(grid), BarAction::Grid),
-        entry(
-            icons::MARKS,
-            "Ver marcas",
-            "",
-            "Vértices que no se aplanan y sitios de un aviso",
+        options(BarMenu::Folds, "Calcular, invertir y revisar la asignación", Look::Idle),
+        options(BarMenu::Paper, "Tamaño, voltear y girar la vista", Look::Idle),
+        options(BarMenu::Grid, "Divisiones, diagonales y si se ve", Look::of_switch(grid)),
+        options(
+            BarMenu::Marks,
+            "Qué significa cada color y si se ven las marcas",
             Look::of_switch(marks),
-            BarAction::Marks,
         ),
+        Entry::Separator,
         entry(icons::FIT, "Encuadrar el papel", "F", "", Look::Idle, BarAction::Fit),
     ]
 }
@@ -775,12 +867,18 @@ fn add_symmetry(document: &mut EditorDocument, a: ElementId, b: ElementId, axis:
 /// Leyenda de colores (7.2), convención de ORIPA, con los del tema.
 fn color_legend(ui: &mut egui::Ui) {
     let item = |ui: &mut egui::Ui, color: egui::Color32, label: &str| {
-        ui.colored_label(color, "\u{25A0}");
-        ui.label(label);
+        // Todo en un solo texto: al partirse la fila, el color no se queda sin su nombre.
+        let mut job = egui::text::LayoutJob::default();
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let text = ui.visuals().text_color();
+        for (piece, ink) in [("\u{25A0} ", color), (label, text)] {
+            job.append(piece, 0.0, egui::TextFormat::simple(font.clone(), ink));
+        }
+        ui.add(egui::Label::new(job).extend());
     };
     let p = theme::of(ui.ctx());
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = 10.0;
         item(ui, p.mountain, "Montaña");
         item(ui, p.valley, "Valle");
         item(ui, p.cut, "Corte");
@@ -799,19 +897,13 @@ fn color_legend(ui: &mut egui::Ui) {
     ui.add_space(4.0);
     ui.label("Vértices");
     ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing.x = 4.0;
+        ui.spacing_mut().item_spacing.x = 10.0;
         item(ui, egui::Color32::from_rgb(64, 184, 89), "Se aplana");
         item(ui, egui::Color32::from_rgb(255, 153, 26), "No del todo");
         item(ui, egui::Color32::from_rgb(242, 38, 26), "Ángulos desiguales");
     });
     ui.weak("Ninguno impide plegar en 3D: describen si el vértice puede APLANARSE.");
 }
-
-/// Iconos de los botones de giro. Con nombre para que un test compruebe que las
-/// fuentes de egui TIENEN glifo para ellos: uno sin glifo no da error, se pinta
-/// como un cuadro vacío (medido con egui 0.33.3: ↺ y ↻ sí lo tienen).
-const ROTATE_CCW_ICON: &str = "↺ 15°";
-const ROTATE_CW_ICON: &str = "↻ 15°";
 
 /// Lado admisible del papel en el panel: solo POSITIVO, sin tope.
 ///
@@ -851,16 +943,8 @@ fn forget_the_old_drawing(
 /// la geometría al nuevo bbox (nunca la borra). Un papel poligonal importado se
 /// muestra de solo lectura, con la opción de reemplazarlo por cuadrado/rect.
 /// Devuelve si mutó el documento.
-fn paper_panel(
-    ui: &mut egui::Ui,
-    document: &mut EditorDocument,
-    view: &mut Option<crate::editor_view::EditorView>,
-) -> (bool, bool) {
+fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
     let mut mutated = false;
-    // Empezar de cero limpia TAMBIÉN el diagnóstico del último rechazo: su
-    // marcador rosa señala un punto de un dibujo que ya no existe, y dejarlo
-    // apuntando al vacío es peor que no señalar nada.
-    let mut reset = false;
     let (w, h) = document.paper_extent();
 
     // SIN selector cuadrado/rectángulo (Fase 8): la FORMA del papel no es un
@@ -929,7 +1013,7 @@ fn paper_panel(
     ui.horizontal(|ui| {
         ui.label("Voltear");
         if ui
-            .button(FLIP_H_ICON)
+            .button(icons::with_text(icons::SYMMETRY, "Lados"))
             .on_hover_text(
                 "espejo izquierda-derecha del papel y del dibujo; no cambia montaña por valle (Ctrl+Z lo deshace)",
             )
@@ -939,7 +1023,7 @@ fn paper_panel(
             mutated = true;
         }
         if ui
-            .button(FLIP_V_ICON)
+            .button(icons::with_text(icons::FLIP_VERTICAL, "Arriba y abajo"))
             .on_hover_text(
                 "espejo arriba-abajo del papel y del dibujo; no cambia montaña por valle (Ctrl+Z lo deshace)",
             )
@@ -950,45 +1034,38 @@ fn paper_panel(
         }
     });
 
-    // GIRO DE LA VISTA, de 15 en 15 grados (ver `EditorView::rotated_by_steps`).
-    // Sustituye al tirador de la esquina, que giraba a mano alzada: un ángulo
-    // arbitrario no sirve para nada en un patrón. Gira la VISTA, no el dibujo,
-    // como girar el papel real sobre la mesa.
+    mutated
+}
+
+/// GIRO DE LA VISTA, de 15 en 15 grados (ver `EditorView::rotated_by_steps`).
+/// Sustituye al tirador de la esquina, que giraba a mano alzada: un ángulo
+/// arbitrario no sirve para nada en un patrón. Gira la VISTA, no el dibujo,
+/// como girar el papel real sobre la mesa.
+fn view_controls(ui: &mut egui::Ui, view: &mut Option<crate::editor_view::EditorView>) {
     if let Some(v) = view.as_mut() {
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             ui.label("Vista");
-            if ui.button(ROTATE_CCW_ICON).on_hover_text("gira la vista 15° (Shift+R)").clicked() {
+            if ui
+                .button(icons::with_text(icons::ROTATE_LEFT, "15°"))
+                .on_hover_text("gira la vista 15° (Shift+R)")
+                .clicked()
+            {
                 *v = v.rotated_by_steps(-1);
             }
-            if ui.button(ROTATE_CW_ICON).on_hover_text("gira la vista 15° (R)").clicked() {
+            if ui
+                .button(icons::with_text(icons::ROTATE_RIGHT, "15°"))
+                .on_hover_text("gira la vista 15° (R)")
+                .clicked()
+            {
                 *v = v.rotated_by_steps(1);
             }
-            if ui.button("0°").on_hover_text("endereza la vista").clicked() {
+            if ui.button("Enderezar").on_hover_text("vuelve a 0°").clicked() {
                 *v = v.with_rotation(0.0);
             }
             ui.monospace(format!("{:>4}°", v.rotation_degrees()));
         });
     }
-
-    // EMPEZAR DE CERO: siempre visible — es la red de seguridad de una
-    // herramienta destructiva. Deja la hoja en blanco (cuadrada, sin trazos ni
-    // guías); la lógica vive en `EditorDocument::reset_to_blank_sheet`, aquí solo
-    // se pulsa. La etiqueta dice lo que HACE: borra el dibujo, no solo el papel.
-    // Entra en el historial, así que `Ctrl+Z` lo revierte.
-    ui.add_space(2.0);
-    if ui
-        .button("Empezar de cero")
-        .on_hover_text(
-            "hoja cuadrada en blanco: borra recortes, trazos y guias (Ctrl+Z lo deshace)",
-        )
-        .clicked()
-        && document.reset_to_blank_sheet().is_ok()
-    {
-        mutated = true;
-        reset = true;
-    }
-    (mutated, reset)
 }
 
 /// Panel de REJILLA (6.4 + 7.1): divisiones con x2/÷2 (como ORIPA), familias
@@ -998,18 +1075,23 @@ fn paper_panel(
 /// documento.
 fn grid_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
     let mut mutated = false;
-    // «Sin rejilla» (Fase 5, Front E, tarea 5.7): refleja `GridSpec::Off`
+    // «Usar rejilla» (Fase 5, Front E, tarea 5.7): refleja `GridSpec::Off`
     // (Front B, Decisión 1) — un estado EXPLÍCITO del documento, no una
     // cuenta de familias a cero. Presets y control fino se apagan
     // visualmente mientras está activo: tocarlos la reactivaría de todos
     // modos (`set_grid_families` enciende, ver su doc-comment), así que
     // dejarlos habilitados invitaría a una acción que no hace lo que
     // parece.
-    let mut off = document.grid_spec() == GridSpec::Off;
-    if ui.checkbox(&mut off, "Sin rejilla").changed() {
-        document.set_grid_spec(toggled_grid_spec(off));
+    let mut on = document.grid_spec() != GridSpec::Off;
+    if ui
+        .checkbox(&mut on, "Usar rejilla")
+        .on_hover_text("sin ella, los trazos tampoco se ajustan a sus cruces")
+        .changed()
+    {
+        document.set_grid_spec(toggled_grid_spec(!on));
         mutated = true;
     }
+    let off = !on;
     ui.add_enabled_ui(!off, |ui| {
         // PRESETS: las mallas habituales del diseño de patrones. 8 y sus múltiplos
         // son las del box-pleating; tenerlas a un clic evita teclear lo de siempre.
@@ -1032,17 +1114,17 @@ fn grid_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
         let mut fams = document.grid_families();
         let mut changed = false;
         ui.horizontal(|ui| {
-            ui.label("V");
+            ui.label("Columnas");
             changed |= ui
                 .add(egui::DragValue::new(&mut fams.vertical).range(0..=64))
                 .on_hover_text("columnas (lineas verticales); 0 = apagada")
                 .changed();
-            ui.label("H");
+            ui.label("Filas");
             changed |= ui
                 .add(egui::DragValue::new(&mut fams.horizontal).range(0..=64))
                 .on_hover_text("filas (lineas horizontales); 0 = apagada")
                 .changed();
-            ui.label("45");
+            ui.label("45°");
             changed |= ui
                 .add(egui::DragValue::new(&mut fams.diag45).range(0..=64))
                 .on_hover_text("diagonales a 45 grados; 0 = apagada")
@@ -1056,7 +1138,7 @@ fn grid_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
     mutated
 }
 
-/// El `GridSpec` resultante de (des)marcar «Sin rejilla» (tarea 5.7): apagar
+/// El `GridSpec` resultante de (des)marcar «Usar rejilla» (tarea 5.7): apagar
 /// es SIEMPRE `Off`; volver a encenderla vuelve a HEREDAR (`Inherit`), no
 /// restaura ninguna familia explícita anterior — `set_grid_spec(Off)` ya las
 /// pone a cero por construcción (Front B), así que no hay nada que
@@ -1223,7 +1305,7 @@ mod tests {
             let mut mutado = false;
             let _ = ctx.run(egui::RawInput::default(), |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    mutado = super::paper_panel(ui, &mut doc, &mut None).0;
+                    mutado = super::paper_panel(ui, &mut doc);
                 });
             });
             assert!(!mutado, "mostrar el panel no es editar");
@@ -1239,7 +1321,7 @@ mod tests {
     use super::*;
 
     /// GARANTIZA (tarea 5.7, Decisión 1 del diseño de importación de
-    /// patrones): el control «Sin rejilla» del panel de rejilla apaga por
+    /// patrones): el control «Usar rejilla» del panel de rejilla apaga por
     /// `GridSpec::Off` — NUNCA por una cuenta de familias a cero — y
     /// encenderla de nuevo vuelve a HEREDAR (`Inherit`), no restaura
     /// ninguna familia explícita previa: `set_grid_spec(Off)` ya las pone a
@@ -1358,15 +1440,7 @@ mod icon_tests {
     fn every_ui_icon_has_a_glyph() {
         let ctx = egui::Context::default();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            for icono in [
-                FLIP_H_ICON,
-                FLIP_V_ICON,
-                STATUS_DOT,
-                ROTATE_CCW_ICON,
-                ROTATE_CW_ICON,
-                MORE_ACTIONS_ICON,
-                CLOSE_ICON,
-            ] {
+            for icono in [STATUS_DOT, MORE_ACTIONS_ICON, CLOSE_ICON] {
                 for c in icono.chars() {
                     let tiene = ctx.fonts_mut(|f| f.has_glyph(&egui::FontId::default(), c));
                     assert!(tiene, "sin glifo en las fuentes de egui: {c} (U+{:04X})", c as u32);
@@ -1390,6 +1464,19 @@ mod pattern_tools_tests {
             .expect("el botón existe")
     }
 
+    /// GARANTIZA: el aviso dice cuánto se va a perder, y cómo recuperarlo.
+    #[test]
+    fn the_warning_counts_what_will_be_lost() {
+        let mut doc = EditorDocument::default();
+        assert!(doc.is_blank_sheet());
+        doc.add_crease((0.0, 0.0), (1.0, 1.0), SegmentAssignment::Mountain).unwrap();
+        assert!(clear_warning(&doc).starts_with("Se borra 1 trazo,"));
+        doc.add_crease((0.0, 1.0), (1.0, 0.0), SegmentAssignment::Valley).unwrap();
+        let text = clear_warning(&doc);
+        assert!(text.starts_with(&format!("Se borran {} trazos,", doc.len())), "{text}");
+        assert!(text.contains("Ctrl+Z"));
+    }
+
     /// GARANTIZA (#20 y la barra flotante): las marcas y la rejilla se encienden aparte de la
     /// herramienta, y la pluma solo figura en uso mientras se dibuja.
     #[test]
@@ -1399,10 +1486,10 @@ mod pattern_tools_tests {
         let draw = pattern_tools(&ctx, EditorTool::Draw, mountain, true, false);
         assert_eq!(look(&draw, BarAction::Tool(UiAction::ToolDraw)), Look::InUse);
         assert_eq!(look(&draw, BarAction::Pen(mountain)), Look::InUse);
-        assert_eq!(look(&draw, BarAction::Grid), Look::On);
-        assert_eq!(look(&draw, BarAction::Marks), Look::Idle);
+        assert_eq!(look(&draw, BarAction::Menu(BarMenu::Grid)), Look::On);
+        assert_eq!(look(&draw, BarAction::Menu(BarMenu::Marks)), Look::Idle);
         let select = pattern_tools(&ctx, EditorTool::Select, mountain, true, true);
         assert_eq!(look(&select, BarAction::Pen(mountain)), Look::Waiting);
-        assert_eq!(look(&select, BarAction::Marks), Look::On);
+        assert_eq!(look(&select, BarAction::Menu(BarMenu::Marks)), Look::On);
     }
 }

@@ -380,7 +380,7 @@ pub const HELP: &[HelpRow] = &[
     HelpRow::Key("F", "Reencuadra el papel (y lo endereza)"),
     HelpRow::Key(
         "R / Shift+R",
-        "Gira la VISTA 15 grados en un sentido o en el otro (el panel del papel endereza)",
+        "Gira la VISTA 15 grados en un sentido o en el otro («Papel y vista», en la barra, la endereza)",
     ),
     HelpRow::Key(
         "Bordes",
@@ -534,7 +534,7 @@ pub const HELP: &[HelpRow] = &[
     HelpRow::Key("RePag/AvPag", "Candidato anterior / siguiente"),
     HelpRow::Key("1 / 2", "Forma predefinida: domo / puente"),
     HelpRow::Section("General"),
-    HelpRow::Key("F", "Encuadrar selección (o el modelo)"),
+    HelpRow::Key("F", "Encuadra lo elegido; sin nada elegido, el papel entero y la vista derecha"),
     HelpRow::Key("F1/F2/F3", "Preset de input: Blender / Maya / CAD"),
     HelpRow::Key("?", "Mostrar u ocultar esta ayuda"),
     HelpRow::Key(

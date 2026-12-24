@@ -58,6 +58,10 @@ pub struct HelpOverlayRes(pub HelpOverlay);
 #[derive(Resource, Default)]
 pub struct UiHoverRes(pub bool);
 
+/// ¿Hay una ventana modal abierta? El teclado es suyo (ver `input_gate`).
+#[derive(Resource, Default)]
+pub struct ModalOpenRes(pub bool);
+
 /// Área del viewport que NO tapan los paneles de egui, publicada por el pass de
 /// egui igual que [`UiHoverRes`]. La cámara del editor la usa para encuadrar el
 /// papel contra lo que el usuario VE (si se encuadra contra la ventana entera,
@@ -507,11 +511,13 @@ fn palette_window(
 pub fn publish_hover(
     mut contexts: EguiContexts,
     mut hover: ResMut<UiHoverRes>,
+    mut modal_open: ResMut<ModalOpenRes>,
     mut free: ResMut<UiFreeAreaRes>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
     // Con una ventana modal abierta TODO el ratón es suyo, también sobre el fondo oscurecido.
     let modal = ctx.memory(|m| m.top_modal_layer()).is_some();
+    modal_open.0 = modal;
     hover.0 = modal || ctx.is_pointer_over_area() || ctx.wants_pointer_input();
     // Área libre = lo que queda tras los paneles (egui ya lo calcula), en
     // fracciones del viewport. En egui la y crece hacia ABAJO, que es el mismo
