@@ -224,6 +224,13 @@ sequenceDiagram
     G->>M: Issue con la etiqueta «bug»
 ```
 
+Hecha el 2026-12-24 (`openspec/changes/reporte-de-errores`). Dos límites de GitHub mandan en el diseño:
+
+- **La etiqueta la pone un flujo del repositorio**, no el editor: pedirla en la dirección da un 404 a
+  quien no tiene permiso para etiquetar.
+- **La dirección no pasa de 6 000 caracteres**, porque desde 7 000 GitHub falla. Si el reporte no cabe,
+  el editor lo copia y pide pegarlo.
+
 Funciona igual en escritorio y en web, y no guarda ningún secreto. Su límite: hace falta cuenta de
 GitHub, y el patrón hay que adjuntarlo a mano.
 

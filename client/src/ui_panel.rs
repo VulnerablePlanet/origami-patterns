@@ -97,12 +97,14 @@ pub enum UiAction {
     OpenSettings,
     /// Mostrar/ocultar el overlay de ayuda (tecla `?`).
     ToggleHelp,
+    /// Contar un fallo: abre la ventana que prepara el issue ([`crate::report`]).
+    ReportProblem,
 }
 
 impl UiAction {
     /// Todas las variantes, para poder verificar cobertura del panel en tests
     /// (Rust no genera esta lista sola sin derives externos).
-    pub const ALL: [UiAction; 23] = [
+    pub const ALL: [UiAction; 24] = [
         UiAction::Generate,
         UiAction::CandidatePrev,
         UiAction::CandidateNext,
@@ -126,6 +128,7 @@ impl UiAction {
         UiAction::Redo,
         UiAction::OpenSettings,
         UiAction::ToggleHelp,
+        UiAction::ReportProblem,
     ];
 }
 
@@ -249,6 +252,11 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
     ButtonSpec {
         label: "Atajos de teclado (?)",
         action: UiAction::ToggleHelp,
+        surface: Surface::Ayuda,
+    },
+    ButtonSpec {
+        label: "Reportar un problema…",
+        action: UiAction::ReportProblem,
         surface: Surface::Ayuda,
     },
 ];
@@ -629,7 +637,9 @@ mod tests {
     /// descubrible desde el propio botón) y que su nombre se queda sin él.
     #[test]
     fn labels_announce_their_shortcut() {
-        for spec in ACTION_CATALOG {
+        // Contar un fallo no lleva atajo: se usa de vez en cuando y no merece una tecla.
+        let keyless = |s: &&ButtonSpec| s.action != UiAction::ReportProblem;
+        for spec in ACTION_CATALOG.iter().filter(keyless) {
             assert!(
                 spec.label.contains('(') && spec.label.ends_with(')'),
                 "la etiqueta {:?} debe anunciar su atajo entre paréntesis",

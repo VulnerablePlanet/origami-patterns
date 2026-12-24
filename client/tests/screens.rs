@@ -371,10 +371,24 @@ fn settings_screens() {
         (Section::Editor, "ajustes-editor"),
         (Section::Agents, "ajustes-agentes"),
         (Section::Shortcuts, "ajustes-atajos"),
+        (Section::About, "ajustes-acerca-de"),
     ] {
         app.world_mut().resource_mut::<SettingsRes>().open_at(section);
         shoot(&mut app, name);
     }
+}
+
+/// Reportar un problema, y la pregunta tras un cierre inesperado.
+#[test]
+#[ignore = "saca capturas para mirarlas, no comprueba nada"]
+fn report_screens() {
+    let mut app = app();
+    tree(&mut app);
+    act(&mut app, UiAction::ReportProblem);
+    shoot(&mut app, "reporte");
+    let crash = "PÁNICO: índice fuera de rango\nubicación: engine/src/planar.rs:10:5";
+    app.insert_resource(client::report::window::ReportRes::after(Some(crash.into())));
+    shoot(&mut app, "reporte-tras-un-fallo");
 }
 
 /// El chat: sin clave, recién abierto, con el menú de comandos y adjuntos, a mitad de una

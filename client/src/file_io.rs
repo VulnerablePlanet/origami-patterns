@@ -154,6 +154,18 @@ fn project_json(document: &EditorDocumentRes, view: &EditorViewRes) -> String {
     )
 }
 
+/// El nombre de esa copia.
+const REPORT_COPY: &str = "patron-del-reporte.json";
+
+/// Guarda una copia del patrón para adjuntarla a un reporte. Es un `.origami` con extensión
+/// `.json`, porque GitHub no admite adjuntar `.origami`; el editor la abre igual.
+pub(crate) fn save_report_copy(
+    document: &EditorDocumentRes,
+    view: &EditorViewRes,
+) -> Result<bool, String> {
+    platform::save_text(REPORT_COPY, "json", &project_json(document, view))
+}
+
 /// Cambia a un documento en blanco y lo avisa en la barra de estado.
 #[allow(clippy::too_many_arguments)]
 fn start_blank_project(
@@ -1669,6 +1681,14 @@ pub fn autosave_tick(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GARANTIZA: la copia que se adjunta a un reporte se abre como proyecto pese a ser `.json`.
+    #[test]
+    fn la_copia_del_reporte_se_vuelve_a_abrir() {
+        let json = project_json(&EditorDocumentRes::default(), &EditorViewRes::default());
+        let plan = plan_incoming(REPORT_COPY, json.as_bytes()).map_err(|e| e.to_string());
+        assert!(matches!(plan, Ok(IncomingPlan::Project)));
+    }
 
     /// S5: Safari puede abortar una descarga si se revoca su URL nada más `click()`;
     /// «Exportar todo» hace una por proyecto. Se espera lo bastante para que el

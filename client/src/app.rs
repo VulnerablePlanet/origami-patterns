@@ -482,6 +482,7 @@ impl Plugin for ClientPlugin {
             .add_plugins(crate::project_session::ProjectSessionPlugin)
             // Preferencias, tema y ventana de ajustes, en las dos pantallas.
             .add_plugins(crate::settings::SettingsPlugin)
+            .add_plugins(crate::report::window::ReportPlugin)
             // La pantalla de proyectos: lista, nuevo, abrir, reanudar.
             .add_plugins(crate::projects_ui::ProjectsPlugin)
             .init_resource::<SelectionRes>()

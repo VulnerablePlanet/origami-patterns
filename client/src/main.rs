@@ -40,6 +40,12 @@ fn main() {
     }
     // Tema y demás preferencias: antes del primer fotograma, para que no se vea cambiar.
     app.insert_resource(client::settings::PreferencesRes::from_system());
+    // Si la última vez se cerró por un fallo, se ofrece contarlo. Solo donde hay registro a archivo.
+    #[cfg(all(not(target_arch = "wasm32"), not(debug_assertions)))]
+    app.insert_resource(client::report::window::ReportRes::after(client::logging::last_crash(
+        &client::logging::LogDirs::from_system(),
+        std::process::id(),
+    )));
     // Proyectos: la aplicación arranca en la lista. En escritorio, con el almacén en su
     // carpeta; en la web, con el almacén del navegador (OPFS, o memoria con un aviso
     // rojo permanente si el navegador no lo ofrece).
