@@ -60,3 +60,9 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## bevy_winit (Bevy)
+
+`third_party/bevy_winit` es una copia de [bevy_winit](https://github.com/bevyengine/bevy) 0.18.1 con un
+parche pequeño, descrito en `third_party/bevy_winit/PATCH.md`. Se distribuye bajo MIT o Apache-2.0;
+los dos textos están en esa carpeta.
