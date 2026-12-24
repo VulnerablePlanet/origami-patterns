@@ -112,7 +112,7 @@ fn named(name: &str, bytes: Result<Vec<u8>, String>) -> Read {
     bytes.and_then(|bytes| Attachment::read(name, &bytes)).map_err(|why| format!("{name}: {why}."))
 }
 
-fn png(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>, String> {
+pub(super) fn png(width: usize, height: usize, rgba: &[u8]) -> Result<Vec<u8>, String> {
     let size = |n| u32::try_from(n).map_err(|_| "es demasiado grande".to_string());
     let mut out = Vec::new();
     let mut encoder = png::Encoder::new(&mut out, size(width)?, size(height)?);

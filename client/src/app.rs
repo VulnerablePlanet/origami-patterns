@@ -759,6 +759,13 @@ impl Plugin for ClientPlugin {
         app.add_systems(Update, file_io::projects_export_dialog.in_set(ScreenSet::Projects));
         // El «documento cargado» de la barra de estado caduca solo.
         app.add_systems(Update, file_io::expire_loaded_status);
+        #[cfg(not(target_arch = "wasm32"))]
+        app.init_resource::<crate::tree_picture::PictureLoader>().add_systems(
+            EguiPrimaryContextPass,
+            crate::tree_picture::picture_tasks
+                .after(crate::tree_view::tree_view_ui)
+                .in_set(ScreenSet::Editor),
+        );
         app.add_systems(
             Update,
             crate::fold_view::fold_tools_input.before(camera_input).in_set(ScreenSet::Editor),

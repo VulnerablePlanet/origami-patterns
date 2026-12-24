@@ -262,7 +262,8 @@ edita el proyecto abierto, y ves cada cambio en el lienzo (ADR-0017).
    «calcula montes y valles». El esqueleto de la figura queda en la pestaña Árbol para retocarlo.
 
 Cada llamada es UN Ctrl+Z. El agente puede leer (`get_document`), dibujar y editar
-(`edit_document`), generar (`generate_pattern`, `design_from_tree`), asignar montes y valles
+(`edit_document`), generar (`generate_pattern`, `design_from_tree`), sacar el esqueleto de una
+imagen (`draw_tree`), asignar montes y valles
 (`assign_folds`), comprobar (`validate`), deshacer (`history`) y simular (`simulate_3d`). No
 puede abrir archivos ni otros proyectos.
 
@@ -281,6 +282,12 @@ El botón del bocadillo, en la barra, abre un chat que dibuja y diseña en el pr
 
 El modelo tiene que saber usar herramientas. Los locales, además, cargarse con 32 mil tokens de
 contexto o más. Sin proveedor, modelo o clave el chat se abre igual y dice qué falta, pero no envía.
+
+**De una imagen a un patrón.** En la pestaña Árbol, «Imagen de referencia», pon una foto o un dibujo
+(PNG, JPG o WebP) y pulsa «Proponer el esqueleto»: el chat se abre con la imagen lista y no se manda
+hasta que pulses Enviar. El modelo tiene que admitir imágenes. Corrige el esqueleto encima de la
+imagen y pulsa «Generar patrón 2D». Sin chat, puedes calcarlo a mano. La imagen no se guarda con el
+proyecto.
 
 Pide lo que quieras: «diseña un zorro con la cola larga». Cada cambio es UN Ctrl+Z. Se cambia de
 modelo en el propio chat sin perder la conversación. Con `/` salen los comandos (`/diseñar`,

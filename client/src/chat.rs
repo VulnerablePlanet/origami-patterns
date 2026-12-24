@@ -23,7 +23,7 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 use std::time::Duration;
 
-use agent_chat::{Chat, Command, Event, ModelRef, Parts, Providers, Route};
+use agent_chat::{Attachment, Chat, Command, Event, ModelRef, Parts, Providers, Route};
 use bevy::prelude::*;
 use bevy::winit::EventLoopProxyWrapper;
 use bevy_egui::{EguiContexts, EguiPrimaryContextPass};
@@ -46,6 +46,9 @@ struct Running {
     /// `Receiver` no es `Sync` y un recurso de Bevy debe serlo.
     jobs: Mutex<Jobs>,
 }
+
+/// Con qué nombre va la imagen de la pestaña Árbol.
+const FIGURE: &str = "Figura.png";
 
 #[derive(Resource, Default)]
 pub struct ChatRes {
@@ -136,6 +139,18 @@ impl ChatRes {
     /// Lo que se ha soltado sobre la ventana con el chat abierto.
     pub fn attach_dropped(&mut self, files: Vec<(String, Result<Vec<u8>, String>)>) {
         self.files.dropped(files);
+    }
+
+    /// Deja listo el encargo de sacar el esqueleto de esta imagen. Lo envía el usuario: gasta su
+    /// dinero y la imagen sale de su equipo.
+    pub fn ask_with_picture(&mut self, png: &[u8]) {
+        // Lo que el usuario tuviera a medio escribir se conserva; pulsar dos veces no lo duplica.
+        if !self.view.draft.contains(commands::SKELETON) {
+            let draft = format!("{}\n\n{}", commands::SKELETON, self.view.draft);
+            self.write(draft.trim_end());
+        }
+        self.view.files.retain(|f| f.name != FIGURE);
+        self.view.attached(Attachment::read(FIGURE, png));
     }
 
     pub fn reset(&mut self) {
@@ -278,5 +293,26 @@ impl Plugin for ChatPlugin {
                     .before(crate::editor_panels::editor_panels)
                     .in_set(ScreenSet::Editor),
             );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// GARANTIZA que «Proponer el esqueleto» deja la imagen y el encargo sin enviar nada, que no
+    /// pisa lo que el usuario estaba escribiendo y que repetirlo no los duplica.
+    #[test]
+    fn asking_for_the_skeleton_only_prepares_the_message() {
+        let mut chat = ChatRes::default();
+        chat.write("con las alas abiertas");
+        let png = files::png(2, 2, &[90; 16]).unwrap();
+        for _ in 0..2 {
+            chat.ask_with_picture(&png);
+        }
+        let view = &chat.view;
+        assert_eq!(view.draft, format!("{}\n\ncon las alas abiertas", commands::SKELETON));
+        assert_eq!(view.files.len(), 1, "{:?}", view.hint);
+        assert!(view.files[0].is_image() && view.is_empty() && !view.busy());
     }
 }

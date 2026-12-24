@@ -100,7 +100,7 @@ fn dibuja_con_un_servicio_compatible() {
 
     let first = service.body(0);
     assert_eq!((&first["model"], &first["stream"]), (&json!("modelo"), &json!(true)));
-    assert_eq!(first["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(first["tools"].as_array().unwrap().len(), 9);
     let second = service.body(1)["messages"].clone();
     assert_eq!(second[2]["reasoning_content"], "pienso");
     let call = &second[2]["tool_calls"][0];

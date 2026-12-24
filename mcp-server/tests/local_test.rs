@@ -32,6 +32,7 @@ fn window(jobs: Jobs, open: Arc<Mutex<EditorDocument>>) {
                     can_redo: false,
                     view: View::Flat,
                     simulation: BuildState::Idle,
+                    tree_picture: None,
                 },
             })
         });
@@ -51,7 +52,7 @@ fn rig() -> (LocalTools, Arc<Mutex<EditorDocument>>) {
 async fn todas_las_herramientas_anunciadas_se_atienden() {
     let (tools, _) = rig();
     let all = tools.list();
-    assert_eq!(all.len(), 8);
+    assert_eq!(all.len(), 9);
     assert_eq!(all, tools.list(), "siempre en el mismo orden");
     for tool in all {
         assert!(!tool.description.is_empty(), "{}", tool.name);

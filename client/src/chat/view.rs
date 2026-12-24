@@ -243,6 +243,7 @@ pub fn tool_label(name: &str) -> &str {
         "edit_document" => "Editar las líneas",
         "generate_pattern" => "Generar un patrón",
         "design_from_tree" => "Diseñar la figura",
+        "draw_tree" => "Dibujar el esqueleto",
         "assign_folds" => "Calcular montes y valles",
         "validate" => "Comprobar los pliegues",
         "history" => "Deshacer o rehacer",

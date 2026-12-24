@@ -60,6 +60,7 @@ impl Window {
                 can_redo: self.at + 1 < self.history.len(),
                 view: View::Flat,
                 simulation: BuildState::Idle,
+                tree_picture: None,
             },
         })
     }
@@ -208,6 +209,7 @@ fn el_agente_descubre_las_herramientas() {
     let expected = [
         "assign_folds",
         "design_from_tree",
+        "draw_tree",
         "edit_document",
         "generate_pattern",
         "get_document",
@@ -277,6 +279,27 @@ fn un_agente_disena_una_figura_con_palabras() {
     assert_eq!(tree(&rig)["tips"], 4);
     let err = rig.call("design_from_tree", json!({"figure": {"parts": []}})).unwrap_err();
     assert_eq!((&err["code"], &err["retryable"]), (&json!("invalid_input"), &json!(false)));
+}
+
+/// GARANTIZA que un agente puede dejar solo el esqueleto, para que el usuario lo corrija, y que el
+/// diseño posterior parte de él.
+#[test]
+fn un_agente_dibuja_el_esqueleto_de_una_imagen() {
+    let rig = Rig::new();
+    let made = rig
+        .call(
+            "draw_tree",
+            json!({"skeleton": {"picture_aspect": 2, "joints": [
+                {"name": "body", "x": 500, "y": 500},
+                {"name": "head", "from": "body", "x": 500, "y": 100},
+                {"name": "wing", "from": "body", "x": 100, "y": 400},
+                {"name": "other wing", "mirror_of": "wing"}
+            ]}}),
+        )
+        .unwrap();
+    assert_eq!(made["skeleton"]["tips"], 3);
+    assert_eq!(rig.window.lock().unwrap().commits, 1);
+    assert_eq!(rig.call("design_from_tree", json!({})).unwrap()["design"]["tips"], 3);
 }
 
 /// GARANTIZA que un diseño largo se corta en el plazo y suelta su plaza: el siguiente cálculo entra.

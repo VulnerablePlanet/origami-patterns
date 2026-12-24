@@ -27,6 +27,7 @@ use crate::icons;
 use crate::settings::PreferencesRes;
 use crate::theme::{self, Palette};
 use crate::tool_palette::{self, entry, Entry, Look};
+use crate::tree_picture::{Picture, PictureAsk};
 use crate::ui::UiActionMsg;
 use crate::ui_panel::UiAction;
 
@@ -55,9 +56,20 @@ impl Default for TreeCamera {
 impl TreeCamera {
     /// Encuadra el árbol entero dejando sitio para las etiquetas.
     fn fit(sketch: &TreeSketch, rect: egui::Rect) -> TreeCamera {
-        let Some(first) = sketch.nodes().first() else { return TreeCamera::default() };
-        let (mut lo, mut hi) = (*first, *first);
-        for p in sketch.nodes() {
+        TreeCamera::around(sketch.nodes().iter().copied(), rect)
+    }
+
+    /// El árbol y la imagen de referencia, si se ve.
+    fn fit_all(sketch: &TreeSketch, picture: Option<&Picture>, rect: egui::Rect) -> TreeCamera {
+        let corners = picture.filter(|p| p.visible).map(Picture::corners).into_iter().flatten();
+        TreeCamera::around(sketch.nodes().iter().copied().chain(corners), rect)
+    }
+
+    fn around(points: impl Iterator<Item = Point2<f64>>, rect: egui::Rect) -> TreeCamera {
+        let mut points = points;
+        let Some(first) = points.next() else { return TreeCamera::default() };
+        let (mut lo, mut hi) = (first, first);
+        for p in points {
             lo = Point2::new(lo.x.min(p.x), lo.y.min(p.y));
             hi = Point2::new(hi.x.max(p.x), hi.y.max(p.y));
         }
@@ -140,6 +152,12 @@ pub struct EditorTreeRes {
     /// Preguntando si se borra todo.
     asking_clear: bool,
     repeat_total: usize,
+    /// La imagen sobre la que se dibuja. No se guarda con el proyecto.
+    pub picture: Option<Picture>,
+    /// La lectura en marcha: la de otro proyecto no debe acabar en este.
+    pub loading_picture: Option<u64>,
+    /// Lo que se ha pedido con la imagen y falta hacer (`tree_picture`).
+    pub picture_ask: Option<PictureAsk>,
     /// El árbol que esta vista vio por última vez: si cambia por fuera (deshacer, otro
     /// documento) los índices seleccionados ya no significan nada.
     seen: TreeSketch,
@@ -162,6 +180,9 @@ impl Default for EditorTreeRes {
             clip: None,
             asking_clear: false,
             repeat_total: 4,
+            picture: None,
+            loading_picture: None,
+            picture_ask: None,
             seen: TreeSketch::new(),
         }
     }
@@ -171,6 +192,11 @@ impl EditorTreeRes {
     /// Hay un arrastre a medias: el árbol del documento está cambiando.
     pub fn in_gesture(&self) -> bool {
         self.gesture.is_some()
+    }
+
+    /// Vuelve a encuadrar todo en el próximo fotograma.
+    pub fn show_all(&mut self) {
+        self.camera = None;
     }
 
     fn only(&self) -> Option<usize> {
@@ -210,6 +236,7 @@ pub enum TreeCommand {
     SetBody,
     SetLength(f64),
     CompleteSymmetry,
+    Picture(PictureAsk),
 }
 
 /// Aplica una orden. Si no se puede, el árbol queda como estaba y `last_error` dice por qué.
@@ -325,6 +352,10 @@ fn run(
         TreeCommand::CompleteSymmetry => {
             sketch.complete_symmetry();
             Vec::new()
+        }
+        TreeCommand::Picture(ask) => {
+            state.picture_ask = Some(ask);
+            state.selected.clone()
         }
     })
 }
@@ -575,7 +606,7 @@ fn show(
         }
     }
     let area = ctx.available_rect();
-    let starting = sketch.is_empty() && !state.blank;
+    let starting = sketch.is_empty() && !state.blank && state.picture.is_none();
     if !starting {
         tool_bar(ctx, area, state, tool, writable);
     }
@@ -713,6 +744,13 @@ fn start_screen(
                 if ui.add(icons::primary(ui, icons::DRAW, "Dibujar desde cero")).clicked() {
                     commands.push(TreeCommand::StartEmpty);
                 }
+                if crate::tree_picture::AVAILABLE {
+                    ui.add_space(4.0);
+                    let label = icons::with_text(icons::IMAGE, "Partir de una imagen…");
+                    if ui.button(label).clicked() {
+                        commands.push(TreeCommand::Picture(PictureAsk::Load));
+                    }
+                }
                 ui.add_space(4.0);
                 if ui.link("Prefiero dibujar los pliegues a mano").clicked() {
                     actions.push(UiAction::StagePattern);
@@ -795,6 +833,14 @@ fn panel(
         ui.separator();
         icons::section(ui, icons::SELECT, "Selección", true, |ui| {
             selection_section(ui, sketch, state, commands);
+        });
+    }
+    if crate::tree_picture::AVAILABLE {
+        ui.separator();
+        icons::section(ui, icons::IMAGE, "Imagen de referencia", true, |ui| {
+            if let Some(ask) = crate::tree_picture::section(ui, state) {
+                commands.push(TreeCommand::Picture(ask));
+            }
         });
     }
     ui.separator();
@@ -995,7 +1041,8 @@ fn canvas(
 ) {
     let (rect, response) =
         ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
-    let mut camera = state.camera.unwrap_or_else(|| TreeCamera::fit(sketch, rect));
+    let mut camera =
+        state.camera.unwrap_or_else(|| TreeCamera::fit_all(sketch, state.picture.as_ref(), rect));
     // Con una ventana modal encima (los ajustes, una alerta) las teclas son suyas: Supr no debe
     // borrar una rama que ni se ve.
     let modal = ui.ctx().memory(|m| m.top_modal_layer()).is_some();
@@ -1009,7 +1056,7 @@ fn canvas(
         }
     }
     if free_keys && ui.input(|i| i.key_pressed(egui::Key::F)) {
-        camera = TreeCamera::fit(sketch, rect);
+        camera = TreeCamera::fit_all(sketch, state.picture.as_ref(), rect);
     }
 
     let (alt, shift, space) =
@@ -1298,6 +1345,11 @@ fn paint(
         ));
     }
 
+    if let Some(picture) = state.picture.as_ref().filter(|p| p.visible) {
+        picture.paint(&painter, picture.corners().map(at));
+        // Un borde del color del lienzo: el hueso se distingue sobre cualquier foto.
+        paint_bones(&painter, sketch, rect, camera, 8.0, p.canvas);
+    }
     paint_bones(&painter, sketch, rect, camera, 4.0, p.bone);
     for (k, e) in sketch.edges().iter().enumerate() {
         if sketch.bone_child(k).is_some_and(|i| state.selected.contains(&i)) {

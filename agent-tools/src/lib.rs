@@ -18,6 +18,7 @@
 pub mod compute;
 pub mod edit;
 pub mod error;
+pub mod tree;
 pub mod view;
 
 pub use error::{ErrorCode, ToolError};

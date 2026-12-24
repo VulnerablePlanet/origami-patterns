@@ -25,7 +25,13 @@ const fn slash(name: &'static str, arg: &'static str, help: &'static str, act: A
     Slash { name, arg, help, act }
 }
 
-pub const ALL: [Slash; 10] = [
+/// Lo que se le pide al modelo con la imagen de la pestaña Árbol.
+pub const SKELETON: &str =
+    "Mira la figura de la imagen y dibuja su esqueleto, con cada articulación \
+     sobre su sitio en la imagen. No crees el patrón todavía: antes lo corrijo yo. Dime qué puntas \
+     has puesto y qué no has visto claro.";
+
+pub const ALL: [Slash; 11] = [
     slash(
         "diseñar",
         "figura",
@@ -44,6 +50,7 @@ pub const ALL: [Slash; 10] = [
              cambies nada todavía.",
         ),
     ),
+    slash("esqueleto", "", "Dibuja el esqueleto de la imagen adjunta", Act::Say(SKELETON)),
     slash(
         "corregir",
         "",

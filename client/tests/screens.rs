@@ -188,6 +188,30 @@ fn tree(app: &mut App) {
     app.world_mut().resource_mut::<client::editor_ui::EditorDocumentRes>().0.set_tree(sketch);
 }
 
+/// Una imagen de referencia: un degradado con una cruz oscura.
+fn picture(app: &mut App) {
+    use client::tree_picture::{Picture, Pixels};
+    let (width, height) = (240_usize, 240_usize);
+    let rgb = (0..width * height)
+        .flat_map(|i| {
+            let (x, y) = (i % width, i / width);
+            let dark = x.abs_diff(120) < 14 || y.abs_diff(120) < 14;
+            if dark {
+                [70, 50, 40]
+            } else {
+                [230, 200, (y / 2 + 90) as u8]
+            }
+        })
+        .collect();
+    let world = app.world_mut();
+    let mut contexts = world.query::<&mut bevy_egui::EguiContext>();
+    let ctx = contexts.iter_mut(world).next().unwrap().get_mut().clone();
+    let pixels = Pixels { width, height, rgb };
+    let sketch = editor_core::tree_sketch::TreeSketch::new();
+    let made = Picture::new(&ctx, "zorro.jpg".into(), pixels, &sketch).unwrap();
+    world.resource_mut::<client::tree_view::EditorTreeRes>().picture = Some(made);
+}
+
 fn theme(app: &mut App, id: ThemeId) {
     app.world_mut().resource_mut::<PreferencesRes>().values.theme = ThemeChoice::BuiltIn(id);
 }
@@ -198,6 +222,19 @@ fn tree_screens() {
     let mut app = app();
     act(&mut app, UiAction::StageTree);
     shoot(&mut app, "arbol-inicio");
+    picture(&mut app);
+    shoot(&mut app, "arbol-imagen");
+    let skeleton = serde_json::from_value(serde_json::json!({"joints": [
+        {"name": "body", "x": 500, "y": 600},
+        {"name": "head", "from": "body", "x": 505, "y": 200},
+        {"name": "arm", "from": "body", "x": 200, "y": 350},
+        {"name": "arm 2", "mirror_of": "arm"}
+    ]}))
+    .unwrap();
+    let doc = &mut app.world_mut().resource_mut::<client::editor_ui::EditorDocumentRes>().0;
+    *doc = agent_tools::tree::draw_tree(doc, &skeleton, None).unwrap().0;
+    shoot(&mut app, "arbol-imagen-esqueleto");
+    app.world_mut().resource_mut::<client::tree_view::EditorTreeRes>().picture = None;
     tree(&mut app);
     shoot(&mut app, "arbol");
     app.world_mut().resource_mut::<Pointer>().0 = Some(egui::pos2(33.0, 118.0));

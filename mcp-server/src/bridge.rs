@@ -5,6 +5,7 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent_tools::tree::PictureFrame;
 use agent_tools::{ErrorCode, ToolError};
 use editor_core::document::EditorDocument;
 use serde::Serialize;
@@ -54,6 +55,9 @@ pub struct Session {
     pub can_redo: bool,
     pub view: View,
     pub simulation: BuildState,
+    /// La imagen de referencia de la pestaña Árbol, si hay.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tree_picture: Option<PictureFrame>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

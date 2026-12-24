@@ -2,6 +2,7 @@
 
 use agent_tools::compute::{self, FigureRequest, GenerateRequest};
 use agent_tools::edit::{apply_edits, EditOp, FoldKind, LineKind, Pt};
+use agent_tools::tree::{draw_tree, PictureFrame, SkeletonRequest};
 use agent_tools::view::{document_view, revision, DocumentQuery};
 use agent_tools::ErrorCode;
 use editor_core::document::{EditorDocument, ElementKind};
@@ -234,4 +235,76 @@ fn una_figura_imposible_se_explica_y_el_calculo_se_cancela() {
     assert_eq!(err.code, ErrorCode::Timeout);
     let typo = json!({"parts": [{"name": "arm", "length": 1, "paired": true}]});
     assert!(serde_json::from_value::<FigureRequest>(typo).is_err());
+}
+
+fn skeleton(json: serde_json::Value) -> SkeletonRequest {
+    serde_json::from_value(json!({ "joints": json })).unwrap()
+}
+
+/// GARANTIZA que cada articulación cae en su sitio de la imagen que el usuario tiene en el lienzo,
+/// que los pliegues no se tocan y que de ese esqueleto sale un patrón que se pliega.
+#[test]
+fn un_esqueleto_se_coloca_sobre_la_imagen_y_da_un_patron() {
+    let (doc, _) = edited(&sheet(), &[line((0.0, 0.0), (2.0, 2.0), LineKind::Valley)]);
+    let frame = PictureFrame { center: [10.0, 5.0], size: [20.0, 10.0] };
+    let dog = skeleton(json!([
+        {"name": "shoulder", "x": 350, "y": 400},
+        {"name": "hip", "from": "shoulder", "x": 700, "y": 420},
+        {"name": "nose", "from": "shoulder", "x": 100, "y": 200},
+        {"name": "front paw", "from": "shoulder", "x": 340, "y": 950},
+        {"name": "back paw", "from": "hip", "x": 720, "y": 950},
+        {"name": "tail", "from": "hip", "x": 900, "y": 150}
+    ]));
+    let (next, summary) = draw_tree(&doc, &dog, Some(frame)).unwrap();
+    assert_eq!((summary.tips, summary.bones.len()), (4, 5));
+    let nose = next.tree().nodes()[2];
+    assert!((nose.x - 2.0).abs() < 1e-9 && (nose.y - 8.0).abs() < 1e-9, "{nose}");
+    assert_eq!(next.elements(), doc.elements());
+
+    let (made, design) = compute::design_from_tree(&next, &figure(json!({})), || true).unwrap();
+    assert_eq!(design.tips, 4);
+    assert!(design.length_error_percent < 15.0, "{}", design.length_error_percent);
+    assert!(compute::validate(&made).locally_flat_foldable);
+}
+
+/// GARANTIZA que con parejas la figura es simétrica de verdad aunque el modelo apunte un poco
+/// mal, también si la pata se refleja después que su pie.
+#[test]
+fn las_parejas_salen_simetricas() {
+    let front = skeleton(json!([
+        {"name": "body", "x": 500, "y": 500},
+        {"name": "neck", "from": "body", "x": 512, "y": 300},
+        {"name": "ear", "from": "neck", "x": 400, "y": 100},
+        {"name": "ear 2", "mirror_of": "ear"},
+        {"name": "knee", "from": "body", "x": 350, "y": 700},
+        {"name": "foot", "from": "knee", "x": 300, "y": 900},
+        {"name": "foot 2", "mirror_of": "foot"},
+        {"name": "knee 2", "mirror_of": "knee"}
+    ]));
+    let (next, summary) = draw_tree(&sheet(), &front, None).unwrap();
+    assert_eq!(summary.tips, 4);
+    let tree = next.tree();
+    assert!((0..8).all(|i| tree.twin(i).is_some()), "{tree:?}");
+    let (_, design) = compute::design_from_tree(&next, &figure(json!({})), || true).unwrap();
+    assert_eq!(design.symmetric, Some(true));
+}
+
+/// GARANTIZA que lo que no se puede dibujar se explica con el nombre de la articulación.
+#[test]
+fn un_esqueleto_mal_descrito_dice_que_corregir() {
+    let body = json!({"name": "body", "x": 500, "y": 500});
+    for (joint, says) in [
+        (json!({"name": "leg", "from": "hip", "x": 1, "y": 1}), "«hip»"),
+        (json!({"name": "leg", "x": 1, "y": 1}), "from"),
+        (json!({"name": "leg", "from": "body", "x": 1200, "y": 1}), "1000"),
+        (json!({"name": "leg", "from": "body", "x": 1}), "faltan"),
+        (json!({"name": "body", "from": "body", "x": 1, "y": 1}), "repetida"),
+        (json!({"name": "leg", "from": "body", "x": 501, "y": 500}), "encima"),
+        (json!({"name": "leg", "mirror_of": "body"}), "pareja"),
+    ] {
+        let err = draw_tree(&sheet(), &skeleton(json!([body, joint])), None).unwrap_err();
+        assert!(err.code == ErrorCode::InvalidInput && err.message.contains(says), "{err}");
+    }
+    assert!(draw_tree(&sheet(), &skeleton(json!([body])), None).is_err());
+    assert!(draw_tree(&sheet(), &skeleton(json!([])), None).is_err());
 }

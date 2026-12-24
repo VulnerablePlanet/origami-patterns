@@ -4,6 +4,7 @@
 //! sustituye. Las reglas son las del propio editor: una escritura = UNA entrada de deshacer, nada
 //! en solo lectura, y nunca en mitad de un gesto del usuario.
 
+use agent_tools::tree::PictureFrame;
 use agent_tools::{ErrorCode, ToolError};
 use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
@@ -186,6 +187,11 @@ impl Editor<'_> {
                 can_redo: self.history.0.can_redo(),
                 view: if self.mode.0 { View::Flat } else { View::Folded },
                 simulation: self.simulation_state(),
+                tree_picture: self
+                    .tree
+                    .picture
+                    .as_ref()
+                    .map(|p| PictureFrame { center: [p.center.x, p.center.y], size: p.size() }),
             },
         }
     }

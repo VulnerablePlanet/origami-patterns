@@ -62,6 +62,11 @@ posiciones, y con coordenadas a ojo ni las longitudes salen enteras ni los lados
 2D». El árbol queda en el documento: el usuario lo retoca en la pestaña Árbol y el agente puede
 diseñar otra vez a partir de él, sin `parts`.
 
+`draw_tree` es para copiar una figura de una IMAGEN, y ahí sí van coordenadas (de 0 a 1000 en cada
+lado): lo que importa es que cada articulación caiga sobre la imagen que el usuario tiene en el
+lienzo, para corregirla de un vistazo. Solo deja el esqueleto. Las longitudes salen aproximadas y
+las redondea el generador; `mirror_of` hace exactas las parejas, que a ojo nunca lo serían.
+
 ## Seguridad
 
 - Escucha solo en `127.0.0.1`; no hay opción para abrirlo a la red.

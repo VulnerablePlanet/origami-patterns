@@ -156,7 +156,7 @@ pub struct DesignSummary {
 }
 
 /// Tope de nodos. El plazo corta los cálculos largos; esto, los disparates.
-const MAX_TREE_NODES: usize = 64;
+pub(crate) const MAX_TREE_NODES: usize = 64;
 
 /// De la figura al patrón, por el mismo camino que «Generar patrón 2D». El árbol queda en el
 /// documento: el usuario lo ve y lo retoca en la pestaña Árbol.

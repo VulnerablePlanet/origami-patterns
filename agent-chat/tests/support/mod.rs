@@ -125,6 +125,7 @@ impl Rig {
                     can_redo: false,
                     view: View::Flat,
                     simulation: BuildState::Idle,
+                    tree_picture: None,
                 },
             })
         });

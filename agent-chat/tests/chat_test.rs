@@ -41,7 +41,7 @@ fn dibuja_con_las_herramientas_y_contesta() {
     assert_eq!(first["fallbacks"], "default");
     assert_eq!(first["cache_control"]["type"], "ephemeral");
     assert_eq!(first["stream"], true);
-    assert_eq!(first["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(first["tools"].as_array().unwrap().len(), 9);
     assert!(first["tools"][0]["input_schema"]["properties"].is_object());
     // Solo se añade: lo anterior va idéntico, con su razonamiento firmado.
     for same in ["system", "tools"] {

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use agent_tools::compute::{self, FigureRequest, GenerateRequest};
 use agent_tools::edit::{apply_edits, EditOp};
+use agent_tools::tree::{self, SkeletonRequest};
 use agent_tools::view::{document_view, revision, DocumentQuery};
 use agent_tools::{ErrorCode, ToolError};
 use editor_core::document::{EditorDocument, ElementId};
@@ -32,6 +33,8 @@ and redo it: the user or another agent changed the pattern.\n\
 - To design a figure (animal, insect, person): describe its skeleton to design_from_tree. The \
 result already has mountains and valleys and folds flat. The user can then adjust the same tree \
 in the Tree tab; call design_from_tree without parts to use their version.\n\
+- To copy a figure from a picture: draw_tree puts the joints where they are in the picture and \
+the user corrects them over it. Let them review it before design_from_tree without parts.\n\
 - For tessellations use generate_pattern. For patterns you draw yourself: edit_document, then \
 assign_folds, then validate. simulate_3d folds any of them in the user's window.\n\
 - An error with retryable=false will fail again with the same arguments.";
@@ -80,6 +83,15 @@ pub(crate) struct GenerateArgs {
 pub(crate) struct DesignArgs {
     #[serde(default)]
     figure: FigureRequest,
+    /// Fail with a conflict unless the document still has this revision.
+    #[serde(default)]
+    expected_revision: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SkeletonArgs {
+    skeleton: SkeletonRequest,
     /// Fail with a conflict unless the document still has this revision.
     #[serde(default)]
     expected_revision: Option<String>,
@@ -191,6 +203,22 @@ impl Tools {
                 .await?;
             let mut out = changed(&saved);
             out["design"] = value(summary);
+            Ok(out)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Draw only the skeleton (stick figure) of a figure seen in a picture, each joint at its place in the picture, for the user to correct in the Tree tab. One tip for each thing that must stick out of the paper: head, legs, tail, wings, ears, horns. Include hidden limbs that the real figure has. Replaces the current skeleton (undoable) and does not touch the creases.",
+        annotations(title = "Draw skeleton", destructive_hint = false, open_world_hint = false)
+    )]
+    pub(crate) async fn draw_tree(&self, Parameters(args): Parameters<SkeletonArgs>) -> Answer {
+        answer(async {
+            let now = self.expect(args.expected_revision.as_deref()).await?;
+            let picture = now.session.tree_picture;
+            let (next, summary) = tree::draw_tree(&now.document, &args.skeleton, picture)?;
+            let mut out = changed(&self.commit(now.document, next).await?);
+            out["skeleton"] = value(summary);
             Ok(out)
         })
         .await

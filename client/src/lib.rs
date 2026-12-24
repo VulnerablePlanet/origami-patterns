@@ -114,6 +114,7 @@ pub mod track_stages;
 pub mod track_systems;
 pub mod track_view;
 pub mod tree_design;
+pub mod tree_picture;
 pub mod tree_view;
 pub mod ui;
 pub mod ui_panel;
