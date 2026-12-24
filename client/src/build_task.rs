@@ -279,7 +279,13 @@ pub struct BuiltFrom {
 /// El origen del 3D que está en memoria (ver [`BuiltFrom`]); `None` = no se
 /// sabe, así que la siguiente construcción se calcula.
 #[derive(Resource, Default, Debug)]
-pub struct Built3dRes(Option<BuiltFrom>, Option<ForeignModel>);
+pub struct Built3dRes {
+    from: Option<BuiltFrom>,
+    foreign: Option<ForeignModel>,
+    /// Hay cargado un papel que el usuario pidió ver. Al abrir un proyecto NO lo hay: en memoria
+    /// está el patrón de ejemplo del arranque, que no es de nadie y no se enseña.
+    has_paper: bool,
+}
 
 /// Un modelo 3D que NO sale del documento del editor y está a la vista.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -312,32 +318,39 @@ impl Built3dRes {
         request: BuildRequest,
         feedback: BuildFeedback,
     ) {
-        self.0 = Some(BuiltFrom { document, request, feedback });
-        self.1 = None;
+        self.from = Some(BuiltFrom { document, request, feedback });
+        self.foreign = None;
+        self.has_paper = true;
     }
 
     /// Anota que lo que se ve es un modelo AJENO al documento: la copia se olvida
     /// (ver [`Built3dRes::invalidate`]) y la vista 3D deja de hablar del
     /// patrón del editor. [`Built3dRes::record`] lo restablece.
     pub fn show_foreign(&mut self, kind: ForeignModel) {
-        self.0 = None;
-        self.1 = Some(kind);
+        self.from = None;
+        self.foreign = Some(kind);
+        self.has_paper = true;
+    }
+
+    /// ¿El papel en memoria es algo que el usuario pidió ver, y no el ejemplo del arranque?
+    pub fn has_paper(&self) -> bool {
+        self.has_paper
     }
 
     /// ¿Lo que se ve en 3D es el patrón del editor? (No se sabe → sí: un proyecto que
     /// se abre directamente en 3D es legítimo.)
     pub fn shows_document(&self) -> bool {
-        self.1.is_none()
+        self.foreign.is_none()
     }
 
     /// El modelo ajeno que está a la vista, si lo hay.
     pub fn foreign(&self) -> Option<ForeignModel> {
-        self.1
+        self.foreign
     }
 
     /// Olvida el origen: el 3D en memoria ya no describe ningún documento.
     pub fn invalidate(&mut self) {
-        self.0 = None;
+        self.from = None;
     }
 
     /// Si el 3D en memoria es EXACTAMENTE lo que produciría construir `document`
@@ -348,11 +361,16 @@ impl Built3dRes {
         document: &EditorDocument,
         request: BuildRequest,
     ) -> Option<&BuildFeedback> {
-        self.0
+        self.from
             .as_ref()
             .filter(|built| built.request == request && built.document == *document)
             .map(|built| &built.feedback)
     }
+}
+
+/// Condición de los sistemas que tocan o pintan el papel de siempre (ver [`Built3dRes::has_paper`]).
+pub fn has_paper(built: Res<Built3dRes>) -> bool {
+    built.has_paper()
 }
 
 /// Una construcción en vuelo y el documento que la originó.

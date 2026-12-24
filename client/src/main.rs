@@ -28,7 +28,11 @@ fn default_plugins() -> impl PluginGroup {
 
 fn main() {
     let mut app = App::new();
-    app.add_plugins(default_plugins()).add_plugins(ClientPlugin);
+    app.add_plugins(default_plugins());
+    // DESPUÉS de los de Bevy, que ponen el suyo: el nuestro lo encadena.
+    #[cfg(target_arch = "wasm32")]
+    client::web_crash::remember_crashes();
+    app.add_plugins(ClientPlugin);
     // Icono de la ventana y de la barra de tareas (en la web es el favicon).
     #[cfg(not(target_arch = "wasm32"))]
     app.add_plugins(client::window_icon::WindowIconPlugin);
@@ -40,12 +44,15 @@ fn main() {
     }
     // Tema y demás preferencias: antes del primer fotograma, para que no se vea cambiar.
     app.insert_resource(client::settings::PreferencesRes::from_system());
-    // Si la última vez se cerró por un fallo, se ofrece contarlo. Solo donde hay registro a archivo.
+    // Si la última vez se cerró por un fallo, se ofrece contarlo. En el
+    // escritorio sale del registro a archivo; en la web, del almacenamiento del navegador.
     #[cfg(all(not(target_arch = "wasm32"), not(debug_assertions)))]
     app.insert_resource(client::report::window::ReportRes::after(client::logging::last_crash(
         &client::logging::LogDirs::from_system(),
         std::process::id(),
     )));
+    #[cfg(target_arch = "wasm32")]
+    app.insert_resource(client::report::window::ReportRes::after(client::web_crash::take()));
     // Proyectos: la aplicación arranca en la lista. En escritorio, con el almacén en su
     // carpeta; en la web, con el almacén del navegador (OPFS, o memoria con un aviso
     // rojo permanente si el navegador no lo ofrece).
