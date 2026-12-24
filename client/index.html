@@ -15,7 +15,7 @@
       inyecte aquí. No se declara `data-bin`: el crate solo tiene un target
       binario (`client/src/main.rs`), así que Trunk lo detecta solo.
     -->
-    <link data-trunk rel="rust" href="Cargo.toml" />
+    <link data-trunk rel="rust" href="Cargo.toml" data-initializer="web/cargando.mjs" />
 
     <!--
       Figura final (F3): segundo binario wasm, SOLO el motor (crate `figure-worker`, sin Bevy),
@@ -64,7 +64,78 @@
         width: 100vw;
         height: 100vh;
       }
+
+      /*
+        Lo que se ve mientras no hay aplicación: la descarga (`#cargando`, que quita la propia
+        aplicación al pintar) y el aviso de que se ha parado (`#parada`, que enseña el gancho de
+        pánico con `data-parada` en el <body>: ver `src/web_crash.rs`).
+      */
+      .pantalla {
+        position: fixed;
+        inset: 0;
+        z-index: 1;
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        gap: 16px;
+        padding: 24px;
+        box-sizing: border-box;
+        text-align: center;
+        background: #1e1e20;
+        color: #d8d8dc;
+        font: 16px/1.5 system-ui, sans-serif;
+      }
+
+      .pantalla h1 {
+        margin: 0;
+        font-size: 22px;
+        font-weight: 600;
+      }
+
+      .pantalla p {
+        margin: 0;
+        max-width: 440px;
+      }
+
+      .pantalla progress {
+        width: min(320px, 80vw);
+        accent-color: #3d74b8;
+      }
+
+      .pantalla button {
+        padding: 8px 20px;
+        border: 0;
+        border-radius: 6px;
+        background: #3d74b8;
+        color: #fff;
+        font: inherit;
+        cursor: pointer;
+      }
+
+      #parada {
+        display: none;
+      }
+
+      body[data-parada] #parada {
+        display: flex;
+      }
     </style>
   </head>
-  <body></body>
+  <body>
+    <div id="cargando" class="pantalla">
+      <h1>Origami Patterns</h1>
+      <progress id="cargando-barra" aria-label="Descarga"></progress>
+      <p id="cargando-texto" role="status">Preparando la descarga…</p>
+      <noscript><p>Hace falta JavaScript para usar el editor.</p></noscript>
+    </div>
+    <div id="parada" class="pantalla" role="alert">
+      <h1>La aplicación se ha parado</h1>
+      <p>
+        Ha ocurrido un error inesperado. Lo último que se guardó sigue en este navegador. Al
+        recargar podrás contarnos qué pasó.
+      </p>
+      <button type="button" onclick="location.reload()">Recargar</button>
+    </div>
+  </body>
 </html>

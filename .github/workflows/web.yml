@@ -1,0 +1,78 @@
+# Publica la WEB (beta) en GitHub Pages: https://vulnerableplanet.github.io/origami-patterns/
+#
+# SOLO a mano (`workflow_dispatch`) y SOLO desde `main`: nada la publica por accidente. Se compila
+# siempre aqui y nunca en un equipo personal, porque el binario lleva dentro las rutas de quien lo
+# compila.
+#
+# Antes de la primera vez: Settings > Pages > Source = «GitHub Actions».
+#
+# El job que compila no puede publicar, y el que publica no ejecuta codigo del repositorio.
+name: Web
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: web
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Liberar disco
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup
+      - name: Toolchain de rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Instalar trunk 0.21.14 (fijado por SHA256)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSfL -o /tmp/trunk.tar.gz https://github.com/trunk-rs/trunk/releases/download/v0.21.14/trunk-x86_64-unknown-linux-gnu.tar.gz
+          echo "f2b4680cd239693a646a2795e4633c625328d7b2a044fbe749fa3a2fe9e7036b  /tmp/trunk.tar.gz" | sha256sum -c -
+          tar -xzf /tmp/trunk.tar.gz -C /tmp && sudo install -m 0755 /tmp/trunk /usr/local/bin/trunk
+      # La web vive en una subcarpeta del dominio: sin `--public-url` la pagina queda en blanco.
+      - name: Construir la web
+        working-directory: client
+        run: trunk build --release --locked --public-url /origami-patterns/
+      # Trunk apunta el tamano de ANTES de optimizar (el doble): la barra de carga no pasaria de la
+      # mitad.
+      - name: Poner el tamano real de la descarga
+        working-directory: client/dist
+        run: |
+          set -euo pipefail
+          size=$(stat -c %s client-*_bg.wasm)
+          sed -i -E "s/(client-[0-9a-f]+_bg\.wasm', )[0-9]+/\1$size/" index.html
+          grep -q "_bg.wasm', $size, initializer" index.html
+      - name: Comprobar dist/
+        working-directory: client/dist
+        run: |
+          set -euo pipefail
+          grep -q '/origami-patterns/client-' index.html
+          for f in figure-worker.js figure-worker_bg.wasm; do test -f "$f"; done
+      - uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
+        with:
+          path: client/dist
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
