@@ -157,6 +157,7 @@ pub fn popover(
 ) -> bool {
     let mut open = true;
     let inside = canvas.shrink(MARGIN);
+    let tallest = (inside.height() - 60.0).max(80.0);
     egui::Area::new(egui::Id::new(("ventanita", title)))
         .order(egui::Order::Middle)
         .fixed_pos(egui::pos2(beside.right() + 14.0, beside.top() - 5.0))
@@ -172,7 +173,9 @@ pub fn popover(
                 });
                 ui.add_space(4.0);
                 egui::ScrollArea::vertical()
-                    .max_height((inside.height() - 60.0).max(80.0))
+                    .max_height(tallest)
+                    // Sin esto la ventanita no crece: egui le ofrece el alto del fotograma anterior.
+                    .min_scrolled_height(tallest)
                     .show(ui, add);
             });
         });
@@ -272,6 +275,32 @@ mod tests {
         assert_eq!(Look::of_tool('d', &'d', Some(&'h')), Look::Waiting);
         assert_eq!(Look::of_tool('h', &'d', Some(&'h')), Look::InUse);
         assert_eq!(Look::of_tool('s', &'d', Some(&'h')), Look::Idle);
+    }
+
+    /// GARANTIZA: la ventanita crece con su contenido (el informe de un cálculo, por ejemplo) y,
+    /// si no cabe en el lienzo, se queda dentro y se desplaza.
+    #[test]
+    fn a_popover_grows_with_its_content_and_stays_on_the_canvas() {
+        let ctx = egui::Context::default();
+        let canvas = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 600.0));
+        let beside = egui::Rect::from_min_size(egui::pos2(18.0, 400.0), egui::Vec2::splat(32.0));
+        let height = |rows: usize| {
+            let mut seen = egui::Rect::NOTHING;
+            for _ in 0..4 {
+                crate::confirm::testing::frame(&ctx, vec![], |ctx| {
+                    popover(ctx, canvas, beside, "x", "prueba", |ui| {
+                        (0..rows).for_each(|i| drop(ui.label(format!("fila {i}"))));
+                    });
+                    let id = egui::Id::new(("ventanita", "prueba"));
+                    seen = ctx.memory(|m| m.area_rect(id)).unwrap_or(seen);
+                });
+            }
+            assert!(canvas.contains_rect(seen), "{rows} filas: {seen}");
+            seen.height()
+        };
+        let (two, twelve, many) = (height(2), height(12), height(200));
+        assert!(twelve > two + 100.0, "crece: {two} y {twelve}");
+        assert!(many > 500.0, "y aprovecha el lienzo: {many}");
     }
 
     #[test]
