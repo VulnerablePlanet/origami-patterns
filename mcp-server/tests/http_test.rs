@@ -215,6 +215,7 @@ fn el_agente_descubre_las_herramientas() {
         "get_document",
         "history",
         "simulate_3d",
+        "sketch_figure",
         "validate",
     ];
     assert_eq!(names, expected);
@@ -279,6 +280,56 @@ fn un_agente_disena_una_figura_con_palabras() {
     assert_eq!(tree(&rig)["tips"], 4);
     let err = rig.call("design_from_tree", json!({"figure": {"parts": []}})).unwrap_err();
     assert_eq!((&err["code"], &err["retryable"]), (&json!("invalid_input"), &json!(false)));
+}
+
+/// GARANTIZA que el ejemplo que se le enseña al modelo es de verdad un buen árbol: el tronco
+/// separa las patas de delante de las de detrás, y sale simétrico y con las medidas exactas.
+#[test]
+fn el_ejemplo_de_las_instrucciones_se_puede_disenar() {
+    let example = mcp_server::INSTRUCTIONS
+        .lines()
+        .find_map(|l| l.strip_prefix("Example, a pangolin: "))
+        .expect("falta el ejemplo");
+    let parts: Value = serde_json::from_str(example).unwrap();
+    let rig = Rig::new();
+    let made = rig.call("design_from_tree", json!({"figure": {"parts": parts}})).unwrap();
+    let design = &made["design"];
+    assert_eq!((&design["tips"], &design["symmetric"]), (&json!(6), &json!(true)));
+    assert_eq!(design["length_error_percent"], 0.0);
+    let legs = |name: &str| {
+        let part = parts.as_array().unwrap().iter().find(|p| p["name"] == name).unwrap();
+        part["from"].clone()
+    };
+    assert_ne!(legs("front leg"), legs("hind leg"));
+}
+
+/// GARANTIZA que una figura descrita con palabras se puede REVISAR antes de calcular nada: solo
+/// cambia el árbol, el patrón sale de lo que el usuario deje, y no se pisa lo que él corrigió.
+#[test]
+fn el_arbol_se_revisa_antes_de_hacer_el_patron() {
+    let rig = Rig::new();
+    rig.call("edit_document", json!({"operations": [fold(1.0)]})).unwrap();
+    let figure = json!({"figure": {"parts": [
+        {"name": "head", "length": 3},
+        {"name": "wings", "length": 4, "pair": true}
+    ]}});
+    let drawn = rig.call("sketch_figure", figure.clone()).unwrap();
+    assert_eq!(drawn["skeleton"]["tips"], 3);
+    assert_eq!(drawn["skeleton"]["bones"][1], json!({"name": "wings", "length": 4.0}));
+    let read = rig.call("get_document", json!({})).unwrap();
+    assert_eq!(read["elements"].as_array().unwrap().len(), 1, "los pliegues no se tocan");
+    assert_eq!(read["tree"]["tips"], 3);
+
+    // El usuario lo cambia; el modelo, que aún cree que está como lo dejó, se entera.
+    let users = json!({"figure": {"parts": [{"name": "arm", "length": 2, "pair": true}]}});
+    rig.call("sketch_figure", users).unwrap();
+    let mut late = figure;
+    late["expected_revision"] = drawn["revision"].clone();
+    assert_eq!(rig.call("sketch_figure", late).unwrap_err()["code"], "conflict");
+    assert_eq!(rig.call("design_from_tree", json!({})).unwrap()["design"]["tips"], 2);
+
+    let err = rig.call("sketch_figure", json!({"figure": {"parts": []}})).unwrap_err();
+    assert_eq!(err["code"], "invalid_input");
 }
 
 /// GARANTIZA que un agente puede dejar solo el esqueleto, para que el usuario lo corrija, y que el

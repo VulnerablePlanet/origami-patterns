@@ -33,7 +33,8 @@ use project_store::ProjectId;
 use crate::agents::waker;
 use crate::app_screen::ScreenSet;
 use crate::settings::{Preferences, PreferencesRes, Section, SettingsRes};
-use crate::ui::ChatStatusRes;
+use crate::ui::{ChatStatusRes, UiActionMsg};
+use crate::ui_panel::UiAction;
 use view::ChatView;
 
 /// Cuánto se espera a la ventana: más que con un agente externo, porque aquí un gesto a medias es
@@ -218,6 +219,7 @@ fn chat_ui(
     mut status: ResMut<ChatStatusRes>,
     mut prefs: ResMut<PreferencesRes>,
     mut settings: ResMut<SettingsRes>,
+    mut actions: MessageWriter<UiActionMsg>,
     proxy: Option<Res<EventLoopProxyWrapper>>,
 ) -> Result {
     if !status.open {
@@ -250,6 +252,10 @@ fn chat_ui(
             }
             panel::Ask::Paste => chat.files.paste(waker(proxy)),
             panel::Ask::Settings => settings.open_at(Section::Models),
+            // Lo mismo que pulsar la pestaña.
+            panel::Ask::Tree => {
+                actions.write(UiActionMsg(UiAction::StageTree));
+            }
             panel::Ask::Edit(id) => {
                 chat.edit(&id);
                 settings.open_at(Section::Models);

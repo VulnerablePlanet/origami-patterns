@@ -31,14 +31,18 @@ pub const SKELETON: &str =
      sobre su sitio en la imagen. No crees el patrón todavía: antes lo corrijo yo. Dime qué puntas \
      has puesto y qué no has visto claro.";
 
+/// Lo que se le dice cuando el árbol ya está como el usuario quiere.
+pub const GO_ON: &str = "El árbol está bien. Crea el patrón con el árbol tal como está ahora, \
+     comprueba que se pliega y dime cómo ha quedado.";
+
 pub const ALL: [Slash; 11] = [
     slash(
         "diseñar",
         "figura",
-        "Crea el patrón de una figura",
+        "Diseña una figura, empezando por su árbol",
         Act::Say(
-            "Diseña esta figura: {}. Decide sus partes y lo que mide cada una, crea el patrón, \
-             comprueba que se pliega y dime qué has elegido.",
+            "Diseña esta figura: {}. Dibuja primero su árbol, dime qué partes has elegido y lo que \
+             mide cada una, y espera a que lo revise antes de crear el patrón.",
         ),
     ),
     slash(

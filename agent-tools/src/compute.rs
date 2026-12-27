@@ -7,6 +7,7 @@ use editor_core::assign_plan::{assign_plan, Recalc};
 use editor_core::document::EditorDocument;
 use editor_core::generators::{self, GeneratorError, TreePatternJob};
 use editor_core::tree_parts::{sketch_from_parts, Part};
+use editor_core::tree_sketch::TreeSketch;
 use engine::border_fold::border_defects;
 use engine::flat_fold::local_flat_foldability_check;
 use engine::kawasaki::kawasaki_check;
@@ -18,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::edit::Pt;
 use crate::error::{ErrorCode, ToolError};
+use crate::tree::{Bone, SkeletonSummary};
 
 /// Fallos que se detallan; del resto se da el recuento.
 const MAX_DETAILS: usize = 20;
@@ -142,6 +144,55 @@ pub struct FigureRequest {
     pub symmetric: Option<bool>,
 }
 
+/// A figure to draw as a stick figure only, for the user to review.
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+pub struct SketchRequest {
+    /// The bones, each after the one it grows from.
+    pub parts: Vec<PartSpec>,
+}
+
+fn sketch(parts: &[PartSpec]) -> Result<TreeSketch, ToolError> {
+    let parts: Vec<Part> = parts
+        .iter()
+        .map(|p| Part {
+            name: p.name.clone(),
+            from: p.from.clone(),
+            length: p.length,
+            pair: p.pair,
+        })
+        .take(MAX_TREE_NODES + 1)
+        .collect();
+    let sketch = sketch_from_parts(&parts).map_err(ToolError::invalid)?;
+    small_enough(&sketch)?;
+    Ok(sketch)
+}
+
+fn small_enough(sketch: &TreeSketch) -> Result<(), ToolError> {
+    if sketch.nodes().len() > MAX_TREE_NODES {
+        return Err(ToolError::invalid(format!("una figura admite hasta {MAX_TREE_NODES} nodos")));
+    }
+    Ok(())
+}
+
+fn tips(sketch: &TreeSketch) -> usize {
+    (0..sketch.nodes().len()).filter(|&i| sketch.degree(i) == 1).count()
+}
+
+/// Solo el árbol de la figura, para que el usuario lo revise. Los pliegues no se tocan.
+pub fn sketch_figure(
+    doc: &EditorDocument,
+    req: &SketchRequest,
+) -> Result<(EditorDocument, SkeletonSummary), ToolError> {
+    let sketch = sketch(&req.parts)?;
+    let bones = req.parts.iter().map(|p| Bone { name: p.name.clone(), length: p.length }).collect();
+    let summary = SkeletonSummary { tips: tips(&sketch), bones };
+    let mut next = doc.clone();
+    next.set_tree(sketch);
+    Ok((next, summary))
+}
+
 /// Cómo salió el diseño, para que el agente se lo cuente al usuario y sepa qué ajustar.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DesignSummary {
@@ -166,19 +217,7 @@ pub fn design_from_tree(
     mut keep_going: impl FnMut() -> bool,
 ) -> Result<(EditorDocument, DesignSummary), ToolError> {
     let sketch = match &req.parts {
-        Some(parts) => {
-            let parts: Vec<Part> = parts
-                .iter()
-                .map(|p| Part {
-                    name: p.name.clone(),
-                    from: p.from.clone(),
-                    length: p.length,
-                    pair: p.pair,
-                })
-                .take(MAX_TREE_NODES + 1)
-                .collect();
-            sketch_from_parts(&parts).map_err(ToolError::invalid)?
-        }
+        Some(parts) => sketch(parts)?,
         None if doc.tree().is_empty() => {
             return Err(ToolError::invalid(
                 "no hay ningún árbol dibujado: describe la figura en parts",
@@ -186,9 +225,7 @@ pub fn design_from_tree(
         }
         None => doc.tree().clone(),
     };
-    if sketch.nodes().len() > MAX_TREE_NODES {
-        return Err(ToolError::invalid(format!("una figura admite hasta {MAX_TREE_NODES} nodos")));
-    }
+    small_enough(&sketch)?;
     let paper = req.paper_size.unwrap_or_else(|| doc.paper_size());
     // Un árbol a medias o un papel imposible: cosa de los argumentos, no de la geometría.
     let mut job = TreePatternJob::new(&sketch, paper, req.symmetric.unwrap_or(true))
@@ -208,7 +245,7 @@ pub fn design_from_tree(
         other => other.map_err(generator_error)?,
     };
     let summary = DesignSummary {
-        tips: (0..sketch.nodes().len()).filter(|&i| sketch.degree(i) == 1).count(),
+        tips: tips(&sketch),
         grid: made.grid,
         symmetric: made.symmetric,
         length_error_percent: (1000.0 * made.length_error).round() / 10.0,

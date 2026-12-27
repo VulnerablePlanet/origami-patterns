@@ -21,6 +21,8 @@ pub enum Ask {
     /// Adjuntar lo que haya en el portapapeles, si no es texto.
     Paste,
     Settings,
+    /// Ir a la pestaña Árbol.
+    Tree,
     /// El formulario de un proveedor.
     Edit(String),
     AddProvider,
@@ -377,6 +379,14 @@ fn retry(view: &ChatView, providers: &Providers, route: Option<&Route>, asks: &m
     }
 }
 
+/// El árbol vale. Lo que se estuviera escribiendo se queda.
+fn go_on(view: &mut ChatView, providers: &Providers, route: Option<&Route>, asks: &mut Vec<Ask>) {
+    if let Ok(route) = gate::check(view, providers, route) {
+        let text = commands::GO_ON.to_string();
+        asks.push(Ask::Do(Command::Send { text, files: Vec::new(), route: route.clone() }));
+    }
+}
+
 fn say(
     view: &mut ChatView,
     text: String,
@@ -508,6 +518,17 @@ fn messages(
             Some(ProblemAct::Fix(Fix::OtherModel)) => view.open_picker = true,
             Some(ProblemAct::Fix(Fix::NewChat)) => asks.push(Ask::New),
             Some(ProblemAct::Fix(Fix::Retry)) | None => {}
+        }
+        if view.tree_waits() {
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(icons::primary(ui, icons::PATTERN, "Crear el patrón")).clicked() {
+                    go_on(view, providers, route, asks);
+                }
+                if ui.button(icons::with_text(icons::TREE, "Ver el árbol")).clicked() {
+                    asks.push(Ask::Tree);
+                }
+            });
+            ui.weak("Corrígelo en la pestaña Árbol o pide aquí los cambios.");
         }
         let quiet =
             !matches!(view.entries().last(), Some(Entry::Tool { state: ToolState::Running, .. }));

@@ -62,6 +62,12 @@ posiciones, y con coordenadas a ojo ni las longitudes salen enteras ni los lados
 2D». El árbol queda en el documento: el usuario lo retoca en la pestaña Árbol y el agente puede
 diseñar otra vez a partir de él, sin `parts`.
 
+`sketch_figure` recibe las mismas partes y deja SOLO el árbol: el modelo lo dibuja, explica qué ha
+elegido y espera. El usuario lo corrige, pide cambios o dice que siga, y entonces
+`design_from_tree`, sin `parts`, parte de lo que haya. Un árbol malo no se arregla después: medido
+con un pangolín (2026-12-26), uno de 14 puntas dio 1584 pliegues y no terminó de plegarse en 9
+minutos; el de 6 puntas, 190 pliegues y 17 segundos.
+
 `draw_tree` es para copiar una figura de una IMAGEN, y ahí sí van coordenadas (de 0 a 1000 en cada
 lado): lo que importa es que cada articulación caiga sobre la imagen que el usuario tiene en el
 lienzo, para corregirla de un vistazo. Solo deja el esqueleto. Las longitudes salen aproximadas y

@@ -114,6 +114,20 @@ impl ChatView {
         !self.busy && matches!(self.entries.last(), Some(Entry::Problem { retry: true, .. }))
     }
 
+    /// ¿Hay un árbol dibujado esperando a que el usuario lo dé por bueno?
+    pub fn tree_waits(&self) -> bool {
+        let last = self.entries.iter().rev().find_map(|e| match e {
+            Entry::Tool { name, state: ToolState::Done } => match name.as_str() {
+                "sketch_figure" | "draw_tree" => Some(true),
+                "design_from_tree" | "generate_pattern" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        });
+        let failed = matches!(self.entries.last(), Some(Entry::Problem { .. }));
+        !self.busy && !failed && last == Some(true)
+    }
+
     /// Los comandos que casan con lo escrito. Vacío = no hay menú.
     pub fn slash_menu(&self) -> Vec<&'static Slash> {
         match commands::typing(&self.draft) {
@@ -243,6 +257,7 @@ pub fn tool_label(name: &str) -> &str {
         "edit_document" => "Editar las líneas",
         "generate_pattern" => "Generar un patrón",
         "design_from_tree" => "Diseñar la figura",
+        "sketch_figure" => "Dibujar el árbol",
         "draw_tree" => "Dibujar el esqueleto",
         "assign_folds" => "Calcular montes y valles",
         "validate" => "Comprobar los pliegues",

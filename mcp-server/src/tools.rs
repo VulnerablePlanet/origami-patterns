@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use agent_tools::compute::{self, FigureRequest, GenerateRequest};
+use agent_tools::compute::{self, FigureRequest, GenerateRequest, SketchRequest};
 use agent_tools::edit::{apply_edits, EditOp};
 use agent_tools::tree::{self, SkeletonRequest};
 use agent_tools::view::{document_view, revision, DocumentQuery};
@@ -30,9 +30,30 @@ rounded coordinates are fine.\n\
 - Send many edits in ONE edit_document call: it is atomic and a single undo step.\n\
 - Pass expected_revision when an edit depends on what you read. On a conflict error, read again \
 and redo it: the user or another agent changed the pattern.\n\
-- To design a figure (animal, insect, person): describe its skeleton to design_from_tree. The \
-result already has mountains and valleys and folds flat. The user can then adjust the same tree \
-in the Tree tab; call design_from_tree without parts to use their version.\n\
+- To design a figure (animal, insect, person), the tree comes first and the user reviews it:\n\
+  1. Draw it with sketch_figure.\n\
+  2. Tell the user the parts and lengths you chose and why, and that they can correct them in the \
+Tree tab, ask you for changes, or tell you to go on. Then STOP and wait for their answer: do not \
+call design_from_tree in the same turn. Skip the wait only if they asked not to be consulted.\n\
+  3. If they ask for changes, call sketch_figure again with the revision it last returned as \
+expected_revision. A conflict means they edited the document: read it with get_document and keep \
+their corrections.\n\
+  4. When they agree, call design_from_tree WITHOUT parts, so it uses the tree with their \
+corrections. The result already has mountains and valleys and folds flat.\n\
+- The skeleton decides whether the model is recognizable, so think about the real anatomy before \
+drawing it:\n\
+  1. Body: \"body\" is the shoulders. Give the trunk its own bone from \"body\" to \"hips\", then hang \
+the front legs from \"body\" and the hind legs and tail from \"hips\". Never hang all the legs from \
+one point.\n\
+  2. Proportions: compare every length with the trunk of the real animal and exaggerate what \
+identifies it (a pangolin's tail is longer than its trunk, a giraffe's neck, a rabbit's ears).\n\
+  3. Tips: only what sticks out of the silhouette. Scales, fur, feathers, stripes, eyes, claws \
+and toes are surface detail, never tips. Most animals need 5 to 8; each extra tip makes \
+everything smaller and the folding much slower, so go above 10 only if the figure really has them \
+(an insect).\n\
+Example, a pangolin: [{\"name\":\"head\",\"length\":2},{\"name\":\"front leg\",\"length\":2,\"pair\":true},\
+{\"name\":\"hips\",\"length\":3},{\"name\":\"hind leg\",\"from\":\"hips\",\"length\":2,\"pair\":true},\
+{\"name\":\"tail\",\"from\":\"hips\",\"length\":5}]\n\
 - To copy a figure from a picture: draw_tree puts the joints where they are in the picture and \
 the user corrects them over it. Let them review it before design_from_tree without parts.\n\
 - For tessellations use generate_pattern. For patterns you draw yourself: edit_document, then \
@@ -83,6 +104,15 @@ pub(crate) struct GenerateArgs {
 pub(crate) struct DesignArgs {
     #[serde(default)]
     figure: FigureRequest,
+    /// Fail with a conflict unless the document still has this revision.
+    #[serde(default)]
+    expected_revision: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SketchArgs {
+    figure: SketchRequest,
     /// Fail with a conflict unless the document still has this revision.
     #[serde(default)]
     expected_revision: Option<String>,
@@ -203,6 +233,21 @@ impl Tools {
                 .await?;
             let mut out = changed(&saved);
             out["design"] = value(summary);
+            Ok(out)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Draw only the tree (stick figure) of a figure described by its parts, without making the crease pattern, so the user can review it in the Tree tab first. Instant. Replaces the current tree (undoable) and does not touch the creases. For a figure in a picture use draw_tree.",
+        annotations(title = "Sketch figure", destructive_hint = false, open_world_hint = false)
+    )]
+    pub(crate) async fn sketch_figure(&self, Parameters(args): Parameters<SketchArgs>) -> Answer {
+        answer(async {
+            let now = self.expect(args.expected_revision.as_deref()).await?;
+            let (next, summary) = compute::sketch_figure(&now.document, &args.figure)?;
+            let mut out = changed(&self.commit(now.document, next).await?);
+            out["skeleton"] = value(summary);
             Ok(out)
         })
         .await

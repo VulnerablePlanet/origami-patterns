@@ -262,8 +262,8 @@ edita el proyecto abierto, y ves cada cambio en el lienzo (ADR-0017).
    «calcula montes y valles». El esqueleto de la figura queda en la pestaña Árbol para retocarlo.
 
 Cada llamada es UN Ctrl+Z. El agente puede leer (`get_document`), dibujar y editar
-(`edit_document`), generar (`generate_pattern`, `design_from_tree`), sacar el esqueleto de una
-imagen (`draw_tree`), asignar montes y valles
+(`edit_document`), generar (`generate_pattern`, `design_from_tree`), dibujar solo el árbol
+de una figura para revisarlo (`sketch_figure`), sacar el esqueleto de una imagen (`draw_tree`), asignar montes y valles
 (`assign_folds`), comprobar (`validate`), deshacer (`history`) y simular (`simulate_3d`). No
 puede abrir archivos ni otros proyectos.
 

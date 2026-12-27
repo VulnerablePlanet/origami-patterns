@@ -219,6 +219,40 @@ fn lo_que_no_serviria_no_se_envia() {
     assert!(rig.view.files.is_empty());
 }
 
+/// GARANTIZA que con el árbol recién dibujado se puede seguir o ir a verlo con un clic, sin perder
+/// lo que se estaba escribiendo, y que no se ofrece cuando no toca.
+#[test]
+fn con_el_arbol_dibujado_se_ofrece_seguir() {
+    let mut rig = ready();
+    rig.settle();
+    let tool = |rig: &mut Rig, name: &str, ok| {
+        rig.view.apply(Event::ToolStarted { name: name.into() });
+        rig.view.apply(Event::ToolFinished { ok });
+    };
+    rig.view.sent(&send("un pangolín"));
+    tool(&mut rig, "sketch_figure", true);
+    assert!(!rig.view.tree_waits(), "aún está contestando");
+    rig.view.apply(Event::Text("¿Te parece bien?".into()));
+    rig.view.apply(Event::Ended(End::Done));
+    assert!(rig.view.tree_waits());
+    rig.view.draft = "las patas más".into();
+    rig.settle();
+
+    let mut asks = Vec::new();
+    go_on(&mut rig.view, &rig.providers, rig.route.as_ref(), &mut asks);
+    assert_eq!(asks, [Ask::Do(send(commands::GO_ON))]);
+    assert_eq!(rig.view.draft, "las patas más");
+
+    rig.view.sent(&send(commands::GO_ON));
+    tool(&mut rig, "design_from_tree", false);
+    rig.view.apply(Event::Ended(End::Done));
+    assert!(rig.view.tree_waits(), "si el patrón no salió, se puede repetir");
+    rig.view.sent(&send(commands::GO_ON));
+    tool(&mut rig, "design_from_tree", true);
+    rig.view.apply(Event::Ended(End::Done));
+    assert!(!rig.view.tree_waits());
+}
+
 /// GARANTIZA que se cambia de modelo por su nombre a medias, y solo a uno que se pueda usar.
 #[test]
 fn se_elige_modelo_por_su_nombre() {
