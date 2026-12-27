@@ -10,3 +10,5 @@ client/src/update_check/testdata/generar.sh text eol=lf
 packaging/ci/*.sh text eol=lf
 packaging/ci/github_known_hosts text eol=lf
 formats/tests/fixtures/*.origami -text
+# Clave RSA solo para pruebas (firma las respuestas de un ChatGPT de mentira): binaria.
+agent-chat/tests/support/*.der binary

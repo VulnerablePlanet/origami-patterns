@@ -1,104 +1,30 @@
 //! El protocolo Chat Completions de OpenAI, que hablan casi todos los servicios y los modelos
 //! locales. Cada uno lo entiende a su manera: se manda lo mínimo y se lee con tolerancia.
 
-use std::time::Duration;
-
-use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
-use reqwest::{Client, RequestBuilder, Response};
+use reqwest::header::CONTENT_TYPE;
 use serde_json::{json, Value};
 
 use crate::attach::{Attachment, Content};
 use crate::conversation::{text_file, unseen_image, Call, Reply, Turn};
+use crate::http::{body, client, lines, send, signed};
 use crate::key::ApiKey;
 use crate::model::Usage;
 use crate::problem::{of_status, Failure, Kind};
 use crate::provider::{ModelInfo, Provider};
-use crate::wire::{Answer, Ask, Heard, Stop};
-
-const CONNECT: Duration = Duration::from_secs(15);
-/// Sin que llegue nada. Un modelo local puede tardar minutos en cargarse.
-const SILENCE: Duration = Duration::from_secs(180);
-const SILENCE_LOCAL: Duration = Duration::from_secs(600);
-/// La dirección la escribe el usuario: puede contestar cualquier cosa.
-const MAX_BODY: usize = 4 * 1024 * 1024;
-const MAX_STREAM: usize = 64 * 1024 * 1024;
-
-fn client(provider: &Provider) -> Result<Client, Failure> {
-    let local = provider.is_local();
-    // Sin seguir redirecciones: la clave solo va a la dirección que puso el usuario.
-    let mut client = Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(CONNECT)
-        .read_timeout(if local { SILENCE_LOCAL } else { SILENCE });
-    if local {
-        client = client.no_proxy();
-    }
-    client.build().map_err(|e| Failure::new(Kind::Broken, e.to_string()))
-}
-
-fn signed(request: RequestBuilder, key: Option<&ApiKey>) -> RequestBuilder {
-    let Some(key) = key else { return request };
-    match HeaderValue::from_str(&format!("Bearer {}", key.expose())) {
-        Ok(mut value) => {
-            value.set_sensitive(true);
-            request.header(AUTHORIZATION, value)
-        }
-        Err(_) => request,
-    }
-}
-
-async fn send(request: RequestBuilder) -> Result<Response, Failure> {
-    let response = request.send().await.map_err(lost)?;
-    let status = response.status();
-    if status.is_success() {
-        return Ok(response);
-    }
-    let after = retry_after(response.headers());
-    if status.is_redirection() {
-        return Err(Failure::new(Kind::Broken, format!("HTTP {status}")));
-    }
-    let body = body(response, MAX_BODY).await.unwrap_or_default();
-    Err(of_status(status.as_u16(), &String::from_utf8_lossy(&body), after))
-}
-
-fn retry_after(headers: &HeaderMap) -> Option<Duration> {
-    let seconds: f64 = headers.get(RETRY_AFTER)?.to_str().ok()?.trim().parse().ok()?;
-    Duration::try_from_secs_f64(seconds).ok()
-}
-
-fn lost(e: reqwest::Error) -> Failure {
-    // Sin la dirección: ya se sabe cuál es.
-    let kind = if e.is_timeout() { Kind::Timeout } else { Kind::Network };
-    let mut why = e.without_url().to_string();
-    if why.len() > 200 {
-        why.truncate((0..=200).rev().find(|i| why.is_char_boundary(*i)).unwrap_or(0));
-    }
-    Failure::new(kind, why)
-}
-
-async fn body(mut response: Response, max: usize) -> Result<Vec<u8>, Failure> {
-    let mut all = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(lost)? {
-        if all.len() + chunk.len() > max {
-            return Err(Failure::new(Kind::Broken, "la respuesta es enorme"));
-        }
-        all.extend_from_slice(&chunk);
-    }
-    Ok(all)
-}
+use crate::wire::{arguments, Answer, Ask, Heard, Stop};
 
 /// Los modelos que dice tener, sin los que no conversan.
 pub(crate) async fn models(
     provider: &Provider,
     key: Option<&ApiKey>,
 ) -> Result<Vec<ModelInfo>, Failure> {
-    let request = client(provider)?.get(format!("{}/models", provider.url));
-    let response = match send(signed(request, key)).await {
+    let request = client(provider.is_local())?.get(format!("{}/models", provider.url));
+    let response = match send(signed(request, key), of_status).await {
         // Aquí un 404 no es que falte un modelo: es que no hay lista.
         Err(f) if f.kind == Kind::NoModel => return Err(Failure::new(Kind::Broken, "HTTP 404")),
         other => other?,
     };
-    let body = body(response, MAX_BODY).await?;
+    let body = body(response).await?;
     let list: Value = serde_json::from_slice(&body)
         .map_err(|_| Failure::new(Kind::Broken, "la respuesta no es una lista de modelos"))?;
     let items = list["data"].as_array().or_else(|| list.as_array());
@@ -145,38 +71,24 @@ pub(crate) async fn ask(
     heard: &(dyn Fn(Heard) + Sync),
 ) -> Result<Answer, Failure> {
     let provider = &ask.route.provider;
-    let request = client(provider)?
+    let request = client(provider.is_local())?
         .post(format!("{}/chat/completions", provider.url))
         .header(CONTENT_TYPE, "application/json")
         .body(request(ask).to_string());
-    let mut response = send(signed(request, key)).await?;
+    let response = send(signed(request, key), of_status).await?;
     let kind = response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok());
     // Los hay que no saben contestar a trozos.
     let whole = kind.is_some_and(|k| k.starts_with("application/json"));
     let mut heap = Heap::default();
     if whole {
-        heap.event(&String::from_utf8_lossy(&body(response, MAX_BODY).await?), heard)?;
+        heap.event(&String::from_utf8_lossy(&body(response).await?), heard)?;
         heap.closed = true;
     } else {
-        let (mut line, mut total) = (Vec::new(), 0);
-        while let Some(chunk) = response.chunk().await.map_err(lost)? {
-            total += chunk.len();
-            if total > MAX_STREAM {
-                return Err(Failure::new(Kind::Broken, "la respuesta es enorme"));
-            }
-            for &b in chunk.iter() {
-                if b != b'\n' {
-                    line.push(b);
-                    continue;
-                }
-                heap.line(&line, heard)?;
-                line.clear();
-            }
-            if heap.closed {
-                break;
-            }
-        }
-        heap.line(&line, heard)?;
+        lines(response, |line| {
+            heap.line(line, heard)?;
+            Ok(heap.closed)
+        })
+        .await?;
     }
     heap.answer(ask)
 }
@@ -279,8 +191,7 @@ struct Part {
 }
 
 impl Heap {
-    fn line(&mut self, line: &[u8], heard: &(dyn Fn(Heard) + Sync)) -> Result<(), Failure> {
-        let line = String::from_utf8_lossy(line);
+    fn line(&mut self, line: &str, heard: &(dyn Fn(Heard) + Sync)) -> Result<(), Failure> {
         let Some(data) = line.trim_end().strip_prefix("data:").map(str::trim) else {
             return Ok(());
         };
@@ -386,18 +297,9 @@ impl Heap {
             calls,
             blocks: Vec::new(),
             reasoning: self.reasoning,
+            items: Vec::new(),
         };
         Ok(Answer { reply, stop, usage: self.usage })
-    }
-}
-
-fn arguments(text: String) -> Result<Value, String> {
-    if text.trim().is_empty() {
-        return Ok(json!({}));
-    }
-    match serde_json::from_str(&text) {
-        Ok(value @ Value::Object(_)) => Ok(value),
-        _ => Err(text),
     }
 }
 

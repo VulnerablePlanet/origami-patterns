@@ -39,7 +39,9 @@ impl ApiKey {
         }
     }
 
-    pub(crate) fn expose(&self) -> &str {
+    /// Lo que lleva dentro. Solo para mandarla o guardarla: nunca para enseñarla.
+    #[doc(hidden)]
+    pub fn expose(&self) -> &str {
         &self.0
     }
 }
@@ -77,24 +79,70 @@ fn explain(e: Error) -> String {
     }
 }
 
+/// Windows no guarda más de 1280 letras juntas, y una sesión puede pasar de ahí.
+const PIECE: usize = 1200;
+/// Lo que hay en lugar de lo guardado cuando va en trozos. Con un espacio no puede ser una clave.
+const PIECES: &str = "trozos ";
+
+fn piece(account: &str, i: usize) -> String {
+    format!("{account}#{i}")
+}
+
+fn read(account: &str) -> Result<Option<String>, String> {
+    match entry(account)?.get_password() {
+        Ok(text) => Ok(Some(text)),
+        Err(Error::NoEntry) => Ok(None),
+        Err(e) => Err(explain(e)),
+    }
+}
+
+fn erase(account: &str) -> Result<(), String> {
+    match entry(account)?.delete_credential() {
+        Ok(()) | Err(Error::NoEntry) => Ok(()),
+        Err(e) => Err(explain(e)),
+    }
+}
+
+fn pieces(text: &str) -> usize {
+    text.strip_prefix(PIECES).and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
 impl KeyStore for SystemStore {
     fn load(&self, account: &str) -> Result<Option<ApiKey>, String> {
-        match entry(account)?.get_password() {
-            Ok(text) => Ok(ApiKey::new(&text)),
-            Err(Error::NoEntry) => Ok(None),
-            Err(e) => Err(explain(e)),
+        let Some(mut text) = read(account)? else { return Ok(None) };
+        let count = pieces(&text);
+        if count > 0 {
+            text.clear();
+            for i in 0..count {
+                let Some(more) = read(&piece(account, i))? else { return Ok(None) };
+                text.push_str(&more);
+            }
         }
+        Ok(ApiKey::new(&text))
     }
 
     fn save(&self, account: &str, key: &ApiKey) -> Result<(), String> {
-        entry(account)?.set_password(key.expose()).map_err(explain)
+        let write = |account: &str, text: &str| entry(account)?.set_password(text).map_err(explain);
+        let before = read(account)?.map_or(0, |text| pieces(&text));
+        let text = key.expose();
+        // Una clave solo lleva ASCII: se puede cortar por cualquier sitio.
+        let count = if text.len() > PIECE { text.len().div_ceil(PIECE) } else { 0 };
+        for i in 0..count {
+            let end = text.len().min((i + 1) * PIECE);
+            write(&piece(account, i), &text[i * PIECE..end])?;
+        }
+        if count > 0 {
+            write(account, &format!("{PIECES}{count}"))?;
+        } else {
+            write(account, text)?;
+        }
+        (count..before).try_for_each(|i| erase(&piece(account, i)))
     }
 
     fn forget(&self, account: &str) -> Result<(), String> {
-        match entry(account)?.delete_credential() {
-            Ok(()) | Err(Error::NoEntry) => Ok(()),
-            Err(e) => Err(explain(e)),
-        }
+        let count = read(account)?.map_or(0, |text| pieces(&text));
+        erase(account)?;
+        (0..count).try_for_each(|i| erase(&piece(account, i)))
     }
 }
 
@@ -111,6 +159,21 @@ mod tests {
         for bad in ["", "   ", "dos palabras", "clavé", "a\nb"] {
             assert_eq!(ApiKey::new(bad), None, "{bad:?}");
         }
+    }
+
+    /// GARANTIZA que en el almacén de verdad cabe algo largo y que no quedan restos.
+    #[test]
+    #[ignore = "usa el almacén de credenciales de este equipo"]
+    fn lo_largo_cabe_en_el_almacen() {
+        let account = "prueba-de-origami-patterns";
+        for size in [20, 5000, 1300, 1200, 20] {
+            let key = ApiKey::new(&"x".repeat(size)).unwrap();
+            SystemStore.save(account, &key).unwrap();
+            assert_eq!(SystemStore.load(account).unwrap(), Some(key), "{size}");
+        }
+        assert_eq!(read(&piece(account, 0)).unwrap(), None);
+        SystemStore.forget(account).unwrap();
+        assert_eq!(SystemStore.load(account).unwrap(), None);
     }
 
     /// GARANTIZA que se avisa de lo que se pega mal sin rechazar claves raras pero buenas.

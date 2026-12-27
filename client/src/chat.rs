@@ -66,6 +66,8 @@ pub struct ChatRes {
     watched: HashSet<String>,
     /// El proveedor que se está añadiendo o cambiando en los ajustes.
     form: Option<models::Form>,
+    /// Se ha pedido ir al apartado «Agentes».
+    to_agents: bool,
     /// El que se ha pedido eliminar y falta confirmarlo.
     deleting: Option<String>,
     /// El panel se veía en el fotograma anterior.
@@ -107,6 +109,11 @@ impl ChatRes {
         if !new.is_empty() {
             self.send(Command::Watch(new));
         }
+    }
+
+    /// `true` una vez tras pedir ir a «Agentes».
+    pub fn take_agents_request(&mut self) -> bool {
+        std::mem::take(&mut self.to_agents)
     }
 
     pub fn providers(&self) -> &Providers {

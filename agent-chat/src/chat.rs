@@ -8,15 +8,17 @@ use std::time::Duration;
 use anthropic::Client;
 use mcp_server::{LocalTools, Outcome};
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver, UnboundedSender};
+use tokio::task::AbortHandle;
 
 use crate::attach::Attachment;
 use crate::conversation::{Call, Conversation, Origin};
 use crate::key::{ApiKey, KeyStore, SystemStore};
 use crate::model::Usage;
 use crate::problem::{Failure, Kind, Problem};
-use crate::provider::{ModelInfo, Protocol, Provider, Route};
+use crate::provider::{ModelInfo, Protocol, Provider, Route, CATALOG, CHATGPT};
+use crate::session::{ChatGpt, Endpoints, Signed};
 use crate::wire::{Answer, Ask, Heard, Stop};
-use crate::{claude, openai};
+use crate::{claude, openai, responses};
 
 /// Respuestas seguidas como mucho por petición del usuario: es su dinero.
 pub(crate) const MAX_STEPS: usize = 40;
@@ -53,7 +55,16 @@ pub enum Command {
         provider: Provider,
         key: ApiKey,
     },
+    /// Olvida la clave, o la cuenta con la que se entró.
     ForgetKey(Provider),
+    /// Entra con el navegador. `other` = con una cuenta distinta de la última.
+    SignIn {
+        provider: Provider,
+        other: bool,
+    },
+    CancelSignIn(Provider),
+    /// Cierra la sesión; recuerda la cuenta para volver a entrar.
+    SignOut(Provider),
     /// Pregunta qué modelos hay, aunque el proveedor aún no esté guardado. Sin `key` usa la que
     /// ya tuviera.
     Discover {
@@ -79,6 +90,17 @@ pub enum Event {
     Key {
         account: String,
         state: KeyState,
+    },
+    /// La página que hay que abrir para entrar. No es para el registro.
+    SignInPage {
+        account: String,
+        url: String,
+    },
+    /// Con quién se ha entrado. `first` = es la primera vez en este equipo.
+    Signed {
+        account: String,
+        email: Option<String>,
+        first: bool,
     },
     /// Contesta a [`Command::Discover`].
     Models {
@@ -136,6 +158,7 @@ pub struct Parts {
     pub tools: LocalTools,
     pub store: Arc<dyn KeyStore>,
     pub connect: Connect,
+    pub chatgpt: Endpoints,
     /// La primera espera antes de repetir; cada una dobla la anterior.
     pub pause: Duration,
 }
@@ -146,6 +169,7 @@ impl Parts {
             tools,
             store: Arc::new(SystemStore),
             connect: Arc::new(connect),
+            chatgpt: Endpoints::default(),
             pause: Duration::from_secs(1),
         }
     }
@@ -186,10 +210,17 @@ impl Chat {
         let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
         let (orders, inbox) = unbounded_channel();
         let (outbox, notices) = channel();
-        let Parts { tools, store, connect, pause } = parts;
+        let Parts { tools, store, connect, chatgpt, pause } = parts;
+        let account = CATALOG.iter().find(|p| p.id == CHATGPT).map(|p| p.provider().account());
+        let chatgpt = ChatGpt::new(store.clone(), account.unwrap_or_default(), chatgpt);
         let worker = Worker {
             tools,
-            services: Services { keys: Keys { store, known: Arc::default() }, connect },
+            services: Services {
+                keys: Keys { store, known: Arc::default() },
+                connect,
+                chatgpt,
+                signing: Arc::default(),
+            },
             pause,
             out: Out { outbox, wake: Arc::new(wake), epoch: 0 },
             conversation: Conversation::default(),
@@ -227,9 +258,13 @@ impl Chat {
             match notices.try_recv().ok()? {
                 Notice::Reset(epoch) => self.settled |= epoch == self.epoch,
                 // Esto no es de ninguna conversación.
-                Notice::Event(_, event @ (Event::Key { .. } | Event::Models { .. })) => {
-                    return Some(event)
-                }
+                Notice::Event(
+                    _,
+                    event @ (Event::Key { .. }
+                    | Event::Models { .. }
+                    | Event::Signed { .. }
+                    | Event::SignInPage { .. }),
+                ) => return Some(event),
                 Notice::Event(epoch, event) if epoch == self.epoch => return Some(event),
                 Notice::Event(..) => {}
             }
@@ -305,11 +340,31 @@ impl Keys {
 struct Services {
     keys: Keys,
     connect: Connect,
+    chatgpt: ChatGpt,
+    /// El inicio de sesión que espera al navegador.
+    signing: Arc<Mutex<Option<AbortHandle>>>,
 }
 
 impl Services {
     fn client(&self, provider: &Provider, key: Option<&ApiKey>) -> Result<Client, Failure> {
         (self.connect)(provider, key).map_err(|why| Failure::new(Kind::Broken, why))
+    }
+
+    /// Con qué se firma la petición: la clave, o el permiso de la sesión recién renovado.
+    async fn key(&self, provider: &Provider) -> Result<Option<ApiKey>, Failure> {
+        if provider.signs_in() {
+            return self.chatgpt.token().await.map(Some);
+        }
+        match self.keys.get(provider).await {
+            None if !provider.is_local() => Err(Kind::NoKey.into()),
+            key => Ok(key),
+        }
+    }
+
+    async fn origin(&self, provider: &Provider, key: Option<&ApiKey>) -> Origin {
+        // El permiso cambia cada hora; la cuenta, no.
+        let key = if provider.signs_in() { self.chatgpt.owner().await } else { key.cloned() };
+        Origin { account: provider.account(), key }
     }
 
     async fn models(
@@ -320,25 +375,87 @@ impl Services {
         match provider.protocol {
             Protocol::Anthropic => claude::models(&self.client(provider, key)?).await,
             Protocol::OpenAi => openai::models(provider, key).await,
+            Protocol::ChatGpt => {
+                responses::models(self.chatgpt.api(), key.ok_or(Kind::SignIn)?).await
+            }
         }
     }
 
     async fn ask(&self, ask: &Ask<'_>, heard: &(dyn Fn(Heard) + Sync)) -> Result<Answer, Failure> {
-        let (provider, key) = (&ask.route.provider, ask.origin.key.as_ref());
+        let (provider, key) = (&ask.route.provider, ask.key);
         match provider.protocol {
             Protocol::Anthropic => claude::ask(&self.client(provider, key)?, ask, heard).await,
             Protocol::OpenAi => openai::ask(key, ask, heard).await,
+            Protocol::ChatGpt => responses::ask(self.chatgpt.api(), key, ask, heard).await,
         }
     }
 
     async fn watch(self, providers: Vec<Provider>, out: Out) {
         for provider in providers {
+            if provider.signs_in() {
+                self.look(&provider, &out).await;
+                continue;
+            }
             let state = match self.keys.get(&provider).await {
                 Some(_) => KeyState::Ready { unsaved: None },
                 None => KeyState::Missing,
             };
             out.key(&provider, state);
         }
+    }
+
+    /// Dice si hay sesión, sin preguntar a nadie.
+    async fn look(&self, provider: &Provider, out: &Out) {
+        let state = match self.chatgpt.signed().await {
+            Some(email) => {
+                out.send(Event::Signed { account: provider.account(), email, first: false });
+                KeyState::Ready { unsaved: None }
+            }
+            None => KeyState::Missing,
+        };
+        out.key(provider, state);
+    }
+
+    async fn sign_in(self, provider: Provider, other: bool, out: Out) {
+        out.key(&provider, KeyState::Checking);
+        let account = provider.account();
+        let page = {
+            let (out, account) = (Mutex::new(out.clone()), account.clone());
+            move |url| {
+                let out = out.lock().unwrap_or_else(|e| e.into_inner());
+                out.send(Event::SignInPage { account: account.clone(), url });
+            }
+        };
+        match self.chatgpt.sign_in(other, page).await {
+            Ok(Signed { email, first, unsaved }) => {
+                out.send(Event::Signed { account, email, first });
+                out.key(&provider, KeyState::Ready { unsaved });
+            }
+            // Si había otra sesión, sigue valiendo y es lo que hay que enseñar.
+            Err(_) if self.chatgpt.signed().await.is_some() => self.look(&provider, &out).await,
+            Err(why) => out.key(&provider, KeyState::Rejected(why)),
+        }
+    }
+
+    /// Deja de esperar al navegador. Si había otra sesión, sigue.
+    fn stop_signing(&self) {
+        let mut signing = self.signing.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(task) = signing.take() {
+            task.abort();
+        }
+    }
+
+    async fn sign_out(self, provider: Provider, erase: bool, out: Out) {
+        let state = match self.chatgpt.sign_out(erase).await {
+            Ok(true) => KeyState::Missing,
+            Ok(false) => KeyState::Rejected(
+                "La sesión está cerrada aquí, pero ChatGPT no lo ha confirmado. Puedes quitar \
+                 Origami Patterns en los ajustes de ChatGPT."
+                    .into(),
+            ),
+            Err(why) => KeyState::Rejected(format!("La sesión sigue guardada: {why}.")),
+        };
+        out.key(&provider, state);
     }
 
     async fn save(self, provider: Provider, key: ApiKey, out: Out) {
@@ -366,13 +483,18 @@ impl Services {
 
     async fn discover(self, provider: Provider, key: Option<ApiKey>, out: Out) {
         let key = match key {
-            Some(key) => Some(key),
-            None => self.keys.get(&provider).await,
+            Some(key) => Ok(Some(key)),
+            None if provider.signs_in() => self.key(&provider).await,
+            None => Ok(self.keys.get(&provider).await),
         };
-        let found = self
-            .models(&provider, key.as_ref())
-            .await
-            .map_err(|f| f.explain(&provider.name, provider.is_local(), key.as_ref()));
+        let (key, found) = match key {
+            Ok(key) => {
+                let found = self.models(&provider, key.as_ref()).await;
+                (key, found)
+            }
+            Err(failure) => (None, Err(failure)),
+        };
+        let found = found.map_err(|f| f.explain(&provider.name, provider.is_local(), key.as_ref()));
         out.send(Event::Models { account: provider.account(), found });
     }
 }
@@ -451,8 +573,26 @@ fn aside(order: Order, services: &Services, out: &Out) -> Option<Order> {
         Order::Do(Command::SaveKey { provider, key }) => {
             tokio::spawn(services.save(provider, key, out));
         }
+        Order::Do(Command::ForgetKey(provider)) if provider.signs_in() => {
+            services.stop_signing();
+            tokio::spawn(services.sign_out(provider, true, out));
+        }
         Order::Do(Command::ForgetKey(provider)) => {
             tokio::spawn(services.forget(provider, out));
+        }
+        Order::Do(Command::SignIn { provider, other }) => {
+            services.stop_signing();
+            let signing = services.signing.clone();
+            let task = tokio::spawn(services.sign_in(provider, other, out));
+            *signing.lock().unwrap_or_else(|e| e.into_inner()) = Some(task.abort_handle());
+        }
+        Order::Do(Command::CancelSignIn(provider)) => {
+            services.stop_signing();
+            tokio::spawn(async move { services.look(&provider, &out).await });
+        }
+        Order::Do(Command::SignOut(provider)) => {
+            services.stop_signing();
+            tokio::spawn(services.sign_out(provider, false, out));
         }
         Order::Do(Command::Discover { provider, key }) => {
             tokio::spawn(services.discover(provider, key, out));
@@ -473,29 +613,33 @@ async fn turn(
     conversation: &mut Conversation,
 ) -> End {
     let provider = &route.provider;
-    let key = services.keys.get(provider).await;
-    let failed =
-        |f: Failure| End::Failed(f.explain(&provider.name, provider.is_local(), key.as_ref()));
     if conversation.is_empty() {
         return End::Done;
     }
-    if key.is_none() && !provider.is_local() {
-        return failed(Kind::NoKey.into());
-    }
-    let origin = Origin { account: provider.account(), key: key.clone() };
+    let explain =
+        |f: Failure, key: Option<&ApiKey>| f.explain(&provider.name, provider.is_local(), key);
     let system = format!("{ROLE}{}", mcp_server::INSTRUCTIONS);
     let specs = tools.list();
     for _ in 0..MAX_STEPS {
-        let mut attempt = 0;
+        let (mut attempt, mut renewed) = (0, false);
         let answer = loop {
-            let ask = Ask {
-                route,
-                origin: origin.clone(),
-                system: &system,
-                tools: &specs,
-                turns: conversation.turns(),
+            // Cada vez: una respuesta larga puede durar más que el permiso.
+            let (key, heard) = match services.key(provider).await {
+                Err(failure) => (None, Err(failure)),
+                Ok(key) => {
+                    let ask = Ask {
+                        route,
+                        origin: services.origin(provider, key.as_ref()).await,
+                        key: key.as_ref(),
+                        system: &system,
+                        tools: &specs,
+                        turns: conversation.turns(),
+                    };
+                    let heard = hear(services, &ask, out).await;
+                    (key, heard)
+                }
             };
-            let failure = match hear(services, &ask, out).await {
+            let failure = match heard {
                 Ok(answer) if blank(&answer) && !conversation.after_tools() => Kind::Empty.into(),
                 Ok(Answer { stop: Stop::Failed(kind), usage, .. }) => {
                     out.send(Event::Spent(usage));
@@ -504,12 +648,20 @@ async fn turn(
                 Ok(answer) => break answer,
                 Err(failure) => failure,
             };
+            if failure.kind == Kind::SignIn {
+                // Puede haberse anulado antes de su hora: se renueva una vez.
+                if let (false, Some(key)) = (std::mem::replace(&mut renewed, true), &key) {
+                    services.chatgpt.expire(key).await;
+                    continue;
+                }
+                out.key(provider, KeyState::Missing);
+            }
             let wait = failure.after.unwrap_or(pause * 2u32.pow(attempt));
             if !failure.passes() || attempt == MAX_RETRIES || wait > MAX_PAUSE {
-                return failed(failure);
+                return End::Failed(explain(failure, key.as_ref()));
             }
             attempt += 1;
-            let why = failure.explain(&provider.name, provider.is_local(), key.as_ref()).text;
+            let why = explain(failure, key.as_ref()).text;
             out.send(Event::Retrying { why, attempt, of: MAX_RETRIES });
             tokio::time::sleep(wait).await;
         };
@@ -534,7 +686,7 @@ async fn turn(
             }
         }
     }
-    failed(Kind::Steps.into())
+    End::Failed(explain(Kind::Steps.into(), None))
 }
 
 async fn hear(services: &Services, ask: &Ask<'_>, out: &Out) -> Result<Answer, Failure> {

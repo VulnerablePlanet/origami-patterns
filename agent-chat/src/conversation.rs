@@ -40,6 +40,8 @@ pub(crate) struct Reply {
     pub blocks: Vec<BetaContentBlockParam>,
     /// El razonamiento que DeepSeek pide de vuelta, aunque sea vacío. `None` = no mandó ninguno.
     pub reasoning: Option<String>,
+    /// Lo que contestó por Responses, tal cual: su razonamiento cifrado vuelve sin tocarlo.
+    pub items: Vec<Value>,
 }
 
 pub(crate) enum Turn {

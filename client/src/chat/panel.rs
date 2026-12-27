@@ -29,6 +29,10 @@ pub enum Ask {
     Close,
 }
 
+/// Donde se ve lo gastado del plan de ChatGPT y se ponen límites a cada aplicación.
+pub(super) const USAGE_PAGE: &str = "https://chatgpt.com/settings/usage";
+pub(super) const MANAGE_USAGE: &str = "Gestionar el uso";
+
 const IDEAS: [&str; 3] = [
     "Diseña un zorro con la cola larga",
     "Dibuja un teselado Miura de 4 por 4",
@@ -81,7 +85,7 @@ fn header(ui: &mut egui::Ui, view: &ChatView, asks: &mut Vec<Ask>) {
 }
 
 pub(super) fn unsaved_text(why: &str) -> String {
-    format!("La clave vale hasta que cierres la aplicación: {why}.")
+    format!("Se olvidará al cerrar la aplicación: {why}.")
 }
 
 fn warning(ui: &egui::Ui, text: &str) -> egui::RichText {
@@ -188,6 +192,12 @@ fn composer(
                 }
             });
         });
+        if route.is_some_and(|r| r.provider.signs_in()) {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("Usando tu plan de ChatGPT");
+                ui.hyperlink_to(MANAGE_USAGE, USAGE_PAGE);
+            });
+        }
         let spent = view.spent();
         if spent.tokens > 0 {
             ui.weak(spent_text(spent)).on_hover_text(
@@ -214,12 +224,15 @@ fn blocked(ui: &mut egui::Ui, view: &mut ChatView, block: &Block) -> Option<Ask>
         let (icon, text) = match block {
             Block::NoProvider => (icons::ADD, "Añadir proveedor"),
             Block::NoModel => (icons::MODELS, "Elegir modelo"),
+            Block::SignIn { .. } => (icons::KEY, "Entrar"),
             _ => (icons::KEY, "Revisar la clave"),
         };
         if ui.add(icons::primary(ui, icon, text)).clicked() {
             match block {
                 Block::NoProvider => ask = Some(Ask::AddProvider),
-                Block::Key { provider, .. } => ask = Some(Ask::Edit(provider.clone())),
+                Block::Key { provider, .. } | Block::SignIn { provider, .. } => {
+                    ask = Some(Ask::Edit(provider.clone()))
+                }
                 _ => view.open_picker = true,
             }
         }
@@ -517,6 +530,9 @@ fn messages(
             }
             Some(ProblemAct::Fix(Fix::OtherModel)) => view.open_picker = true,
             Some(ProblemAct::Fix(Fix::NewChat)) => asks.push(Ask::New),
+            Some(ProblemAct::Fix(Fix::Usage)) => {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(USAGE_PAGE));
+            }
             Some(ProblemAct::Fix(Fix::Retry)) | None => {}
         }
         if view.tree_waits() {
@@ -612,6 +628,7 @@ fn paint_problem(ui: &mut egui::Ui, problem: &Problem, retry: bool) -> Option<Pr
             Fix::Settings => Some((icons::KEY, "Revisar el proveedor")),
             Fix::OtherModel => Some((icons::MODELS, "Elegir otro modelo")),
             Fix::NewChat => Some((icons::NEW_CHAT, "Conversación nueva")),
+            Fix::Usage => Some((icons::STATUS, MANAGE_USAGE)),
         };
         if let Some((icon, text)) = fix {
             if ui.button(icons::with_text(icon, text)).clicked() {

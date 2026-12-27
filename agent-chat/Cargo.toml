@@ -22,7 +22,10 @@ reqwest = { version = "0.13", default-features = false, features = ["rustls-no-p
 base64 = "0.22"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+# Para «Continuar con ChatGPT»: azar, resumen y firma. La misma que ya cifra las conexiones.
+ring = "0.17"
+# `net` e `io-util`: la vuelta del navegador al terminar de entrar.
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
 anthropic = { version = "0.5", default-features = false, features = ["test-util"] }

@@ -5,7 +5,7 @@ use agent_chat::{ApiKey, Command, KeyState, ModelInfo, Problem, Protocol, Provid
 use bevy_egui::egui;
 
 use super::commands::plain;
-use super::panel::{unsaved_text, Ask};
+use super::panel::{unsaved_text, Ask, MANAGE_USAGE, USAGE_PAGE};
 use super::{picker, ChatRes};
 use crate::icons;
 use crate::settings::Preferences;
@@ -30,6 +30,9 @@ pub struct Form {
     url: String,
     key: String,
     show_key: bool,
+    /// Con quién se ha entrado y la página para entrar. Se ponen al día al pintar.
+    email: Option<String>,
+    page: Option<String>,
     /// Todos los que se conocen, y si se van a usar.
     models: Vec<(ModelInfo, bool)>,
     filter: String,
@@ -57,6 +60,8 @@ struct Errors {
 enum FormAsk {
     Do(Box<Command>),
     Save(Provider, Option<ApiKey>),
+    /// Ir a «Agentes».
+    Agents,
     Cancel,
 }
 
@@ -71,6 +76,8 @@ impl Form {
             url: String::new(),
             key: String::new(),
             show_key: false,
+            email: None,
+            page: None,
             models: Vec::new(),
             filter: String::new(),
             manual: String::new(),
@@ -152,7 +159,11 @@ impl Form {
                     && !p.is_local()
                     && self.old.as_ref().is_none_or(|old| old.account() != p.account()) =>
             {
-                errors.key = Some("Escribe la clave de API.".into());
+                errors.key = Some(if p.signs_in() {
+                    format!("Entra antes con tu cuenta de {}.", p.name)
+                } else {
+                    "Escribe la clave de API.".into()
+                });
             }
             _ => {}
         }
@@ -229,6 +240,14 @@ impl ChatRes {
             ui.colored_label(theme::of(ui.ctx()).warning, why);
             return;
         }
+        if let Some((url, opened)) = &mut self.view.page {
+            if !std::mem::replace(opened, true) {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(url.clone()));
+            }
+        }
+        if self.view.welcome {
+            self.view.welcome = !welcome(ui.ctx());
+        }
         // Que ni la barra de desplazamiento ni un texto largo empujen los botones.
         ui.set_width(ui.available_width() - 12.0);
         ui.add_space(4.0);
@@ -296,11 +315,24 @@ impl ChatRes {
                 self.send(Command::Watch(vec![provider.clone()]));
             }
         }
-        let state = provider.and_then(|p| self.view.key(&p).cloned());
+        form.email = provider.as_ref().and_then(|p| self.view.email(p)).map(str::to_string);
+        form.page = self.view.page.as_ref().map(|(url, _)| url.clone());
+        let state = provider.as_ref().and_then(|p| self.view.key(p).cloned());
         match form_card(ui, &mut form, &self.providers, state.as_ref()) {
             None => {}
             Some(FormAsk::Do(command)) => self.send(*command),
-            Some(FormAsk::Cancel) => return None,
+            Some(FormAsk::Agents) => self.to_agents = true,
+            Some(FormAsk::Cancel) => {
+                // Lo que no se ha guardado no deja una sesión abierta detrás.
+                if let Some(provider) = provider.filter(Provider::signs_in) {
+                    if state == Some(KeyState::Checking) {
+                        self.send(Command::CancelSignIn(provider));
+                    } else if form.old.is_none() && self.view.has_key(&provider) {
+                        self.send(Command::SignOut(provider));
+                    }
+                }
+                return None;
+            }
             Some(FormAsk::Save(provider, key)) => {
                 self.save(form.old, provider, key, prefs);
                 return None;
@@ -411,7 +443,12 @@ impl ChatRes {
                 });
             });
             if deleting {
-                ui.label(format!("¿Eliminar {}? Se borra también su clave.", provider.name));
+                let too = if provider.signs_in() {
+                    "Se cierra también la sesión."
+                } else {
+                    "Se borra también su clave."
+                };
+                ui.label(format!("¿Eliminar {}? {too}", provider.name));
             } else if !fine {
                 ui.add(egui::Label::new(egui::RichText::new(&status).color(color)).wrap());
             } else {
@@ -438,8 +475,17 @@ fn status(
     provider: &Provider,
     key: Option<&KeyState>,
 ) -> (egui::Color32, String, bool) {
+    let account = provider.signs_in();
     match key {
         Some(KeyState::Ready { unsaved: Some(why) }) => (p.warning, unsaved_text(why), false),
+        Some(KeyState::Ready { .. }) if account => (p.ok, "Listo: has entrado".into(), true),
+        None if account => (p.text_weak, "Buscando tu cuenta…".into(), true),
+        Some(KeyState::Checking) if account => {
+            (p.text_weak, "Esperando al navegador…".into(), true)
+        }
+        Some(KeyState::Missing) if account => {
+            (p.warning, "Pulsa «Editar» para entrar con tu cuenta".into(), false)
+        }
         Some(KeyState::Ready { .. }) => (p.ok, "Listo: clave guardada".into(), true),
         Some(KeyState::Rejected(why)) => (p.error, why.clone(), false),
         _ if provider.is_local() => (p.ok, "Listo: está en tu red y no pide clave".into(), true),
@@ -543,7 +589,7 @@ fn form_body(
                 });
         });
         let example = match form.protocol {
-            Protocol::OpenAi => "https://ejemplo.com/v1",
+            Protocol::OpenAi | Protocol::ChatGpt => "https://ejemplo.com/v1",
             Protocol::Anthropic => "https://ejemplo.com",
         };
         let url = egui::TextEdit::singleline(&mut form.url).hint_text(example);
@@ -561,8 +607,23 @@ fn form_body(
     }
 
     let provider = form.provider();
+    if provider.as_ref().is_ok_and(Provider::official)
+        && ui
+            .link("¿Tienes una suscripción de Claude? Conecta Claude Code")
+            .on_hover_text("Con tu suscripción se usa desde Claude Code, no desde este chat")
+            .clicked()
+    {
+        ask = Some(FormAsk::Agents);
+    }
     let local = provider.as_ref().is_ok_and(Provider::is_local);
-    let typing = key_field(ui, form, saved, local, &mut ask);
+    let signs_in = provider.as_ref().is_ok_and(Provider::signs_in);
+    let typing = match &provider {
+        Ok(provider) if signs_in => {
+            account_field(ui, form, provider, state, &mut ask);
+            false
+        }
+        _ => key_field(ui, form, saved, local, &mut ask),
+    };
     error(ui, &mut form.reveal, errors.key.take());
     if let Ok(provider) = &provider {
         let text = format!(
@@ -588,12 +649,18 @@ fn form_body(
             find = ui
                 .add_enabled(can, egui::Button::new("Buscar modelos disponibles"))
                 .on_hover_text("Gratis: solo pregunta qué modelos hay")
-                .on_disabled_hover_text("Completa antes la dirección y la clave")
+                .on_disabled_hover_text(if signs_in {
+                    "Entra antes con tu cuenta"
+                } else {
+                    "Completa antes la dirección y la clave"
+                })
                 .clicked();
         });
     });
     // Con uno del catálogo no hace falta ni pulsarlo.
-    let alone = form.preset.is_some() && form.models.is_empty() && !form.asked && !typing;
+    // Los del plan dependen de la cuenta: se miran cada vez.
+    let empty = form.models.is_empty() || signs_in;
+    let alone = form.preset.is_some() && empty && !form.asked && !typing;
     if let (true, Ok(provider), None) = (can && (find || alone), &provider, &form.asking) {
         form.asked = true;
         form.asking = Some(provider.account());
@@ -642,7 +709,7 @@ fn tabs(ui: &mut egui::Ui, form: &mut Form) {
         "Conecta un servidor propio, un intermediario o cualquier API compatible con OpenAI o con \
          Anthropic."
     } else {
-        "Elige un proveedor de la lista y pon su clave de API."
+        "Elige un proveedor de la lista y pon su clave de API, o entra con tu cuenta de ChatGPT."
     };
     ui.add(egui::Label::new(egui::RichText::new(help).weak()).wrap());
 }
@@ -665,6 +732,98 @@ fn choose_preset(ui: &mut egui::Ui, form: &mut Form, providers: &Providers) {
     if let Some(preset) = chosen.filter(|c| form.preset != Some(*c)) {
         *form = Form::from_preset(preset);
     }
+}
+
+/// En lugar de la clave: entrar con la cuenta, en el navegador.
+fn account_field(
+    ui: &mut egui::Ui,
+    form: &mut Form,
+    provider: &Provider,
+    state: Option<&KeyState>,
+    ask: &mut Option<FormAsk>,
+) {
+    let mut run = |command| *ask = Some(FormAsk::Do(Box::new(command)));
+    let sign_in = |other| Command::SignIn { provider: provider.clone(), other };
+    let mut other = false;
+    match state {
+        None => {
+            ui.weak("Buscando tu cuenta…");
+        }
+        Some(KeyState::Checking) => {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(14.0));
+                ui.label("Termina de entrar en el navegador.");
+            });
+            ui.horizontal(|ui| {
+                if ui.button("Dejar de esperar").clicked() {
+                    run(Command::CancelSignIn(provider.clone()));
+                }
+                if let Some(page) = &form.page {
+                    ui.hyperlink_to("Abrir la página otra vez", page)
+                        .on_hover_text("Si no se ha abierto sola");
+                }
+            });
+        }
+        Some(KeyState::Ready { unsaved }) => {
+            let who = match &form.email {
+                Some(email) => format!("Has entrado como {email}."),
+                None => "Has entrado con tu cuenta.".to_string(),
+            };
+            ui.add(egui::Label::new(who).wrap());
+            if let Some(why) = unsaved {
+                ui.colored_label(theme::of(ui.ctx()).warning, unsaved_text(why));
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Cerrar sesión").clicked() {
+                    run(Command::SignOut(provider.clone()));
+                }
+                other = ui.button("Usar otra cuenta").clicked();
+                ui.hyperlink_to(MANAGE_USAGE, USAGE_PAGE);
+            });
+        }
+        Some(KeyState::Missing | KeyState::Rejected(_)) => {
+            let failed = if let Some(KeyState::Rejected(why)) = state { Some(why) } else { None };
+            if let Some(why) = failed {
+                let why = egui::RichText::new(why).color(theme::of(ui.ctx()).error);
+                ui.add(egui::Label::new(why).wrap());
+            }
+            ui.horizontal(|ui| {
+                let text = format!("Continuar con {}", provider.name);
+                if ui.add(icons::primary(ui, icons::KEY, &text)).clicked() {
+                    run(sign_in(false));
+                    form.asked = false;
+                }
+                if failed.is_some() || form.email.is_some() {
+                    other = ui.button("Usar otra cuenta").clicked();
+                }
+            });
+        }
+    }
+    if other {
+        run(sign_in(true));
+        form.asked = false;
+    }
+}
+
+/// La primera vez que se entra. `true` = ya lo ha leído.
+fn welcome(ctx: &egui::Context) -> bool {
+    let modal = egui::Modal::new(egui::Id::new("plan_de_chatgpt")).show(ctx, |ui| {
+        ui.set_max_width(360.0);
+        ui.heading("Estás usando tu plan de ChatGPT");
+        ui.add_space(6.0);
+        ui.label(
+            "Lo que pidas en el chat con sus modelos cuenta para los límites de tu plan. En los \
+             ajustes de ChatGPT ves lo gastado y puedes ponerle un límite a esta aplicación.",
+        );
+        ui.add_space(12.0);
+        ui.horizontal(|ui| {
+            let read = ui.add(icons::primary(ui, icons::CHECK, "Entendido")).clicked();
+            ui.hyperlink_to(MANAGE_USAGE, USAGE_PAGE);
+            read
+        })
+        .inner
+    });
+    modal.inner || modal.should_close()
 }
 
 /// Devuelve si se está escribiendo en él.
@@ -919,6 +1078,54 @@ mod tests {
     fn la_clave_escrita_no_pasa_a_otro() {
         assert_eq!(filled().key, "sk-secreta");
         assert_eq!(Form::from_preset(preset("openai")).key, "");
+    }
+
+    /// GARANTIZA que con ChatGPT no se pide clave ni se guarda sin haber entrado, que al entrar se
+    /// buscan sus modelos solos y que cada estado se pinta.
+    #[test]
+    fn con_chatgpt_se_entra_en_vez_de_poner_una_clave() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(theme::fonts());
+        let all = Providers::default();
+        let mut form = Form::from_preset(preset("chatgpt"));
+        form.models.push((ModelInfo::new("gpt-b"), true));
+        assert!(form.check(&all, false).unwrap_err().key.unwrap().contains("ChatGPT"));
+        assert!(form.check(&all, true).is_ok());
+        form.page = Some("https://auth.openai.com/x".into());
+        form.email = Some("ana@ejemplo.com".into());
+        let mut asks = Vec::new();
+        for state in [
+            None,
+            Some(KeyState::Missing),
+            Some(KeyState::Rejected("No.".into())),
+            Some(KeyState::Checking),
+            Some(KeyState::Ready { unsaved: Some("no hay almacén".into()) }),
+        ] {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    asks.extend(form_card(ui, &mut form, &all, state.as_ref()));
+                });
+            });
+        }
+        let [FormAsk::Do(command)] = &asks[..] else { panic!("{}", asks.len()) };
+        assert!(matches!(**command, Command::Discover { key: None, .. }));
+    }
+
+    /// GARANTIZA que al entrar deja de esperarse al navegador, se sabe con qué cuenta y se avisa la
+    /// primera vez.
+    #[test]
+    fn entrar_se_nota_en_la_ventana() {
+        let mut view = crate::chat::view::ChatView::default();
+        let provider = preset("chatgpt").provider();
+        let account = provider.account();
+        let url = "https://auth.openai.com/x".to_string();
+        view.apply(agent_chat::Event::SignInPage { account: account.clone(), url });
+        assert!(view.page.is_some());
+        let email = Some("ana@ejemplo.com".to_string());
+        view.apply(agent_chat::Event::Signed { account: account.clone(), email, first: true });
+        view.apply(agent_chat::Event::Key { account, state: KeyState::Ready { unsaved: None } });
+        assert!(view.page.is_none() && view.welcome && view.usable(&provider));
+        assert_eq!(view.email(&provider), Some("ana@ejemplo.com"));
     }
 
     /// GARANTIZA que con uno del catálogo se buscan los modelos solos y UNA vez, y no mientras no

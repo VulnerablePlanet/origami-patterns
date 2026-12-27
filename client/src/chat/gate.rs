@@ -16,6 +16,11 @@ pub enum Block {
         provider: String,
         why: String,
     },
+    /// Hay que entrar con la cuenta.
+    SignIn {
+        provider: String,
+        why: String,
+    },
 }
 
 impl Block {
@@ -24,7 +29,7 @@ impl Block {
             Block::NoProvider => "Añade un proveedor de modelos para empezar.",
             Block::NoModel => "Elige un modelo para empezar.",
             Block::Wait(text) => text,
-            Block::Key { why, .. } => why,
+            Block::Key { why, .. } | Block::SignIn { why, .. } => why,
         }
     }
 }
@@ -44,6 +49,17 @@ pub fn check<'a>(
         return Ok(route);
     }
     let name = &provider.name;
+    if provider.signs_in() {
+        let sign_in = |why| Block::SignIn { provider: provider.id.clone(), why };
+        return Err(match view.key(provider) {
+            None => Block::Wait(format!("Buscando tu cuenta de {name}.")),
+            Some(KeyState::Checking) => {
+                Block::Wait(format!("Termina de entrar en {name} en el navegador."))
+            }
+            Some(KeyState::Rejected(why)) => sign_in(why.clone()),
+            _ => sign_in(format!("Entra con tu cuenta de {name} para usar tu plan.")),
+        });
+    }
     let key = |why: String| Block::Key { provider: provider.id.clone(), why };
     Err(match view.key(provider) {
         None => Block::Wait(format!("Buscando la clave de {name}.")),

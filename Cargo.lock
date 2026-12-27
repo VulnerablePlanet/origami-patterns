@@ -103,6 +103,7 @@ dependencies = [
  "keyring",
  "mcp-server",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

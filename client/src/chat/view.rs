@@ -38,6 +38,12 @@ pub enum ToolState {
 pub struct ChatView {
     /// Por cuenta ([`Provider::account`]). La que falta aún no se ha leído del almacén.
     keys: HashMap<String, KeyState>,
+    /// El correo con el que se ha entrado, por cuenta.
+    people: HashMap<String, String>,
+    /// La página para entrar, mientras se espera al navegador, y si ya se ha abierto.
+    pub(super) page: Option<(String, bool)>,
+    /// Acaba de entrar por primera vez: hay que contarle qué se gasta.
+    pub(super) welcome: bool,
     /// El chat no puede funcionar, y por qué.
     pub(super) broken: Option<String>,
     entries: Vec<Entry>,
@@ -70,6 +76,10 @@ pub struct ChatView {
 impl ChatView {
     pub fn key(&self, provider: &Provider) -> Option<&KeyState> {
         self.keys.get(&provider.account())
+    }
+
+    pub fn email(&self, provider: &Provider) -> Option<&str> {
+        self.people.get(&provider.account()).map(String::as_str)
     }
 
     pub fn has_key(&self, provider: &Provider) -> bool {
@@ -176,7 +186,16 @@ impl ChatView {
         match event {
             Event::Key { account, state } => {
                 self.focus |= matches!(state, KeyState::Ready { .. });
+                self.page = None;
                 self.keys.insert(account, state);
+            }
+            Event::SignInPage { url, .. } => self.page = Some((url, false)),
+            Event::Signed { account, email, first } => {
+                self.welcome |= first;
+                match email {
+                    Some(email) => self.people.insert(account, email),
+                    None => self.people.remove(&account),
+                };
             }
             // Es del formulario de los ajustes.
             Event::Models { .. } => {}

@@ -103,7 +103,7 @@ fn reply(origin: Origin, message: BetaMessage) -> Reply {
         })
         .map(|(_, block)| block.into())
         .collect();
-    Reply { origin, text, calls, blocks, reasoning: None }
+    Reply { origin, text, calls, blocks, reasoning: None, items: Vec::new() }
 }
 
 fn request(ask: &Ask) -> MessageCreateParams {

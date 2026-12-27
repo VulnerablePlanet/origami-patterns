@@ -11,6 +11,7 @@ use serde_json::Value;
 use crate::model::Model;
 
 const ANTHROPIC: &str = "anthropic";
+pub(crate) const CHATGPT: &str = "chatgpt";
 const ANTHROPIC_URL: &str = "https://api.anthropic.com";
 
 /// Cómo se le habla.
@@ -22,15 +23,19 @@ pub enum Protocol {
     OpenAi,
     /// La API de mensajes de Anthropic.
     Anthropic,
+    /// El plan de ChatGPT del usuario, sin clave: se entra con el navegador.
+    ChatGpt,
 }
 
 impl Protocol {
+    /// Los que se pueden elegir para un servicio propio.
     pub const ALL: [Protocol; 2] = [Protocol::OpenAi, Protocol::Anthropic];
 
     pub fn label(self) -> &'static str {
         match self {
             Protocol::OpenAi => "OpenAI Chat Completions",
             Protocol::Anthropic => "Anthropic Messages",
+            Protocol::ChatGpt => "ChatGPT",
         }
     }
 }
@@ -93,6 +98,11 @@ impl Provider {
         self.protocol == Protocol::Anthropic && self.url == ANTHROPIC_URL
     }
 
+    /// ¿Se entra con una cuenta, en vez de poner una clave?
+    pub fn signs_in(&self) -> bool {
+        self.protocol == Protocol::ChatGpt
+    }
+
     /// Lo que se sabe de él; `None` = es uno propio del usuario.
     pub fn preset(&self) -> Option<&'static Preset> {
         CATALOG.iter().find(|p| p.url == self.url && p.protocol == self.protocol)
@@ -151,7 +161,7 @@ pub fn clean_url(text: &str, protocol: Protocol) -> Result<String, String> {
     }
     // Lo que se copia de la documentación suele traer la ruta entera.
     let (tails, version): (&[&str], &str) = match protocol {
-        Protocol::OpenAi => (&["/chat/completions", "/models"], ""),
+        Protocol::OpenAi | Protocol::ChatGpt => (&["/chat/completions", "/models"], ""),
         // El SDK añade «/v1/messages».
         Protocol::Anthropic => (&["/messages", "/models"], "/v1"),
     };
@@ -175,7 +185,7 @@ pub struct Preset {
     pub name: &'static str,
     pub protocol: Protocol,
     pub url: &'static str,
-    /// Dónde se crea la clave. `None` = no hace falta.
+    /// Dónde se crea la clave. `None` = no hace falta, o se entra con una cuenta.
     pub keys: Option<&'static str>,
     /// Lo que conviene saber.
     pub note: Option<&'static str>,
@@ -197,7 +207,7 @@ impl Preset {
 }
 
 /// Por orden alfabético.
-pub static CATALOG: [Preset; 22] = [
+pub static CATALOG: [Preset; 23] = [
     Preset {
         id: "anthropic",
         name: "Anthropic",
@@ -221,6 +231,14 @@ pub static CATALOG: [Preset; 22] = [
         url: "https://api.cerebras.ai/v1",
         keys: Some("https://cloud.cerebras.ai"),
         note: None,
+    },
+    Preset {
+        id: CHATGPT,
+        name: "ChatGPT",
+        protocol: Protocol::ChatGpt,
+        url: "https://api.openai.com/v1",
+        keys: None,
+        note: Some("Usa tu plan Plus o Pro de ChatGPT, sin clave de API. Lo que pidas aquí cuenta para los límites de tu plan."),
     },
     Preset {
         id: "deepseek",
@@ -441,6 +459,10 @@ impl Providers {
             return;
         }
         provider.url = url;
+        // Solo el del catálogo: con otro nombre u otra dirección no es ChatGPT.
+        if provider.signs_in() && provider.preset().is_none_or(|p| p.id != provider.id) {
+            return;
+        }
         if let Some(preset) = provider.preset().filter(|p| p.id == provider.id) {
             provider.name = preset.name.into();
         }
@@ -550,6 +572,18 @@ mod tests {
         assert_eq!(all, Providers::default());
     }
 
+    /// GARANTIZA que nadie se hace pasar por ChatGPT desde el archivo de preferencias.
+    #[test]
+    fn chatgpt_es_solo_el_del_catalogo() {
+        let real = CATALOG.iter().find(|p| p.id == CHATGPT).unwrap().provider();
+        let mut all = Providers::default();
+        all.put(Provider { url: "https://malo.com/v1".into(), ..real.clone() });
+        all.put(Provider { id: "otro".into(), ..real.clone() });
+        assert!(all.all().is_empty());
+        all.put(real);
+        assert_eq!(Providers::from_json(&all.to_json()), all);
+    }
+
     /// GARANTIZA que cada proveedor del catálogo se reconoce y que su dirección vale tal cual.
     #[test]
     fn el_catalogo_es_coherente() {
@@ -557,7 +591,8 @@ mod tests {
             let provider = preset.provider();
             assert_eq!(clean_url(preset.url, preset.protocol).as_deref(), Ok(preset.url));
             assert_eq!(provider.preset(), Some(preset));
-            assert_eq!(provider.is_local(), preset.keys.is_none(), "{}", preset.name);
+            let keyless = provider.is_local() || provider.signs_in();
+            assert_eq!(keyless, preset.keys.is_none(), "{}", preset.name);
             assert_eq!(CATALOG.iter().filter(|p| p.id == preset.id).count(), 1);
         }
         assert!(CATALOG.is_sorted_by_key(|p| p.name.to_lowercase()));
