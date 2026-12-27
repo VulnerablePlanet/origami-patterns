@@ -62,6 +62,8 @@ the user corrects them over it. Let them review it before design_from_tree witho
 - If assign_folds fails on a pattern that is drawn or imported, call suggest_fixes: it finds the \
 creases that are missing, the reference lines that should fold and the points off the grid. Tell \
 the user what it proposes and accept_fixes what they want, then assign_folds again.\n\
+- To make lines exactly parallel, symmetric or at an angle, use constrain in edit_document instead \
+of computing coordinates.\n\
 - Put separate things (texture, construction lines) in their own layer, with add_layer in \
 edit_document. The layers the user locked are theirs: never ask to work around them.\n\
 - Before a risky edit, try it with edit_document and dry_run=true: it shows the problems it would \
@@ -277,7 +279,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Draw, change, move, copy, repeat, split or delete lines, or construct a fold from what it does (bring this point onto that line). Also organizes layers, sets the grid and cuts the paper. Applies the whole batch or nothing, as one undo step. Returns the ids of new lines in order. With dry_run=true nothing changes and you get the problems the edit would cause (new_problems) and how many it would fix.",
+        description = "Draw, change, move, copy, repeat, split or delete lines, or construct a fold from what it does (bring this point onto that line). Also moves lines to meet geometric rules (constrain), organizes layers, sets the grid and guides, and cuts the paper. Applies the whole batch or nothing, as one undo step. Returns the ids of new lines in order. With dry_run=true nothing changes and you get the problems the edit would cause (new_problems) and how many it would fix.",
         annotations(title = "Edit pattern", destructive_hint = false, open_world_hint = false)
     )]
     pub(crate) async fn edit_document(&self, Parameters(args): Parameters<EditArgs>) -> Answer {

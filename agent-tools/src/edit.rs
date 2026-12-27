@@ -10,6 +10,7 @@ use engine::planar::SegmentAssignment;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::constrain::{self, Rule};
 use crate::error::{ErrorCode, ToolError};
 
 /// Operaciones por llamada. Más que cualquier lote razonable; acota lo que ocupa el fotograma.
@@ -82,6 +83,15 @@ pub enum Axis {
     Vertical,
     /// The horizontal line y = position.
     Horizontal,
+}
+
+impl From<Axis> for GuideAxis {
+    fn from(axis: Axis) -> GuideAxis {
+        match axis {
+            Axis::Vertical => GuideAxis::Vertical,
+            Axis::Horizontal => GuideAxis::Horizontal,
+        }
+    }
 }
 
 /// One edit. Points snap to nearby existing vertices, crossings, grid nodes, paper edges and lines.
@@ -208,6 +218,34 @@ pub enum EditOp {
         from: Pt,
         to: Pt,
     },
+    /// Make lines parallel, equal to a length, symmetric... by moving them as little as possible.
+    /// Lines that touch stay joined and ends on the paper edge slide along it. The rules stay in
+    /// the pattern: after moving lines, call it without rules to apply them again. Fails, changing
+    /// nothing, if they cannot all be true.
+    Constrain {
+        #[serde(default)]
+        rules: Vec<Rule>,
+        /// Lines that must not move.
+        #[serde(default)]
+        keep: Vec<ElementId>,
+    },
+    /// Forget rules by their number in constraints of get_document. Moves nothing.
+    RemoveConstraints {
+        numbers: Vec<usize>,
+    },
+    /// Put an alignment guide for the user's mouse: x = position (vertical) or y = position
+    /// (horizontal). It is not a line and never folds.
+    AddGuide {
+        axis: Axis,
+        position: f64,
+    },
+    MoveGuide {
+        id: u64,
+        position: f64,
+    },
+    RemoveGuide {
+        id: u64,
+    },
 }
 
 /// A straight line through two points.
@@ -322,11 +360,7 @@ fn apply_one(
                 Axis::Vertical => (2.0 * position - p.0, p.1),
                 Axis::Horizontal => (p.0, 2.0 * position - p.1),
             };
-            let axis = match axis {
-                Axis::Vertical => GuideAxis::Vertical,
-                Axis::Horizontal => GuideAxis::Horizontal,
-            };
-            transform(doc, ids, image, |d| d.mirror_elements(ids, axis, *position))?
+            transform(doc, ids, image, |d| d.mirror_elements(ids, (*axis).into(), *position))?
         }
         EditOp::Delete { ids } => {
             require_editable(doc, ids)?;
@@ -421,6 +455,58 @@ fn apply_one(
             });
         }
         EditOp::CutPaper { from, to } => cut_paper(doc, *from, *to)?,
+        EditOp::Constrain { rules, keep } => constrain::constrain(doc, rules, keep)?,
+        EditOp::RemoveConstraints { numbers } => remove_constraints(doc, numbers)?,
+        EditOp::AddGuide { axis, position } => {
+            on_axis(doc, (*axis).into(), *position)?;
+            doc.add_guide((*axis).into(), *position);
+        }
+        EditOp::MoveGuide { id, position } => {
+            let axis = guide_axis(doc, *id)?;
+            on_axis(doc, axis, *position)?;
+            doc.set_guide_position(*id, *position).map_err(document_error)?;
+        }
+        EditOp::RemoveGuide { id } => {
+            guide_axis(doc, *id)?;
+            doc.remove_guide(*id).map_err(document_error)?;
+        }
+    }
+    Ok(())
+}
+
+fn guide_axis(doc: &EditorDocument, id: u64) -> Result<GuideAxis, ToolError> {
+    let found = doc.guides().iter().find(|g| g.id == id).map(|g| g.axis);
+    found.ok_or_else(|| ToolError::new(ErrorCode::NotFound, format!("no existe la guía {id}.")))
+}
+
+/// El documento la recortaría al papel sin decirlo.
+fn on_axis(doc: &EditorDocument, axis: GuideAxis, position: f64) -> Result<(), ToolError> {
+    let (w, h) = doc.paper_extent();
+    let most = if axis == GuideAxis::Vertical { w } else { h };
+    if (0.0..=most).contains(&position) {
+        return Ok(());
+    }
+    Err(ToolError::invalid(format!("la guía se sale del papel: position va de 0 a {most}.")))
+}
+
+fn remove_constraints(doc: &mut EditorDocument, numbers: &[usize]) -> Result<(), ToolError> {
+    let count = doc.constraints().len();
+    let mut numbers = numbers.to_vec();
+    numbers.sort_unstable();
+    numbers.dedup();
+    if numbers.is_empty() {
+        return Err(ToolError::invalid("numbers está vacío."));
+    }
+    // De la última a la primera: quitar una corre a las de detrás.
+    for n in numbers.into_iter().rev() {
+        let Some(c) = n.checked_sub(1).and_then(|i| doc.constraints().get(i)) else {
+            return Err(ToolError::new(
+                ErrorCode::NotFound,
+                format!("no existe la restricción {n}; hay {count}."),
+            ));
+        };
+        require_editable(doc, &c.referenced_elements())?;
+        doc.remove_constraint(n - 1);
     }
     Ok(())
 }
@@ -676,7 +762,7 @@ fn transform(
     Ok(())
 }
 
-fn missing(id: ElementId) -> ToolError {
+pub(crate) fn missing(id: ElementId) -> ToolError {
     ToolError::new(ErrorCode::NotFound, format!("no existe el elemento {id}."))
 }
 
@@ -707,7 +793,7 @@ fn document_error(e: DocumentError) -> ToolError {
     }
 }
 
-fn paper_side(doc: &EditorDocument) -> f64 {
+pub(crate) fn paper_side(doc: &EditorDocument) -> f64 {
     let (w, h) = doc.paper_extent();
     w.max(h)
 }

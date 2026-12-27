@@ -1,15 +1,17 @@
 //! Lo que el agente LEE: resumido y paginado. Un patrón de la comunidad pasa de 800 trazos;
 //! volcarlo entero en cada llamada llenaría el contexto del agente sin que lo haya pedido.
 
+use editor_core::constraints::{holds, Constraint};
 use editor_core::document::{
-    EditorDocument, Element, ElementId, ElementKind, FoldState, Layer, Paper,
+    EditorDocument, Element, ElementId, ElementKind, FoldState, Guide, GuideAxis, Layer, Paper,
 };
 use engine::planar::SegmentAssignment;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::constrain::Rule;
 pub use crate::edit::LineKind;
-use crate::edit::Pt;
+use crate::edit::{Axis, Pt};
 use crate::error::ToolError;
 
 pub const DEFAULT_LIMIT: usize = 100;
@@ -60,6 +62,12 @@ pub struct DocumentView {
     /// Solo si hay más de una o alguna no se puede editar.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub layers: Vec<LayerView>,
+    /// Las guías del usuario, con la primera página de trazos.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub guides: Vec<GuideView>,
+    /// Lo que se les ha pedido a las líneas, también con la primera página.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<ConstraintView>,
     /// El árbol del que sale el patrón; solo con la primera página de trazos y si hay uno.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tree: Option<TreeView>,
@@ -96,6 +104,43 @@ pub struct LayerView {
     /// Donde van las líneas nuevas.
     pub active: bool,
     pub lines: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct GuideView {
+    pub id: u64,
+    pub axis: Axis,
+    pub position: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct ConstraintView {
+    /// Con el que se quita.
+    pub number: usize,
+    #[serde(flatten)]
+    pub rule: Rule,
+    /// `false`: se ha movido algo y ya no se cumple.
+    pub holds: bool,
+}
+
+fn guides(doc: &EditorDocument) -> Vec<GuideView> {
+    let view = |g: &Guide| {
+        let axis = match g.axis {
+            GuideAxis::Vertical => Axis::Vertical,
+            GuideAxis::Horizontal => Axis::Horizontal,
+        };
+        GuideView { id: g.id, axis, position: g.position }
+    };
+    doc.guides().iter().map(view).collect()
+}
+
+fn constraints(doc: &EditorDocument) -> Vec<ConstraintView> {
+    let view = |(i, c): (usize, &Constraint)| ConstraintView {
+        number: i + 1,
+        rule: (*c).into(),
+        holds: holds(doc, c),
+    };
+    doc.constraints().iter().enumerate().map(view).collect()
 }
 
 /// Una aleta: el papel que acaba siendo una punta de la figura.
@@ -303,6 +348,8 @@ pub fn document_view(
             GridView { vertical: g.vertical, horizontal: g.horizontal, diagonal: g.diag45 }
         }),
         layers: layers(doc),
+        guides: if first { guides(doc) } else { Vec::new() },
+        constraints: if first { constraints(doc) } else { Vec::new() },
         tree: if first { tree_view(doc) } else { None },
         flaps: if first { flap_views(doc) } else { Vec::new() },
         next_offset: (wanted && end < matching.len()).then_some(end),

@@ -91,6 +91,12 @@ oculta, ni la borra, ni pierde líneas al recortar el papel. `suggest_fixes` y `
 herramientas para que la primera sea de solo lectura. No se guarda nada entre las dos: el cálculo es
 determinista y aceptar lo repite, así que exige la revisión que se miró.
 
+**Restricciones (2026-12-27).** El panel del editor resuelve las restricciones moviendo cada línea por
+su cuenta, y el usuario ve si algo se despega. Un agente no lo ve, así que `constrain` le añade al mismo
+solucionador lo que se da por supuesto (lo unido sigue unido, lo del borde se desliza por él, lo
+bloqueado no se mueve) y comprueba el resultado. Si algo no se cumple, o el patrón cerraba y dejaría de
+cerrar, no cambia nada.
+
 ## Seguridad
 
 - Escucha solo en `127.0.0.1`; no hay opción para abrirlo a la red.
