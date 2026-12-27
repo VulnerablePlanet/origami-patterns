@@ -2,6 +2,8 @@
 
 use serde::Serialize;
 
+use crate::problem::Problem;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ErrorCode {
@@ -32,12 +34,15 @@ pub struct ToolError {
     pub message: String,
     /// `true`: la misma llamada (o tras releer el documento) puede funcionar.
     pub retryable: bool,
+    /// Dónde está el fallo en el patrón y con qué datos se corrige.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub problems: Vec<Problem>,
 }
 
 impl ToolError {
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         let retryable = matches!(code, ErrorCode::Conflict | ErrorCode::Busy | ErrorCode::Timeout);
-        ToolError { code, message: message.into(), retryable }
+        ToolError { code, message: message.into(), retryable, problems: Vec::new() }
     }
 
     pub fn invalid(message: impl Into<String>) -> Self {

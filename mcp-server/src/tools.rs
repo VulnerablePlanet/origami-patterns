@@ -56,6 +56,8 @@ Example, a pangolin: [{\"name\":\"head\",\"length\":2},{\"name\":\"front leg\",\
 {\"name\":\"tail\",\"from\":\"hips\",\"length\":5}]\n\
 - To copy a figure from a picture: draw_tree puts the joints where they are in the picture and \
 the user corrects them over it. Let them review it before design_from_tree without parts.\n\
+- Before a risky edit, try it with edit_document and dry_run=true: it shows the problems it would \
+cause without touching the pattern.\n\
 - For tessellations use generate_pattern. For patterns you draw yourself: edit_document, then \
 assign_folds, then validate. simulate_3d folds any of them in the user's window.\n\
 - An error with retryable=false will fail again with the same arguments.";
@@ -85,6 +87,9 @@ struct Shared {
 pub(crate) struct EditArgs {
     /// Applied in order, all or nothing.
     operations: Vec<EditOp>,
+    /// true = change nothing: only report the problems the edit would cause and fix.
+    #[serde(default)]
+    dry_run: bool,
     /// Fail with a conflict unless the document still has this revision.
     #[serde(default)]
     expected_revision: Option<String>,
@@ -186,7 +191,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Draw, change, move, mirror, rotate or delete lines. Applies the whole batch or nothing, as one undo step. Returns the ids of new lines in order.",
+        description = "Draw, change, move, mirror, rotate or delete lines. Applies the whole batch or nothing, as one undo step. Returns the ids of new lines in order. With dry_run=true nothing changes and you get the problems the edit would cause (new_problems) and how many it would fix.",
         annotations(title = "Edit pattern", destructive_hint = false, open_world_hint = false)
     )]
     pub(crate) async fn edit_document(&self, Parameters(args): Parameters<EditArgs>) -> Answer {
@@ -270,7 +275,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Compute mountains and valleys for all creases so the pattern folds flat. May take up to a minute on large patterns.",
+        description = "Compute mountains and valleys for all creases so the pattern folds flat. If it is impossible, the error lists in problems the points to correct, as validate does: fix them with edit_document and call it again. May take up to a minute on large patterns.",
         annotations(title = "Assign folds", destructive_hint = false, open_world_hint = false)
     )]
     pub(crate) async fn assign_folds(&self, Parameters(args): Parameters<RevisionArgs>) -> Answer {
@@ -288,7 +293,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Check that the lines form a closed pattern and that every vertex folds flat locally (Kawasaki, Maekawa, layer order). Lists failing points. Passing is necessary, not proof that the whole pattern folds.",
+        description = "Check that the lines form a closed pattern and that every vertex folds flat locally (Kawasaki, Maekawa, layer order). Each failing point lists its lines counter-clockwise (id, kind, direction in degrees) and the sectors between them. For kawasaki, angle_error is how far the alternate sectors are from adding up, and needed_direction is where any ONE of those lines would have to point to fix that vertex. Passing is necessary, not proof that the whole pattern folds.",
         annotations(title = "Validate", read_only_hint = true, open_world_hint = false)
     )]
     pub(crate) async fn validate(&self, Parameters(args): Parameters<RevisionArgs>) -> Answer {
@@ -367,7 +372,26 @@ impl Tools {
         self.shared.bridge.ask(Request::Commit(Box::new(Commit { base, next }))).await
     }
 
+    /// El cambio sobre una copia, y qué fallos trae. No pide turno para escribir: no escribe.
+    async fn try_edit(&self, args: EditArgs) -> Result<Value, ToolError> {
+        let now = self.expect(args.expected_revision.as_deref()).await?;
+        let current = revision(&now.document);
+        let trial = self
+            .heavy(move |_| {
+                let (next, _) = apply_edits(&now.document, &args.operations)?;
+                Ok(compute::compare(&now.document, &next))
+            })
+            .await?;
+        let mut out = value(trial);
+        out["applied"] = json!(false);
+        out["revision"] = json!(current);
+        Ok(out)
+    }
+
     async fn edit(&self, args: EditArgs) -> Result<Value, ToolError> {
+        if args.dry_run {
+            return self.try_edit(args).await;
+        }
         let _turn = self.shared.edits.lock().await;
         let mut attempt = 1;
         loop {

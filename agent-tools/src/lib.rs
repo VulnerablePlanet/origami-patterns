@@ -18,6 +18,7 @@
 pub mod compute;
 pub mod edit;
 pub mod error;
+pub mod problem;
 pub mod tree;
 pub mod view;
 

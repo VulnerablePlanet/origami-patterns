@@ -303,6 +303,29 @@ fn el_ejemplo_de_las_instrucciones_se_puede_disenar() {
     assert_ne!(legs("front leg"), legs("hind leg"));
 }
 
+/// GARANTIZA el ENSAYO: se ven los fallos que tendría un cambio, y cuáles son nuevos, sin tocar
+/// el documento ni el historial.
+#[test]
+fn un_cambio_se_ensaya_sin_aplicarlo() {
+    let rig = Rig::new();
+    let before = rig.call("edit_document", json!({"operations": [fold(1.0)]})).unwrap();
+    let cross = json!([{
+        "op": "add_line", "from": {"x": 0, "y": 1}, "to": {"x": 2, "y": 1}, "kind": "mountain"
+    }]);
+    let tried = rig.call("edit_document", json!({"operations": cross, "dry_run": true})).unwrap();
+    assert_eq!(tried["applied"], false);
+    assert_eq!(tried["validation"]["locally_flat_foldable"], false);
+    assert_eq!(tried["new_problems"][0]["at"], json!({"x": 1.0, "y": 1.0}));
+    assert_eq!(tried["revision"], before["revision"], "sigue siendo la de antes");
+    assert_eq!(rig.window.lock().unwrap().commits, 1);
+
+    let bad = json!({"operations": [{"op": "delete", "ids": [999]}], "dry_run": true});
+    assert_eq!(rig.call("edit_document", bad).unwrap_err()["code"], "not_found");
+    let applied = rig.call("edit_document", json!({"operations": cross})).unwrap();
+    assert_ne!(applied["revision"], before["revision"]);
+    assert_eq!(rig.window.lock().unwrap().commits, 2);
+}
+
 /// GARANTIZA que una figura descrita con palabras se puede REVISAR antes de calcular nada: solo
 /// cambia el árbol, el patrón sale de lo que el usuario deje, y no se pisa lo que él corrigió.
 #[test]
