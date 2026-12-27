@@ -205,7 +205,7 @@ fn kind_of(e: &Element) -> LineKind {
 
 /// Recorta decimales según el tamaño del papel (unas 6 cifras). Es seguro porque las operaciones
 /// IMANTAN los puntos a la geometría existente (`edit::SNAP_RATIO`, mil veces mayor).
-fn rounded(p: (f64, f64), side: f64) -> Pt {
+pub(crate) fn rounded(p: (f64, f64), side: f64) -> Pt {
     let digits = (6 - side.log10().floor() as i32).clamp(0, 12);
     let k = 10f64.powi(digits);
     // `+ 0.0` convierte `-0` en `0`.

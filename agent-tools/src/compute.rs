@@ -25,7 +25,7 @@ use crate::tree::{check_name, Bone, SkeletonSummary};
 use crate::view::{flap_views, FlapView};
 
 /// Fallos que se detallan; del resto se da el recuento.
-const MAX_DETAILS: usize = 20;
+pub(crate) const MAX_DETAILS: usize = 20;
 /// Topes de los generadores: el motor no los pone y un agente puede pedir un millón de celdas.
 const MAX_CELLS: usize = 32;
 
@@ -331,7 +331,7 @@ pub fn compare(before: &EditorDocument, after: &EditorDocument) -> Trial {
     Trial { validation: new, new_problems, new_count, fixed_count }
 }
 
-fn check(doc: &EditorDocument) -> ValidationSummary {
+pub(crate) fn check(doc: &EditorDocument) -> ValidationSummary {
     let mut out = ValidationSummary {
         closes: false,
         locally_flat_foldable: false,

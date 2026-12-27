@@ -12,9 +12,13 @@ description = "Contrato de herramientas para agentes externos (ADR-0017): operac
 engine = { path = "../engine" }
 editor-core = { path = "../editor-core" }
 figure-protocol = { path = "../figure-protocol" }
+# Los colores de cada línea, los mismos que al exportar.
+formats = { path = "../formats" }
 nalgebra = "0.33"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # El esquema JSON que ve el agente sale de los tipos: no se escribe a mano. Va AQUI y no en
 # `engine`/`editor-core` para que el contrato con el agente no quede atado al formato `.origami`.
 schemars = "1"
+# La imagen del patrón para los modelos que ven. Rust puro: ya la usa `formats`.
+tiny-skia = "0.12"

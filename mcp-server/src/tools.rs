@@ -6,9 +6,11 @@ use std::time::Duration;
 
 use agent_tools::compute::{self, FigureRequest, GenerateRequest, SketchRequest};
 use agent_tools::edit::{apply_edits, EditOp};
+use agent_tools::picture::{self, PictureRequest};
 use agent_tools::tree::{self, SkeletonRequest, TreeEditRequest};
 use agent_tools::view::{document_view, revision, tree_view, DocumentQuery};
 use agent_tools::{ErrorCode, ToolError};
+use base64::Engine;
 use editor_core::document::{EditorDocument, ElementId};
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
 use rmcp::model::{CallToolResult, ContentBlock, Implementation, ServerCapabilities, ServerConfig};
@@ -60,6 +62,9 @@ the user corrects them over it. Let them review it before design_from_tree witho
 cause without touching the pattern.\n\
 - To work on one part of the figure, flaps in get_document gives its region of the paper: pass it \
 as region to read only its lines. Flaps disappear once lines are moved, added or removed.\n\
+- If you have view_picture, look at the result after drawing or designing, zoomed into the part \
+that matters. The picture shows proportions and mistakes at a glance; take exact coordinates and \
+ids from get_document.\n\
 - When the user says \"this\", look at session.selected in get_document.\n\
 - For tessellations use generate_pattern. For patterns you draw yourself: edit_document, then \
 assign_folds, then validate. simulate_3d folds any of them in the user's window.\n\
@@ -70,6 +75,8 @@ const HEAVY_JOBS: usize = 2;
 /// Reintentos de una edición SIN revisión exigida cuando el usuario toca el dibujo entre medias.
 const EDIT_ATTEMPTS: usize = 5;
 const POLL: Duration = Duration::from_millis(200);
+/// La única que contesta con una imagen: a un modelo que no las ve no se le ofrece.
+pub(crate) const SHOWS: &str = "view_picture";
 /// Lecturas que se espera a que empiece el plegado tras construir el modelo.
 const FOLD_STARTS: usize = 15;
 
@@ -230,6 +237,28 @@ impl Tools {
             Ok(out)
         })
         .await
+    }
+
+    #[tool(
+        description = "Look at a picture of the crease pattern, or of the tree with what=tree. Zoom with region, highlight lines, number the flaps or circle the points that do not fold flat. The text next to the picture says what each number and color is, and in area which part of the paper it covers, to turn pixels into coordinates. It shows the open document, not the 3D view.",
+        annotations(title = "Look at the pattern", read_only_hint = true, open_world_hint = false)
+    )]
+    pub(crate) async fn view_picture(&self, Parameters(ask): Parameters<PictureRequest>) -> Answer {
+        let work = async {
+            let now = self.read().await?;
+            let current = revision(&now.document);
+            let made = self.heavy(move |_| picture::picture(&now.document, &ask)).await?;
+            let mut out = value(made.notes);
+            out["revision"] = json!(current);
+            Ok((out, base64::engine::general_purpose::STANDARD.encode(made.png)))
+        };
+        match work.await {
+            Ok((out, png)) => Ok(CallToolResult::success(vec![
+                ContentBlock::text(out.to_string()),
+                ContentBlock::image(png, "image/png"),
+            ])),
+            Err(e) => Err(failed(e)),
+        }
     }
 
     #[tool(
@@ -559,11 +588,14 @@ fn changed(now: &Snapshot) -> Value {
 /// Un fallo de la herramienta va como RESULTADO con `isError`, no como error de protocolo: así
 /// el modelo lo lee y puede corregirse.
 async fn answer(work: impl std::future::Future<Output = Result<Value, ToolError>>) -> Answer {
-    let text = |v: Value| vec![ContentBlock::text(v.to_string())];
     match work.await {
-        Ok(v) => Ok(CallToolResult::success(text(v))),
-        Err(e) => Err(CallToolResult::error(text(json!({ "error": e })))),
+        Ok(v) => Ok(CallToolResult::success(vec![ContentBlock::text(v.to_string())])),
+        Err(e) => Err(failed(e)),
     }
+}
+
+fn failed(e: ToolError) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(json!({ "error": e }).to_string())])
 }
 
 #[tool_handler(router = self.tool_router)]

@@ -41,7 +41,7 @@ fn dibuja_con_las_herramientas_y_contesta() {
     assert_eq!(first["fallbacks"], "default");
     assert_eq!(first["cache_control"]["type"], "ephemeral");
     assert_eq!(first["stream"], true);
-    assert_eq!(first["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(first["tools"].as_array().unwrap().len(), 12);
     assert!(first["tools"][0]["input_schema"]["properties"].is_object());
     // Solo se añade: lo anterior va idéntico, con su razonamiento firmado.
     for same in ["system", "tools"] {
@@ -283,4 +283,21 @@ fn no_da_vueltas_para_siempre() {
     rig.send("x");
     let End::Failed(why) = rig.finish().1 else { panic!() };
     assert!(why.text.contains("40"), "{why:?}");
+}
+
+/// GARANTIZA que el dibujo le llega a Claude dentro del resultado de la herramienta, detrás de su
+/// explicación.
+#[test]
+fn claude_ve_el_dibujo() {
+    let mut rig = ready();
+    let look = json!([call("t1", "view_picture", json!({}))]);
+    rig.mock.push_message_stream(message(look, "tool_use"));
+    rig.mock.push_message_stream(message(json!([{ "type": "text", "text": "Ya." }]), "end_turn"));
+    rig.send("¿Cómo ha quedado?");
+    assert_eq!(rig.finish().1, End::Done);
+    let result = rig.body(1)["messages"][2]["content"][0].clone();
+    let content = &result["content"];
+    assert!(content[0]["text"].as_str().unwrap().contains("legend"), "{result}");
+    assert_eq!(content[1]["source"]["media_type"], "image/png");
+    assert!(content[1]["source"]["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
 }

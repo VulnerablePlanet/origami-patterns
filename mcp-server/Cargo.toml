@@ -14,6 +14,7 @@ editor-core = { path = "../editor-core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 schemars = "1"
+base64 = "0.22"
 # SDK oficial de MCP en Rust. Sin las features por defecto que no se usan (`chrono`,
 # `skill-digest`).
 rmcp = { version = "3.17", default-features = false, features = ["base64", "macros", "server", "transport-streamable-http-server"] }

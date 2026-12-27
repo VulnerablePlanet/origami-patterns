@@ -54,7 +54,7 @@ fn rig() -> (LocalTools, Arc<Mutex<EditorDocument>>) {
 async fn todas_las_herramientas_anunciadas_se_atienden() {
     let (tools, _) = rig();
     let all = tools.list();
-    assert_eq!(all.len(), 11);
+    assert_eq!(all.len(), 12);
     assert_eq!(all, tools.list(), "siempre en el mismo orden");
     for tool in all {
         assert!(!tool.description.is_empty(), "{}", tool.name);
@@ -83,4 +83,23 @@ async fn genera_y_lee() {
     let (made, read): (Value, Value) =
         (serde_json::from_str(&made.text).unwrap(), serde_json::from_str(&read.text).unwrap());
     assert_eq!(made["revision"], read["revision"]);
+}
+
+/// GARANTIZA que la imagen llega al chat como imagen, con su explicación aparte, y que solo esa
+/// herramienta la devuelve.
+#[tokio::test]
+async fn el_dibujo_llega_como_imagen() {
+    let (tools, _) = rig();
+    let shows: Vec<_> = tools.list().into_iter().filter(|t| t.shows).map(|t| t.name).collect();
+    assert_eq!(shows, ["view_picture"]);
+    let seen = tools.call("view_picture", json!({})).await;
+    assert!(!seen.is_error, "{}", seen.text);
+    let [image] = &seen.images[..] else { panic!("{seen:?}") };
+    assert_eq!(image.media, "image/png");
+    assert!(image.data.starts_with("iVBORw0KGgo"), "la firma de un PNG en base64");
+    let notes: Value = serde_json::from_str(&seen.text).unwrap();
+    assert_eq!(notes["width"], 1024);
+    assert!(notes["revision"].is_string());
+    let failed = tools.call("view_picture", json!({ "highlight": [99] })).await;
+    assert!(failed.is_error && failed.images.is_empty());
 }

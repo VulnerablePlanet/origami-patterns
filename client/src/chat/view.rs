@@ -273,6 +273,7 @@ impl ChatView {
 pub fn tool_label(name: &str) -> &str {
     match name {
         "get_document" => "Leer el patrón",
+        "view_picture" => "Mirar el dibujo",
         "edit_document" => "Editar las líneas",
         "generate_pattern" => "Generar un patrón",
         "design_from_tree" => "Diseñar la figura",

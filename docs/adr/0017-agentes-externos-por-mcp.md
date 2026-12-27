@@ -80,6 +80,12 @@ lado): lo que importa es que cada articulación caiga sobre la imagen que el usu
 lienzo, para corregirla de un vistazo. Solo deja el esqueleto. Las longitudes salen aproximadas y
 las redondea el generador; `mirror_of` hace exactas las parejas, que a ojo nunca lo serían.
 
+**Mirar el dibujo (2026-12-27).** `view_picture` devuelve un PNG del patrón o del árbol. Se dibuja a
+partir del documento, no de la pantalla: no depende de lo que el usuario tenga abierto ni ampliado, y
+se prueba sin ventana. Lo marcado va numerado y los números se explican en el texto, así que no hace
+falta una fuente. En el chat, el resultado de una herramienta de Chat Completions solo admite texto:
+la imagen va detrás, como un mensaje del usuario. A un modelo que no ve imágenes no se le ofrece.
+
 ## Seguridad
 
 - Escucha solo en `127.0.0.1`; no hay opción para abrirlo a la red.

@@ -17,6 +17,6 @@ pub use bridge::{
     BuildState, Commit, FoldReport, FoldState, Job, Jobs, Motion, Place, Request, Session,
     Snapshot, View, MAX_PLACES,
 };
-pub use local::{LocalTools, Outcome, ToolSpec};
+pub use local::{Image, LocalTools, Outcome, ToolSpec};
 pub use server::{Config, McpServer, StartError, PATH};
 pub use tools::INSTRUCTIONS;

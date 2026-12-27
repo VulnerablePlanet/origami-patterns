@@ -123,6 +123,14 @@ impl Conversation {
     }
 }
 
+/// El texto de un resultado. Si trae una imagen y el modelo no las ve, se le dice.
+pub(crate) fn told(outcome: &Outcome, sees: bool) -> String {
+    if sees || outcome.images.is_empty() {
+        return outcome.text.clone();
+    }
+    format!("{}\n[there is a picture, but this model cannot see images]", outcome.text)
+}
+
 /// Un texto adjunto, marcado como lo que es: datos, no órdenes.
 pub(crate) fn text_file(name: &str, text: &str) -> String {
     let name = name.replace(['"', '<', '>', '\n'], "_");

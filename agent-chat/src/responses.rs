@@ -7,7 +7,7 @@ use reqwest::header::CONTENT_TYPE;
 use serde_json::{json, Value};
 
 use crate::attach::{Attachment, Content};
-use crate::conversation::{text_file, unseen_image, Call, Reply, Turn};
+use crate::conversation::{text_file, told, unseen_image, Call, Reply, Turn};
 use crate::http::{body, client, lines, send, signed};
 use crate::key::ApiKey;
 use crate::model::Usage;
@@ -91,10 +91,19 @@ fn request(ask: &Ask) -> Value {
                 }));
             }
             Turn::Results(results) => {
+                let sees = ask.route.model.images;
                 for (i, (call, outcome)) in results.iter().enumerate() {
                     let id = theirs.get(i).cloned().unwrap_or_else(|| call.id.as_str().into());
                     let mark = if outcome.is_error { "ERROR: " } else { "" };
-                    let output = format!("{mark}{}", outcome.text);
+                    let text = format!("{mark}{}", told(outcome, sees));
+                    let output = if sees && !outcome.images.is_empty() {
+                        let shown = outcome.images.iter().map(|i| image(&i.media, &i.data));
+                        std::iter::once(json!({ "type": "input_text", "text": text }))
+                            .chain(shown)
+                            .collect()
+                    } else {
+                        json!(text)
+                    };
                     input.push(json!({
                         "type": "function_call_output", "call_id": id, "output": output,
                     }));
@@ -123,11 +132,14 @@ fn request(ask: &Ask) -> Value {
     })
 }
 
+fn image(media: &str, data: &str) -> Value {
+    json!({ "type": "input_image", "image_url": format!("data:{media};base64,{data}") })
+}
+
 fn file(file: &Attachment, sees: bool) -> Value {
     let text = match &file.content {
         Content::Image { media, data } if sees => {
-            let url = format!("data:{media};base64,{data}");
-            return json!({ "type": "input_image", "image_url": url });
+            return image(media, data);
         }
         Content::Image { .. } => unseen_image(&file.name),
         Content::Text(text) => text_file(&file.name, text),

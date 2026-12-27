@@ -5,7 +5,7 @@ use reqwest::header::CONTENT_TYPE;
 use serde_json::{json, Value};
 
 use crate::attach::{Attachment, Content};
-use crate::conversation::{text_file, unseen_image, Call, Reply, Turn};
+use crate::conversation::{text_file, told, unseen_image, Call, Reply, Turn};
 use crate::http::{body, client, lines, send, signed};
 use crate::key::ApiKey;
 use crate::model::Usage;
@@ -109,11 +109,23 @@ fn request(ask: &Ask) -> Value {
                 messages.push(json!({ "role": "user", "content": content }));
             }
             Turn::Model(reply) => messages.push(assistant(reply, reply.origin == ask.origin)),
-            Turn::Results(results) => messages.extend(results.iter().map(|(call, outcome)| {
-                let mark = if outcome.is_error { "ERROR: " } else { "" };
-                let text = format!("{mark}{}", outcome.text);
-                json!({ "role": "tool", "tool_call_id": call.id, "content": text })
-            })),
+            Turn::Results(results) => {
+                let sees = ask.route.model.images;
+                messages.extend(results.iter().map(|(call, outcome)| {
+                    let mark = if outcome.is_error { "ERROR: " } else { "" };
+                    let text = format!("{mark}{}", told(outcome, sees));
+                    json!({ "role": "tool", "tool_call_id": call.id, "content": text })
+                }));
+                // Aquí el resultado de una herramienta solo admite texto: las imágenes van detrás
+                // de TODOS los resultados, como si las adjuntara el usuario.
+                let images: Vec<_> = results.iter().flat_map(|(_, o)| &o.images).collect();
+                if sees && !images.is_empty() {
+                    let note = "[the pictures returned by the tools above, in order]";
+                    let mut content = vec![json!({ "type": "text", "text": note })];
+                    content.extend(images.iter().map(|i| image(&i.media, &i.data)));
+                    messages.push(json!({ "role": "user", "content": content }));
+                }
+            }
         }
     }
     let tools: Vec<_> = ask
@@ -157,11 +169,15 @@ fn assistant(reply: &Reply, own: bool) -> Value {
     message
 }
 
+fn image(media: &str, data: &str) -> Value {
+    let url = format!("data:{media};base64,{data}");
+    json!({ "type": "image_url", "image_url": { "url": url } })
+}
+
 fn file(file: &Attachment, sees: bool) -> Value {
     let text = match &file.content {
         Content::Image { media, data } if sees => {
-            let url = format!("data:{media};base64,{data}");
-            return json!({ "type": "image_url", "image_url": { "url": url } });
+            return image(media, data);
         }
         Content::Image { .. } => unseen_image(&file.name),
         Content::Text(text) => text_file(&file.name, text),

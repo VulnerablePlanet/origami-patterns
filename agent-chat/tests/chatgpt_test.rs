@@ -490,3 +490,32 @@ fn se_cancela_se_sale_y_se_olvida() {
     assert_eq!(rig.key_state(), KeyState::Missing);
     assert!(!kept(&rig).contains("ana") && kept(&rig).contains("urn:uuid:"));
 }
+
+/// GARANTIZA que con el plan de ChatGPT el dibujo va dentro del resultado de su llamada.
+#[test]
+fn chatgpt_ve_el_dibujo() {
+    let ai = openai();
+    let mut rig = rig_at(Memory::default(), ai.at());
+    enter(&mut rig, &ai, false);
+    let looks = stream(&[
+        json!({ "type": "response.output_item.done", "item": {
+            "type": "function_call", "call_id": "suyo", "namespace": "editor",
+            "name": "view_picture", "arguments": "{}",
+        } }),
+        json!({ "type": "response.completed", "response": {} }),
+    ]);
+    ai.set(|w| w.answers.extend([looks, says("Ya.")]));
+    let mut route = route();
+    route.model.images = true;
+    rig.send_to("¿Cómo ha quedado?", route);
+    assert_eq!(rig.finish().1, End::Done);
+    let result = ai.body(1)["input"][2].clone();
+    assert_eq!(
+        (&result["type"], &result["call_id"]),
+        (&json!("function_call_output"), &json!("suyo"))
+    );
+    assert_eq!(result["output"][0]["type"], "input_text");
+    assert_eq!(result["output"][1]["type"], "input_image");
+    let url = result["output"][1]["image_url"].as_str().unwrap();
+    assert!(url.starts_with("data:image/png;base64,iVBORw0KGgo"));
+}

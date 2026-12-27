@@ -236,6 +236,7 @@ fn el_agente_descubre_las_herramientas() {
         "simulate_3d",
         "sketch_figure",
         "validate",
+        "view_picture",
     ];
     assert_eq!(names, expected);
     for t in tools {
@@ -546,4 +547,15 @@ fn el_arbol_se_retoca_y_se_devuelve() {
     let legs = done["tree"]["bones"].as_array().unwrap().iter();
     assert_eq!(legs.filter(|b| b["length"] == 4.0).count(), 2, "{done}");
     assert_eq!(rig.window.lock().unwrap().commits, 2);
+}
+
+/// GARANTIZA que por la red la imagen viaja como dice MCP: un bloque propio detrás del texto.
+#[test]
+fn el_dibujo_viaja_como_imagen() {
+    let rig = Rig::new();
+    let res = rpc(&rig.url(), "tools/call", json!({"name": "view_picture", "arguments": {}}));
+    let content = &res["result"]["content"];
+    assert_eq!((&content[0]["type"], &content[1]["type"]), (&json!("text"), &json!("image")));
+    assert_eq!(content[1]["mimeType"], "image/png");
+    assert!(content[1]["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
 }

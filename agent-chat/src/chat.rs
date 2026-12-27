@@ -619,7 +619,9 @@ async fn turn(
     let explain =
         |f: Failure, key: Option<&ApiKey>| f.explain(&provider.name, provider.is_local(), key);
     let system = format!("{ROLE}{}", mcp_server::INSTRUCTIONS);
-    let specs = tools.list();
+    let mut specs = tools.list();
+    // La que contesta con una imagen, solo a quien la ve: al resto le haría perder un paso.
+    specs.retain(|t| !t.shows || route.model.images);
     for _ in 0..MAX_STEPS {
         let (mut attempt, mut renewed) = (0, false);
         let answer = loop {

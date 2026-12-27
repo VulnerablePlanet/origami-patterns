@@ -100,7 +100,7 @@ fn dibuja_con_un_servicio_compatible() {
 
     let first = service.body(0);
     assert_eq!((&first["model"], &first["stream"]), (&json!("modelo"), &json!(true)));
-    assert_eq!(first["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(first["tools"].as_array().unwrap().len(), 12);
     let second = service.body(1)["messages"].clone();
     assert_eq!(second[2]["reasoning_content"], "pienso");
     let call = &second[2]["tool_calls"][0];
@@ -253,4 +253,44 @@ fn los_adjuntos_llegan() {
     rig.finish();
     let sent = rig.body(0)["messages"][0]["content"].clone();
     assert_eq!(sent[0]["source"]["media_type"], "image/png");
+}
+
+/// Pide mirar el dibujo y validar, en la misma respuesta.
+fn looks() -> String {
+    let call = |i: usize, name: &str| {
+        json!({
+            "index": i, "id": format!("c{i}"), "type": "function",
+            "function": { "name": name, "arguments": "{}" },
+        })
+    };
+    let calls = [call(0, "view_picture"), call(1, "validate")];
+    let delta = json!({ "tool_calls": calls });
+    stream(&[json!({ "choices": [{ "delta": delta, "finish_reason": "tool_calls" }] })])
+}
+
+/// GARANTIZA que el dibujo va detrás de TODOS los resultados, que es donde este protocolo admite
+/// imágenes, y que a un modelo que no ve ni se le ofrece ni se le manda, tampoco lo ya mirado.
+#[test]
+fn el_dibujo_solo_va_a_quien_lo_ve() {
+    let service = service(vec![looks(), says("Ya."), says("No veo.")]);
+    let mut rig = ready();
+    let seeing = other(&service.url);
+    rig.send_to("¿Cómo ha quedado?", seeing.clone());
+    assert_eq!(rig.finish().1, End::Done);
+    let sent = service.body(1)["messages"].as_array().unwrap().clone();
+    let roles: Vec<_> = sent.iter().map(|m| m["role"].as_str().unwrap()).collect();
+    assert_eq!(roles, ["system", "user", "assistant", "tool", "tool", "user"]);
+    assert!(sent[3]["content"].as_str().unwrap().contains("legend"));
+    let url = sent[5]["content"][1]["image_url"]["url"].as_str().unwrap();
+    assert!(url.starts_with("data:image/png;base64,iVBORw0KGgo"));
+
+    let mut blind = seeing;
+    blind.model.images = false;
+    rig.send_to("¿Y ahora?", blind);
+    assert_eq!(rig.finish().1, End::Done);
+    let last = service.body(2);
+    assert_eq!(last["tools"].as_array().unwrap().len(), 11);
+    assert!(!last["tools"].to_string().contains("view_picture"));
+    let sent = last["messages"].to_string();
+    assert!(!sent.contains("base64") && sent.contains("cannot see images"));
 }

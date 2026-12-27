@@ -7,7 +7,7 @@ igual para el chat integrado y para los agentes externos: usan las mismas herram
 
 | No puede | Hoy | Hace falta |
 |---|---|---|
-| Ver el patrón, el árbol o el 3D como imagen | Solo lee coordenadas | Una herramienta que devuelva un PNG, para modelos con visión |
+| Ver el 3D como imagen | `simulate_3d` da medidas y sitios | Capturar la vista de la ventana |
 | Saber si la figura entera pliega plana sin abrir el 3D | `validate` es local; `simulate_3d` sí lo dice, en la ventana | Exponer el cálculo de la figura con capas, con plazo |
 | Leer guías y restricciones | Nada | Añadirlas al resumen de `get_document` |
 
@@ -34,9 +34,8 @@ capa bloqueada. Si se añade exportar, que sea pidiendo confirmación en la vent
 
 ## Orden propuesto
 
-1. Imagen del patrón.
-2. Capas, rejilla y propuestas.
-3. Texturas, con un estudio previo sobre una sola aleta. El mapa de aletas ya da su zona.
+1. Capas, rejilla y propuestas.
+2. Texturas, con un estudio previo sobre una sola aleta. El mapa de aletas ya da su zona.
 
 ## Hecho
 
@@ -52,3 +51,5 @@ capa bloqueada. Si se añade exportar, que sea pidiendo confirmación en la vent
   un pliegue por lo que hace (los siete axiomas de Huzita-Justin).
 - `min_grid` pide una rejilla mayor e `ignore_imported` recalcula los montes y valles importados.
 - El agente ve la selección del usuario, las capas y la rejilla.
+- `view_picture` devuelve el patrón o el árbol dibujados: amplía una zona, resalta líneas, numera las
+  aletas y rodea lo que no pliega. Solo se ofrece a los modelos que ven imágenes.
