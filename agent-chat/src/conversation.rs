@@ -38,8 +38,8 @@ pub(crate) struct Reply {
     pub calls: Vec<Call>,
     /// Los bloques de Anthropic tal como hay que devolvérselos.
     pub blocks: Vec<BetaContentBlockParam>,
-    /// El razonamiento que DeepSeek pide de vuelta junto a las llamadas.
-    pub reasoning: String,
+    /// El razonamiento que DeepSeek pide de vuelta, aunque sea vacío. `None` = no mandó ninguno.
+    pub reasoning: Option<String>,
 }
 
 pub(crate) enum Turn {

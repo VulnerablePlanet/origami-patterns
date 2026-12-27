@@ -221,6 +221,10 @@ fn request(ask: &Ask) -> Value {
 
 fn assistant(reply: &Reply, own: bool) -> Value {
     let mut message = json!({ "role": "assistant", "content": reply.text });
+    // También sin llamadas: habiendo herramientas, DeepSeek lo exige en todas las respuestas.
+    if let Some(reasoning) = reply.reasoning.as_ref().filter(|_| own) {
+        message["reasoning_content"] = reasoning.as_str().into();
+    }
     if reply.calls.is_empty() {
         return message;
     }
@@ -238,9 +242,6 @@ fn assistant(reply: &Reply, own: bool) -> Value {
         })
         .collect();
     message["tool_calls"] = calls.into();
-    if own && !reply.reasoning.is_empty() {
-        message["reasoning_content"] = reply.reasoning.as_str().into();
-    }
     message
 }
 
@@ -260,7 +261,7 @@ fn file(file: &Attachment, sees: bool) -> Value {
 #[derive(Default)]
 struct Heap {
     text: String,
-    reasoning: String,
+    reasoning: Option<String>,
     calls: Vec<Part>,
     finish: Option<String>,
     usage: Usage,
@@ -313,7 +314,7 @@ impl Heap {
             heard(Heard::Text(text.to_string()));
         }
         if let Some(text) = delta["reasoning_content"].as_str() {
-            self.reasoning.push_str(text);
+            self.reasoning.get_or_insert_default().push_str(text);
         }
         for call in delta["tool_calls"].as_array().into_iter().flatten() {
             self.call(call);
