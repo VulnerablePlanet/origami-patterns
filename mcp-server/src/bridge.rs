@@ -5,9 +5,10 @@ use std::sync::mpsc::{Receiver, SyncSender, TrySendError};
 use std::sync::Arc;
 use std::time::Duration;
 
+use agent_tools::edit::Pt;
 use agent_tools::tree::PictureFrame;
 use agent_tools::{ErrorCode, ToolError};
-use editor_core::document::EditorDocument;
+use editor_core::document::{EditorDocument, ElementId};
 use serde::Serialize;
 use tokio::sync::oneshot;
 
@@ -55,6 +56,12 @@ pub struct Session {
     pub can_redo: bool,
     pub view: View,
     pub simulation: BuildState,
+    /// Cómo va o cómo quedó el plegado 3D de ESTE patrón. Ausente si no se ha pedido.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fold: Option<FoldReport>,
+    /// Lo que el usuario tiene elegido en el editor 2D: a eso se refiere con «esto».
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub selected: Vec<ElementId>,
     /// La imagen de referencia de la pestaña Árbol, si hay.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tree_picture: Option<PictureFrame>,
@@ -79,6 +86,60 @@ pub enum BuildState {
     Warning(String),
     Rejected(String),
     NeedsAssignment,
+}
+
+/// El plegado del patrón, del papel plano a la figura.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct FoldReport {
+    pub state: FoldState,
+    /// Cuánto lleva, mientras se calcula.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub percent: Option<u8>,
+    /// Lo mismo que lee el usuario, si hay algo que decir.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motion: Option<Motion>,
+    /// Dónde están los fallos, en el papel. Como mucho [`MAX_PLACES`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub places: Vec<Place>,
+}
+
+pub const MAX_PLACES: usize = 20;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FoldState {
+    #[default]
+    Computing,
+    /// La figura se comprobó y se pliega entera.
+    Complete,
+    /// La figura se comprobó, pero la barra no llega hasta el papel plano.
+    Partial,
+    /// No se pudo calcular el plegado. No significa que el patrón esté mal.
+    Unavailable,
+    /// El patrón no pliega plano: hay que corregirlo.
+    PatternError,
+}
+
+/// Cómo se movió el papel.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Motion {
+    pub stages: u32,
+    /// Etapas que se enseñan como una transición, sin calcular el movimiento real.
+    pub approximate_stages: usize,
+    /// Fotogramas en los que el papel se cruza consigo mismo; ausente si no se midió.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub crossing_percent: Option<f64>,
+    /// Lo que se llega a estirar el papel por el camino (percentil 99). En papel real, 0.
+    pub stretch_percent: f64,
+}
+
+/// Un fallo y su sitio: un punto, los extremos de una línea o las esquinas de una zona.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Place {
+    pub what: String,
+    pub at: Vec<Pt>,
 }
 
 const PENDING: u8 = 0;

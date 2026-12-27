@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use agent_tools::compute::{self, FigureRequest, GenerateRequest, SketchRequest};
 use agent_tools::edit::{apply_edits, EditOp};
-use agent_tools::tree::{self, SkeletonRequest};
-use agent_tools::view::{document_view, revision, DocumentQuery};
+use agent_tools::tree::{self, SkeletonRequest, TreeEditRequest};
+use agent_tools::view::{document_view, revision, tree_view, DocumentQuery};
 use agent_tools::{ErrorCode, ToolError};
 use editor_core::document::{EditorDocument, ElementId};
 use rmcp::handler::server::{router::tool::ToolRouter, wrapper::Parameters};
@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, Semaphore};
 
-use crate::bridge::{Bridge, BuildState, Commit, Request, Snapshot};
+use crate::bridge::{Bridge, BuildState, Commit, FoldState, Request, Session, Snapshot};
 
 /// Cómo usar las herramientas, para el modelo.
 pub const INSTRUCTIONS: &str = "\
@@ -35,9 +35,9 @@ and redo it: the user or another agent changed the pattern.\n\
   2. Tell the user the parts and lengths you chose and why, and that they can correct them in the \
 Tree tab, ask you for changes, or tell you to go on. Then STOP and wait for their answer: do not \
 call design_from_tree in the same turn. Skip the wait only if they asked not to be consulted.\n\
-  3. If they ask for changes, call sketch_figure again with the revision it last returned as \
-expected_revision. A conflict means they edited the document: read it with get_document and keep \
-their corrections.\n\
+  3. If they ask for changes, retouch the tree with edit_tree: it keeps the rest, including \
+their corrections. Read the names in tree of get_document. Use sketch_figure again only for a \
+different figure.\n\
   4. When they agree, call design_from_tree WITHOUT parts, so it uses the tree with their \
 corrections. The result already has mountains and valleys and folds flat.\n\
 - The skeleton decides whether the model is recognizable, so think about the real anatomy before \
@@ -58,6 +58,9 @@ Example, a pangolin: [{\"name\":\"head\",\"length\":2},{\"name\":\"front leg\",\
 the user corrects them over it. Let them review it before design_from_tree without parts.\n\
 - Before a risky edit, try it with edit_document and dry_run=true: it shows the problems it would \
 cause without touching the pattern.\n\
+- To work on one part of the figure, flaps in get_document gives its region of the paper: pass it \
+as region to read only its lines. Flaps disappear once lines are moved, added or removed.\n\
+- When the user says \"this\", look at session.selected in get_document.\n\
 - For tessellations use generate_pattern. For patterns you draw yourself: edit_document, then \
 assign_folds, then validate. simulate_3d folds any of them in the user's window.\n\
 - An error with retryable=false will fail again with the same arguments.";
@@ -67,6 +70,8 @@ const HEAVY_JOBS: usize = 2;
 /// Reintentos de una edición SIN revisión exigida cuando el usuario toca el dibujo entre medias.
 const EDIT_ATTEMPTS: usize = 5;
 const POLL: Duration = Duration::from_millis(200);
+/// Lecturas que se espera a que empiece el plegado tras construir el modelo.
+const FOLD_STARTS: usize = 15;
 
 #[derive(Clone)]
 pub(crate) struct Tools {
@@ -132,6 +137,27 @@ pub(crate) struct SkeletonArgs {
     expected_revision: Option<String>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TreeEditArgs {
+    changes: TreeEditRequest,
+    /// Fail with a conflict unless the document still has this revision.
+    #[serde(default)]
+    expected_revision: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AssignArgs {
+    /// true = also recompute the mountains and valleys that came decided in an imported file.
+    /// Only if the normal call fails and the user agrees: it discards what the author chose.
+    #[serde(default)]
+    ignore_imported: bool,
+    /// Fail with a conflict unless the document still has this revision.
+    #[serde(default)]
+    expected_revision: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RevisionArgs {
@@ -158,6 +184,22 @@ pub(crate) enum HistoryAction {
 
 type Answer = Result<CallToolResult, CallToolResult>;
 
+enum Wait {
+    Computing,
+    /// Construido, y del plegado aún no se sabe nada.
+    Starting,
+    Done,
+}
+
+fn waiting(session: &Session) -> Wait {
+    match (&session.simulation, session.fold.as_ref().map(|f| f.state)) {
+        (BuildState::Computing, _) => Wait::Computing,
+        (BuildState::Built | BuildState::Warning(_), None) => Wait::Starting,
+        (BuildState::Built | BuildState::Warning(_), Some(FoldState::Computing)) => Wait::Computing,
+        _ => Wait::Done,
+    }
+}
+
 #[tool_router]
 impl Tools {
     pub(crate) fn new(bridge: Bridge, compute_timeout: Duration) -> Self {
@@ -173,7 +215,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Read the open crease pattern: paper, counts, lines (paged, filterable), session state and revision. Use elements=false for just the summary.",
+        description = "Read the open crease pattern: paper, counts, lines (paged, filterable), the tree and which area of the paper is each flap, session state (with the lines the user has selected and how the 3D folding went) and revision. Use elements=false for just the summary.",
         annotations(title = "Read pattern", read_only_hint = true, open_world_hint = false)
     )]
     pub(crate) async fn get_document(
@@ -191,7 +233,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Draw, change, move, mirror, rotate or delete lines. Applies the whole batch or nothing, as one undo step. Returns the ids of new lines in order. With dry_run=true nothing changes and you get the problems the edit would cause (new_problems) and how many it would fix.",
+        description = "Draw, change, move, copy, repeat, split or delete lines, or construct a fold from what it does (bring this point onto that line). Applies the whole batch or nothing, as one undo step. Returns the ids of new lines in order. With dry_run=true nothing changes and you get the problems the edit would cause (new_problems) and how many it would fix.",
         annotations(title = "Edit pattern", destructive_hint = false, open_world_hint = false)
     )]
     pub(crate) async fn edit_document(&self, Parameters(args): Parameters<EditArgs>) -> Answer {
@@ -275,14 +317,31 @@ impl Tools {
     }
 
     #[tool(
+        description = "Retouch the current tree by naming its parts: change a length, add, remove, move or rename. Prefer it to sketch_figure when a tree exists: it keeps everything else, including what the user corrected. Parts are named as in tree of get_document. Both sides change together unless symmetric=false. Instant, one undo step, does not touch the creases: call design_from_tree without parts afterwards.",
+        annotations(title = "Retouch tree", destructive_hint = false, open_world_hint = false)
+    )]
+    pub(crate) async fn edit_tree(&self, Parameters(args): Parameters<TreeEditArgs>) -> Answer {
+        answer(async {
+            let now = self.expect(args.expected_revision.as_deref()).await?;
+            let next = tree::edit_tree(&now.document, &args.changes)?;
+            let saved = self.commit(now.document, next).await?;
+            let mut out = changed(&saved);
+            out["tree"] = value(tree_view(&saved.document));
+            Ok(out)
+        })
+        .await
+    }
+
+    #[tool(
         description = "Compute mountains and valleys for all creases so the pattern folds flat. If it is impossible, the error lists in problems the points to correct, as validate does: fix them with edit_document and call it again. May take up to a minute on large patterns.",
         annotations(title = "Assign folds", destructive_hint = false, open_world_hint = false)
     )]
-    pub(crate) async fn assign_folds(&self, Parameters(args): Parameters<RevisionArgs>) -> Answer {
+    pub(crate) async fn assign_folds(&self, Parameters(args): Parameters<AssignArgs>) -> Answer {
+        let ignore = args.ignore_imported;
         answer(async {
             let (saved, summary) = self
-                .replace(args.expected_revision, |doc, cancelled| {
-                    compute::assign_folds(&doc, || !cancelled.load(Ordering::Relaxed))
+                .replace(args.expected_revision, move |doc, cancelled| {
+                    compute::assign_folds(&doc, ignore, || !cancelled.load(Ordering::Relaxed))
                 })
                 .await?;
             let mut out = changed(&saved);
@@ -324,7 +383,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Fold the pattern in the 3D view of the user's window and wait for the verdict. If simulation.state is still 'computing', poll get_document with elements=false.",
+        description = "Fold the pattern in the 3D view of the user's window and wait for the result, in session.fold: complete, partial (the figure is right but not all the movement could be computed), unavailable (too hard to compute; not an error of the pattern) or pattern_error (it does not fold flat; places says where). motion tells how many stages are approximate, how much the paper crosses itself and how much it stretches. If fold.state is still 'computing', it goes on in the window: tell the user, and look later with get_document and elements=false.",
         annotations(title = "Simulate in 3D", destructive_hint = false, open_world_hint = false)
     )]
     pub(crate) async fn simulate_3d(&self, Parameters(args): Parameters<RevisionArgs>) -> Answer {
@@ -332,9 +391,15 @@ impl Tools {
             let base = Box::new(self.expect(args.expected_revision.as_deref()).await?.document);
             let mut now = self.shared.bridge.ask(Request::Simulate { base }).await?;
             let deadline = tokio::time::Instant::now() + self.shared.compute_timeout;
-            while now.session.simulation == BuildState::Computing
-                && tokio::time::Instant::now() < deadline
-            {
+            // Del «construido» al primer aviso del plegado pasan unos fotogramas.
+            let mut grace = FOLD_STARTS;
+            while tokio::time::Instant::now() < deadline {
+                match waiting(&now.session) {
+                    Wait::Done => break,
+                    Wait::Starting if grace == 0 => break,
+                    Wait::Starting => grace -= 1,
+                    Wait::Computing => {}
+                }
                 tokio::time::sleep(POLL).await;
                 now = self.read().await?;
             }

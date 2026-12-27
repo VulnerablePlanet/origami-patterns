@@ -21,7 +21,8 @@ use crate::edit::Pt;
 use crate::error::{ErrorCode, ToolError};
 use crate::problem::Explainer;
 pub use crate::problem::Problem;
-use crate::tree::{Bone, SkeletonSummary};
+use crate::tree::{check_name, Bone, SkeletonSummary};
+use crate::view::{flap_views, FlapView};
 
 /// Fallos que se detallan; del resto se da el recuento.
 const MAX_DETAILS: usize = 20;
@@ -144,6 +145,10 @@ pub struct FigureRequest {
     pub paper_size: Option<f64>,
     /// Look for a left-right symmetric pattern when the figure allows it (default true).
     pub symmetric: Option<bool>,
+    /// Use a grid of at least this many units per side (maximum 64). A bigger grid than the one
+    /// found makes the figure smaller, leaves spare paper and is slower to fold. Default: the
+    /// smallest that works.
+    pub min_grid: Option<u32>,
 }
 
 /// A figure to draw as a stick figure only, for the user to review.
@@ -156,6 +161,7 @@ pub struct SketchRequest {
 }
 
 fn sketch(parts: &[PartSpec]) -> Result<TreeSketch, ToolError> {
+    parts.iter().try_for_each(|p| check_name(&p.name))?;
     let parts: Vec<Part> = parts
         .iter()
         .map(|p| Part {
@@ -206,10 +212,15 @@ pub struct DesignSummary {
     pub symmetric: Option<bool>,
     /// Lo que más se aparta un hueso de lo pedido, en tanto por ciento.
     pub length_error_percent: f64,
+    /// Dónde quedó cada punta en el papel.
+    pub flaps: Vec<FlapView>,
 }
 
 /// Tope de nodos. El plazo corta los cálculos largos; esto, los disparates.
 pub(crate) const MAX_TREE_NODES: usize = 64;
+
+/// Más unidades que estas y el patrón no lo pliega nadie.
+const MAX_MIN_GRID: u32 = 64;
 
 /// De la figura al patrón, por el mismo camino que «Generar patrón 2D». El árbol queda en el
 /// documento: el usuario lo ve y lo retoca en la pestaña Árbol.
@@ -230,8 +241,13 @@ pub fn design_from_tree(
     small_enough(&sketch)?;
     let paper = req.paper_size.unwrap_or_else(|| doc.paper_size());
     // Un árbol a medias o un papel imposible: cosa de los argumentos, no de la geometría.
+    let min_grid = req.min_grid.unwrap_or(0);
+    if min_grid > MAX_MIN_GRID {
+        return Err(ToolError::invalid(format!("min_grid admite hasta {MAX_MIN_GRID}")));
+    }
     let mut job = TreePatternJob::new(&sketch, paper, req.symmetric.unwrap_or(true))
-        .map_err(|e| ToolError::invalid(e.to_string()))?;
+        .map_err(|e| ToolError::invalid(e.to_string()))?
+        .with_min_grid(min_grid);
     let outcome = loop {
         if !keep_going() {
             return Err(ToolError::new(ErrorCode::Timeout, "cálculo cancelado; no se cambió nada"));
@@ -251,6 +267,7 @@ pub fn design_from_tree(
         grid: made.grid,
         symmetric: made.symmetric,
         length_error_percent: (1000.0 * made.length_error).round() / 10.0,
+        flaps: flap_views(&made.document),
     };
     let mut next = made.document;
     next.set_tree(sketch);
@@ -384,12 +401,17 @@ fn is_zero(n: &usize) -> bool {
 
 /// Calcula montes y valles de TODOS los pliegues editables, por el mismo camino que el botón
 /// «Calcular montes y valles» desde cero. `keep_going` se consulta a menudo: `false` = abandonar.
+///
+/// `ignore_imported`: también los que el archivo traía decididos, como «Recalcular ignorando la
+/// asignación del archivo».
 pub fn assign_folds(
     doc: &EditorDocument,
+    ignore_imported: bool,
     keep_going: impl FnMut() -> bool,
 ) -> Result<(EditorDocument, AssignSummary), ToolError> {
-    let plan = assign_plan(doc, Recalc::Normal)
-        .map_err(|e| ToolError::new(ErrorCode::Unsolvable, e.to_string()))?;
+    let mode = if ignore_imported { Recalc::IgnoreFileAssignment } else { Recalc::Normal };
+    let plan =
+        assign_plan(doc, mode).map_err(|e| ToolError::new(ErrorCode::Unsolvable, e.to_string()))?;
     let editable = |id| doc.element(id).is_some_and(|e| doc.element_editable(e));
     let free = crease_elements(doc, &plan.cp)
         .into_iter()

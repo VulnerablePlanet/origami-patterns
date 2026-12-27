@@ -75,6 +75,7 @@ impl LocalTools {
             "generate_pattern" => with(args, |a| t.generate_pattern(a)).await,
             "design_from_tree" => with(args, |a| t.design_from_tree(a)).await,
             "sketch_figure" => with(args, |a| t.sketch_figure(a)).await,
+            "edit_tree" => with(args, |a| t.edit_tree(a)).await,
             "draw_tree" => with(args, |a| t.draw_tree(a)).await,
             "assign_folds" => with(args, |a| t.assign_folds(a)).await,
             "validate" => with(args, |a| t.validate(a)).await,

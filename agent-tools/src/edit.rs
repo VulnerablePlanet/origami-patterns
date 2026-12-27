@@ -1,7 +1,8 @@
 //! Operaciones de edición por lotes.
 
+use editor_core::axioms::{self, Line};
 use editor_core::document::{
-    DocumentError, EditorDocument, ElementId, ElementKind, FoldState, GuideAxis,
+    DocumentError, EditorDocument, Element, ElementId, ElementKind, FoldState, GuideAxis,
 };
 use editor_core::snapping::{snap_point, SnapConfig, SnapKind};
 use engine::planar::SegmentAssignment;
@@ -19,6 +20,9 @@ pub const MAX_OPERATIONS: usize = 2_000;
 /// coordenadas con unos pocos decimales: sin imán, un trazo «hasta» un vértice leído de
 /// `get_document` quedaría colgando y el patrón no cerraría.
 pub const SNAP_RATIO: f64 = 1e-3;
+
+/// Líneas nuevas por copia. Lo mismo que caben en una llamada dibujadas una a una.
+const MAX_COPIES: usize = MAX_OPERATIONS;
 
 /// A point on the unfolded paper. Origin is the bottom-left corner, y grows upwards.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -118,8 +122,77 @@ pub enum EditOp {
     Delete {
         ids: Vec<ElementId>,
     },
+    /// Copy lines in a row: each copy is moved (dx, dy) from the previous one. A copy that lands
+    /// on an existing line is skipped, here and in the other copies.
+    Copy {
+        ids: Vec<ElementId>,
+        dx: f64,
+        dy: f64,
+        /// How many copies, not counting the original.
+        times: usize,
+    },
+    /// Copy lines around a point, each copy rotated counter-clockwise from the previous one.
+    CopyAround {
+        ids: Vec<ElementId>,
+        center: Pt,
+        degrees: f64,
+        times: usize,
+    },
+    /// Copy lines to the other side of an axis.
+    CopyMirrored {
+        ids: Vec<ElementId>,
+        axis: Axis,
+        position: f64,
+    },
+    /// Cut one crease into pieces at points that lie on it. The pieces get new ids.
+    Split {
+        id: ElementId,
+        at: Vec<Pt>,
+    },
+    /// Keep creases in the drawing but do not fold them. set_kind folds them again.
+    Unfold {
+        ids: Vec<ElementId>,
+    },
+    /// Draw a crease across the whole paper from what it does (Huzita-Justin axioms), exactly and
+    /// without computing coordinates.
+    Construct {
+        fold: Construction,
+        kind: LineKind,
+        /// Which one, when several folds do it. Omit it first: the error lists them.
+        solution: Option<usize>,
+    },
     /// Swap every mountain and valley of the pattern.
     InvertAll {},
+}
+
+/// A straight line through two points.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+pub struct Ln {
+    pub from: Pt,
+    pub to: Pt,
+}
+
+/// What the fold does.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(inline)]
+pub enum Construction {
+    /// Passes through both points.
+    Through { a: Pt, b: Pt },
+    /// Brings point a onto point b.
+    PointToPoint { a: Pt, b: Pt },
+    /// Brings line a onto line b (bisects their angle).
+    LineToLine { a: Ln, b: Ln },
+    /// Passes through the point, perpendicular to the line.
+    Perpendicular { point: Pt, line: Ln },
+    /// Passes through pivot and brings point onto line.
+    PointToLine { pivot: Pt, point: Pt, line: Ln },
+    /// Brings point a onto line a and point b onto line b.
+    TwoPointsToTwoLines { point_a: Pt, line_a: Ln, point_b: Pt, line_b: Ln },
+    /// Brings point onto line, perpendicular to the other line.
+    PointToLinePerpendicular { point: Pt, line: Ln, perpendicular_to: Ln },
 }
 
 /// Aplica el lote a una COPIA: `Ok` con el documento nuevo y los ids creados (en orden), o el
@@ -156,16 +229,7 @@ fn apply_one(
     match op {
         EditOp::AddLine { from, to, kind } => {
             let (a, b) = (snap(doc, *from)?, snap(doc, *to)?);
-            let added = match kind {
-                LineKind::Reference => doc.add_reference(a, b),
-                LineKind::Mountain => doc.add_crease(a, b, SegmentAssignment::Mountain),
-                LineKind::Valley => doc.add_crease(a, b, SegmentAssignment::Valley),
-                LineKind::Cut => doc.add_crease(a, b, SegmentAssignment::Cut),
-            };
-            let id = added
-                .map_err(document_error)?
-                .ok_or_else(|| ToolError::invalid("los dos extremos son el mismo punto."))?;
-            created.push(id);
+            created.push(add(doc, a, b, *kind)?);
         }
         EditOp::SetKind { ids, kind } => {
             require_editable(doc, ids)?;
@@ -220,6 +284,39 @@ fn apply_one(
             require_editable(doc, ids)?;
             doc.delete_elements(ids);
         }
+        EditOp::Copy { ids, dx, dy, times } => {
+            copies(doc, ids, *times, created, |p, k| (p.0 + dx * k as f64, p.1 + dy * k as f64))?
+        }
+        EditOp::CopyAround { ids, center, degrees, times } => {
+            let c = center.tuple();
+            copies(doc, ids, *times, created, |p, k| {
+                let (sin, cos) = (degrees * k as f64).to_radians().sin_cos();
+                let (x, y) = (p.0 - c.0, p.1 - c.1);
+                (c.0 + x * cos - y * sin, c.1 + x * sin + y * cos)
+            })?
+        }
+        EditOp::CopyMirrored { ids, axis, position } => {
+            copies(doc, ids, 1, created, |p, _| match axis {
+                Axis::Vertical => (2.0 * position - p.0, p.1),
+                Axis::Horizontal => (p.0, 2.0 * position - p.1),
+            })?
+        }
+        EditOp::Split { id, at } => split(doc, *id, at, created)?,
+        EditOp::Unfold { ids } => {
+            require_editable(doc, ids)?;
+            for id in ids {
+                let mut info = doc.element(*id).ok_or_else(|| missing(*id))?.info;
+                info.fold = FoldState::Unfolded;
+                info.computed = false;
+                doc.set_stroke_info(*id, info).map_err(|_| {
+                    ToolError::invalid(format!("el elemento {id} no es un pliegue."))
+                })?;
+            }
+        }
+        EditOp::Construct { fold, kind, solution } => {
+            let (a, b) = construct(doc, fold, *solution)?;
+            created.push(add(doc, a, b, *kind)?);
+        }
         EditOp::InvertAll {} => {
             if doc.invert_all().map_err(document_error)? == 0 {
                 return Err(ToolError::invalid("no hay montes ni valles que invertir."));
@@ -227,6 +324,170 @@ fn apply_one(
         }
     }
     Ok(())
+}
+
+fn add(
+    doc: &mut EditorDocument,
+    a: (f64, f64),
+    b: (f64, f64),
+    kind: LineKind,
+) -> Result<ElementId, ToolError> {
+    let added = match kind {
+        LineKind::Reference => doc.add_reference(a, b),
+        LineKind::Mountain => doc.add_crease(a, b, SegmentAssignment::Mountain),
+        LineKind::Valley => doc.add_crease(a, b, SegmentAssignment::Valley),
+        LineKind::Cut => doc.add_crease(a, b, SegmentAssignment::Cut),
+    };
+    added
+        .map_err(document_error)?
+        .ok_or_else(|| ToolError::invalid("los dos extremos son el mismo punto."))
+}
+
+/// `times` copias de `ids`; `image(p, k)` da el sitio de un punto en la copia `k`, desde 1. Los
+/// extremos se imantan como los que se dibujan, para que una copia que toca otra línea cierre.
+fn copies(
+    doc: &mut EditorDocument,
+    ids: &[ElementId],
+    times: usize,
+    created: &mut Vec<ElementId>,
+    image: impl Fn((f64, f64), usize) -> (f64, f64),
+) -> Result<(), ToolError> {
+    if ids.is_empty() || times == 0 {
+        return Err(ToolError::invalid("ids está vacío o times es 0."));
+    }
+    if ids.len().saturating_mul(times) > MAX_COPIES {
+        return Err(ToolError::invalid(format!("como mucho {MAX_COPIES} líneas nuevas a la vez.")));
+    }
+    let originals: Vec<Element> = ids
+        .iter()
+        .map(|&id| doc.element(id).copied().ok_or_else(|| missing(id)))
+        .collect::<Result<_, _>>()?;
+    let near = paper_side(doc) * SNAP_RATIO;
+    let same = |p: (f64, f64), q: (f64, f64)| (p.0 - q.0).hypot(p.1 - q.1) <= near;
+    for k in 1..=times {
+        for e in &originals {
+            let (a, b) = e.kind.endpoints();
+            let place = |p| {
+                let (x, y) = image(p, k);
+                snap(doc, Pt { x, y }).map_err(|err| ToolError {
+                    message: format!(
+                        "la copia {k} del elemento {} se saldría: {}",
+                        e.id, err.message
+                    ),
+                    ..err
+                })
+            };
+            let (a, b) = (place(a)?, place(b)?);
+            let there = doc.elements().iter().any(|o| {
+                let (p, q) = o.kind.endpoints();
+                (same(p, a) && same(q, b)) || (same(p, b) && same(q, a))
+            });
+            if there {
+                continue;
+            }
+            let id = match e.kind {
+                ElementKind::Reference { .. } => add(doc, a, b, LineKind::Reference)?,
+                ElementKind::Crease { assignment, .. } => {
+                    let id = doc.add_crease(a, b, assignment).map_err(document_error)?;
+                    let id =
+                        id.ok_or_else(|| ToolError::invalid("una copia se queda en un punto."))?;
+                    doc.set_stroke_info(id, e.info).map_err(document_error)?;
+                    id
+                }
+            };
+            created.push(id);
+        }
+    }
+    Ok(())
+}
+
+fn split(
+    doc: &mut EditorDocument,
+    id: ElementId,
+    at: &[Pt],
+    created: &mut Vec<ElementId>,
+) -> Result<(), ToolError> {
+    require_editable(doc, &[id])?;
+    let kind = doc.element(id).ok_or_else(|| missing(id))?.kind;
+    let ElementKind::Crease { p1, p2, assignment } = kind else {
+        return Err(ToolError::invalid(format!("el elemento {id} no es un pliegue.")));
+    };
+    let (dx, dy) = (p2.0 - p1.0, p2.1 - p1.1);
+    let (length, near) = (dx.hypot(dy), paper_side(doc) * SNAP_RATIO);
+    let mut cuts = Vec::new();
+    for p in at {
+        let q = snap(doc, *p)?;
+        let along = ((q.0 - p1.0) * dx + (q.1 - p1.1) * dy) / length;
+        let aside = ((q.0 - p1.0) * dy - (q.1 - p1.1) * dx).abs() / length;
+        if aside > near || along <= near || along >= length - near {
+            return Err(ToolError::invalid(format!(
+                "({}, {}) no está sobre el elemento {id}, entre sus extremos.",
+                p.x, p.y
+            )));
+        }
+        cuts.push((along, q));
+    }
+    if cuts.is_empty() {
+        return Err(ToolError::invalid("at está vacío."));
+    }
+    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    cuts.dedup_by(|a, b| (a.0 - b.0).abs() <= near);
+    let stops: Vec<(f64, f64)> =
+        std::iter::once(p1).chain(cuts.into_iter().map(|c| c.1)).chain([p2]).collect();
+    let pieces: Vec<_> = stops.windows(2).map(|w| (w[0], w[1], assignment)).collect();
+    created.extend(doc.split_crease(id, &pieces).map_err(document_error)?);
+    Ok(())
+}
+
+type Stroke = ((f64, f64), (f64, f64));
+
+/// Los extremos, en el borde del papel, del pliegue que hace lo pedido.
+fn construct(
+    doc: &EditorDocument,
+    fold: &Construction,
+    solution: Option<usize>,
+) -> Result<Stroke, ToolError> {
+    let at = |p: &Pt| snap(doc, *p);
+    let line = |l: &Ln| {
+        Line::through(at(&l.from)?, at(&l.to)?)
+            .ok_or_else(|| ToolError::invalid("una recta necesita dos puntos distintos."))
+    };
+    let one = |l: Option<Line>| l.into_iter().collect::<Vec<_>>();
+    let found = match fold {
+        Construction::Through { a, b } => one(axioms::o1(at(a)?, at(b)?)),
+        Construction::PointToPoint { a, b } => one(axioms::o2(at(a)?, at(b)?)),
+        Construction::LineToLine { a, b } => axioms::o3(line(a)?, line(b)?),
+        Construction::Perpendicular { point, line: l } => one(axioms::o4(at(point)?, line(l)?)),
+        Construction::PointToLine { pivot, point, line: l } => {
+            axioms::o5(at(pivot)?, at(point)?, line(l)?)
+        }
+        Construction::TwoPointsToTwoLines { point_a, line_a, point_b, line_b } => {
+            axioms::o6(at(point_a)?, line(line_a)?, at(point_b)?, line(line_b)?)
+        }
+        Construction::PointToLinePerpendicular { point, line: l, perpendicular_to } => {
+            one(axioms::o7(at(point)?, line(l)?, line(perpendicular_to)?))
+        }
+    };
+    let outline = doc.paper_outline();
+    let on_paper: Vec<_> =
+        found.into_iter().filter_map(|l| axioms::clip_to_paper(l, &outline)).collect();
+    let list = || {
+        let show = |(k, (a, b)): (usize, &Stroke)| {
+            format!("{k}: ({:.4}, {:.4}) a ({:.4}, {:.4})", a.0, a.1, b.0, b.1)
+        };
+        on_paper.iter().enumerate().map(show).collect::<Vec<_>>().join("; ")
+    };
+    match (on_paper.len(), solution) {
+        (0, _) => Err(ToolError::invalid("ningún pliegue sobre el papel hace eso.")),
+        (1, None) => Ok(on_paper[0]),
+        (n, None) => Err(ToolError::invalid(format!(
+            "{n} pliegues lo hacen; elige con solution: {}.",
+            list()
+        ))),
+        (n, Some(k)) => on_paper.get(k).copied().ok_or_else(|| {
+            ToolError::invalid(format!("solution va de 0 a {}: {}.", n - 1, list()))
+        }),
+    }
 }
 
 /// Una transformación, tras comprobar que NINGÚN extremo sale del papel: el documento lo

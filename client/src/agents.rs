@@ -7,6 +7,7 @@
 //! - [`window`]: el apartado de los ajustes, con las órdenes de conexión listas para copiar.
 
 pub mod bridge;
+mod fold;
 pub mod window;
 
 use std::path::{Path, PathBuf};

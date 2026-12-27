@@ -170,7 +170,7 @@ fn un_fallo_trae_los_trazos_y_los_angulos() {
     assert_eq!((vertex.mountains, vertex.valleys), (3, 1));
 
     // El mismo detalle cuando no se pueden calcular los montes y valles.
-    let err = compute::assign_folds(&doc, || true).unwrap_err();
+    let err = compute::assign_folds(&doc, false, || true).unwrap_err();
     assert_eq!(err.code, ErrorCode::Unsolvable);
     let at = |p: &&compute::Problem| p.at == Some(Pt { x: 1.0, y: 1.0 });
     let culprit = err.problems.iter().find(at).unwrap();
@@ -189,10 +189,10 @@ fn asignar_montes_y_valles_deja_un_patron_que_pliega_localmente() {
         ],
     );
     let before = revision(&doc);
-    let (next, summary) = compute::assign_folds(&doc, || true).unwrap();
+    let (next, summary) = compute::assign_folds(&doc, false, || true).unwrap();
     assert!(compute::validate(&next).locally_flat_foldable, "{summary:?}");
     assert_eq!(revision(&doc), before);
-    let stopped = compute::assign_folds(&doc, || false).unwrap_err();
+    let stopped = compute::assign_folds(&doc, false, || false).unwrap_err();
     assert_eq!(stopped.code, ErrorCode::Timeout);
 }
 

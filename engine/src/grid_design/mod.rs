@@ -57,11 +57,19 @@ pub struct GridDesignOptions {
     pub seed: u64,
     /// Si el árbol es simétrico, se intenta primero que el patrón también lo sea.
     pub symmetric: bool,
+    /// No usar una rejilla menor que esta. Cero = la más pequeña que salga.
+    pub min_grid: i32,
 }
 
 impl Default for GridDesignOptions {
     fn default() -> Self {
-        GridDesignOptions { extra_grid: 20, conflicts: 4_000, seed: 1, symmetric: true }
+        GridDesignOptions {
+            extra_grid: 20,
+            conflicts: 4_000,
+            seed: 1,
+            symmetric: true,
+            min_grid: 0,
+        }
     }
 }
 
@@ -190,6 +198,11 @@ impl GridDesigner {
         self
     }
 
+    /// Ver [`GridDesignOptions::min_grid`].
+    pub fn set_min_grid(&mut self, grid: i32) {
+        self.options.min_grid = grid;
+    }
+
     /// ¿Se ha pedido, y admite el árbol, un patrón simétrico?
     pub fn is_symmetric(&self) -> bool {
         self.symmetric
@@ -234,7 +247,7 @@ impl GridDesigner {
         } else {
             (Style::Border, border)
         };
-        let grid = grid + (k / round) as i32;
+        let grid = grid.max(self.options.min_grid) + (k / round) as i32;
         let (placement, axis) = plan.place(style, grid, seed.wrapping_add(k as u64), keep_going)?;
         let folding = Folding::new(&plan.tree, &placement).map_err(GridDesignError::Internal)?;
         let twin = axis

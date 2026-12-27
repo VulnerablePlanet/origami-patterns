@@ -131,6 +131,8 @@ impl Rig {
                     view: View::Flat,
                     simulation: BuildState::Idle,
                     tree_picture: None,
+                    fold: None,
+                    selected: Vec::new(),
                 },
             })
         });

@@ -251,6 +251,11 @@ fn con_el_arbol_dibujado_se_ofrece_seguir() {
     tool(&mut rig, "design_from_tree", true);
     rig.view.apply(Event::Ended(End::Done));
     assert!(!rig.view.tree_waits());
+
+    rig.view.sent(&send("la cola más larga"));
+    tool(&mut rig, "edit_tree", true);
+    rig.view.apply(Event::Ended(End::Done));
+    assert!(rig.view.tree_waits(), "un árbol retocado también espera el visto bueno");
 }
 
 /// GARANTIZA que se cambia de modelo por su nombre a medias, y solo a uno que se pueda usar.

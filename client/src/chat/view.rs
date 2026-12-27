@@ -128,7 +128,7 @@ impl ChatView {
     pub fn tree_waits(&self) -> bool {
         let last = self.entries.iter().rev().find_map(|e| match e {
             Entry::Tool { name, state: ToolState::Done } => match name.as_str() {
-                "sketch_figure" | "draw_tree" => Some(true),
+                "sketch_figure" | "draw_tree" | "edit_tree" => Some(true),
                 "design_from_tree" | "generate_pattern" => Some(false),
                 _ => None,
             },
@@ -278,6 +278,7 @@ pub fn tool_label(name: &str) -> &str {
         "design_from_tree" => "Diseñar la figura",
         "sketch_figure" => "Dibujar el árbol",
         "draw_tree" => "Dibujar el esqueleto",
+        "edit_tree" => "Retocar el árbol",
         "assign_folds" => "Calcular montes y valles",
         "validate" => "Comprobar los pliegues",
         "history" => "Deshacer o rehacer",

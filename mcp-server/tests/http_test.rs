@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use agent_tools::{ErrorCode, ToolError};
 use editor_core::document::EditorDocument;
 use mcp_server::{
-    BuildState, Config, Job, McpServer, Request, Session, Snapshot, StartError, View,
+    BuildState, Config, FoldReport, FoldState, Job, McpServer, Request, Session, Snapshot,
+    StartError, View,
 };
 use serde_json::{json, Value};
 
@@ -19,6 +20,10 @@ struct Window {
     history: Vec<EditorDocument>,
     at: usize,
     commits: usize,
+    /// Lo que la ventana dice del 3D; al pedirlo, cada lectura avanza un paso de `folding`.
+    simulation: BuildState,
+    fold: Option<FoldReport>,
+    folding: Vec<(BuildState, Option<FoldReport>)>,
 }
 
 impl Window {
@@ -34,7 +39,11 @@ impl Window {
             Err(ToolError::conflict("otra"))
         };
         match request {
-            Request::Read | Request::Simulate { .. } => {}
+            Request::Read | Request::Simulate { .. } => {
+                if !self.folding.is_empty() {
+                    (self.simulation, self.fold) = self.folding.remove(0);
+                }
+            }
             Request::Commit(c) => {
                 same(self, &c.base)?;
                 self.history.truncate(self.at + 1);
@@ -59,8 +68,10 @@ impl Window {
                 can_undo: self.at > 0,
                 can_redo: self.at + 1 < self.history.len(),
                 view: View::Flat,
-                simulation: BuildState::Idle,
+                simulation: self.simulation.clone(),
                 tree_picture: None,
+                fold: self.fold.clone(),
+                selected: Vec::new(),
             },
         })
     }
@@ -90,7 +101,14 @@ impl Rig {
         })
         .unwrap();
         let doc = EditorDocument::new(2.0, 8).unwrap();
-        let window = Arc::new(Mutex::new(Window { history: vec![doc], at: 0, commits: 0 }));
+        let window = Arc::new(Mutex::new(Window {
+            history: vec![doc],
+            at: 0,
+            commits: 0,
+            simulation: BuildState::Idle,
+            fold: None,
+            folding: Vec::new(),
+        }));
         let (frozen, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let served = Arc::new(AtomicUsize::new(0));
         let thread = {
@@ -211,6 +229,7 @@ fn el_agente_descubre_las_herramientas() {
         "design_from_tree",
         "draw_tree",
         "edit_document",
+        "edit_tree",
         "generate_pattern",
         "get_document",
         "history",
@@ -489,4 +508,42 @@ fn el_servidor_no_anade_retraso_apreciable() {
     });
     println!("899 trazos: lectura {read:?}, edición {edit:?}");
     assert!(read < Duration::from_millis(500) && edit < Duration::from_millis(500));
+}
+
+/// GARANTIZA que simular espera al PLEGADO, no solo a que el modelo se construya, y que un patrón
+/// rechazado contesta sin esperar a un plegado que no va a haber.
+#[test]
+fn simular_espera_al_resultado_del_plegado() {
+    let rig = Rig::new();
+    let fold = |state| Some(FoldReport { state, ..Default::default() });
+    let steps = vec![
+        (BuildState::Idle, None),
+        (BuildState::Computing, None),
+        (BuildState::Built, None),
+        (BuildState::Built, fold(FoldState::Computing)),
+        (BuildState::Built, fold(FoldState::Partial)),
+    ];
+    rig.window.lock().unwrap().folding = steps;
+    let done = rig.call("simulate_3d", json!({})).unwrap();
+    assert_eq!(done["session"]["fold"]["state"], "partial", "{done}");
+
+    let rejected = BuildState::Rejected("no cierra".into());
+    rig.window.lock().unwrap().folding = vec![(BuildState::Idle, None), (rejected, None)];
+    let before = Instant::now();
+    let done = rig.call("simulate_3d", json!({})).unwrap();
+    assert_eq!(done["session"]["simulation"]["state"], "rejected", "{done}");
+    assert!(before.elapsed() < Duration::from_secs(2));
+}
+
+/// GARANTIZA que retocar el árbol es un solo paso de deshacer y devuelve cómo quedó.
+#[test]
+fn el_arbol_se_retoca_y_se_devuelve() {
+    let rig = Rig::new();
+    let parts = json!([{"name": "head", "length": 2}, {"name": "leg", "length": 2, "pair": true}]);
+    rig.call("sketch_figure", json!({"figure": {"parts": parts}})).unwrap();
+    let ops = json!([{"op": "set_length", "part": "leg", "length": 4}]);
+    let done = rig.call("edit_tree", json!({"changes": {"operations": ops}})).unwrap();
+    let legs = done["tree"]["bones"].as_array().unwrap().iter();
+    assert_eq!(legs.filter(|b| b["length"] == 4.0).count(), 2, "{done}");
+    assert_eq!(rig.window.lock().unwrap().commits, 2);
 }

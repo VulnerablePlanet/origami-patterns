@@ -68,6 +68,13 @@ elegido y espera. El usuario lo corrige, pide cambios o dice que siga, y entonce
 con un pangolín (2026-12-26), uno de 14 puntas dio 1584 pliegues y no terminó de plegarse en 9
 minutos; el de 6 puntas, 190 pliegues y 17 segundos.
 
+`edit_tree` retoca ese árbol nombrando sus partes. Los nombres se guardan con cada nodo, así que un
+retoque conserva lo que el usuario corrigió, cosa que volver a dibujar no hace. Un nodo sin nombre
+(dibujado con el ratón) se nombra por su número, que no cambia durante el lote.
+
+El documento guarda además dónde quedó cada punta en el papel (`flaps`), con la huella de las líneas a
+las que corresponde. Si las líneas cambian, el mapa deja de valer solo; al deshacer, vuelve.
+
 `draw_tree` es para copiar una figura de una IMAGEN, y ahí sí van coordenadas (de 0 a 1000 en cada
 lado): lo que importa es que cada articulación caiga sobre la imagen que el usuario tiene en el
 lienzo, para corregirla de un vistazo. Solo deja el esqueleto. Las longitudes salen aproximadas y

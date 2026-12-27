@@ -32,6 +32,7 @@
 //!    parte del estado clonado, así que undo/redo mantiene la estabilidad.
 
 use crate::constraints::Constraint;
+use crate::flaps::{Flap, FlapMap};
 use crate::tree_sketch::TreeSketch;
 use engine::assignment::role::CreaseRole;
 use engine::cp::CreasePattern;
@@ -423,6 +424,10 @@ pub struct EditorDocument {
     /// entra en [`EditorDocument::validation_hash`]: no cambia los pliegues.
     #[serde(default, skip_serializing_if = "TreeSketch::is_empty")]
     tree: TreeSketch,
+    /// Dónde quedó cada punta del árbol en el papel, si el patrón salió de uno. Se lee con
+    /// [`EditorDocument::flaps`], que lo ignora cuando los pliegues ya no son aquellos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    flaps: Option<FlapMap>,
     next_id: u64,
 }
 
@@ -623,6 +628,7 @@ impl EditorDocument {
             grid_families: GridFamilies::default(),
             grid_off: false,
             tree: TreeSketch::new(),
+            flaps: None,
             next_id: 1,
         })
     }
@@ -880,6 +886,16 @@ impl EditorDocument {
 
     pub fn set_tree(&mut self, tree: TreeSketch) {
         self.tree = tree;
+    }
+
+    /// Las aletas del patrón; vacío si no salió de un árbol o si sus líneas han cambiado.
+    pub fn flaps(&self) -> &[Flap] {
+        self.flaps.as_ref().map_or(&[], |map| map.of(self))
+    }
+
+    /// Anota las aletas del patrón que hay AHORA.
+    pub fn set_flaps(&mut self, flaps: Vec<Flap>) {
+        self.flaps = Some(FlapMap::new(self, flaps));
     }
 
     pub fn len(&self) -> usize {
