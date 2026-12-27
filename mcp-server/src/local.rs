@@ -100,6 +100,8 @@ impl LocalTools {
             "draw_tree" => with(args, |a| t.draw_tree(a)).await,
             "assign_folds" => with(args, |a| t.assign_folds(a)).await,
             "validate" => with(args, |a| t.validate(a)).await,
+            "suggest_fixes" => with(args, |a| t.suggest_fixes(a)).await,
+            "accept_fixes" => with(args, |a| t.accept_fixes(a)).await,
             "history" => with(args, |a| t.history(a)).await,
             "simulate_3d" => with(args, |a| t.simulate_3d(a)).await,
             other => return Outcome::error(format!("no existe la herramienta «{other}»")),

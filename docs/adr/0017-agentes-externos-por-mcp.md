@@ -86,6 +86,11 @@ se prueba sin ventana. Lo marcado va numerado y los números se explican en el t
 falta una fuente. En el chat, el resultado de una herramienta de Chat Completions solo admite texto:
 la imagen va detrás, como un mensaje del usuario. A un modelo que no ve imágenes no se le ofrece.
 
+**Capas y arreglos (2026-12-27).** Una capa bloqueada es del usuario: un agente no la desbloquea, ni la
+oculta, ni la borra, ni pierde líneas al recortar el papel. `suggest_fixes` y `accept_fixes` son dos
+herramientas para que la primera sea de solo lectura. No se guarda nada entre las dos: el cálculo es
+determinista y aceptar lo repite, así que exige la revisión que se miró.
+
 ## Seguridad
 
 - Escucha solo en `127.0.0.1`; no hay opción para abrirlo a la red.

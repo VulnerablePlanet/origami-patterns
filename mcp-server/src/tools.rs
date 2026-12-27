@@ -7,6 +7,7 @@ use std::time::Duration;
 use agent_tools::compute::{self, FigureRequest, GenerateRequest, SketchRequest};
 use agent_tools::edit::{apply_edits, EditOp};
 use agent_tools::picture::{self, PictureRequest};
+use agent_tools::repair;
 use agent_tools::tree::{self, SkeletonRequest, TreeEditRequest};
 use agent_tools::view::{document_view, revision, tree_view, DocumentQuery};
 use agent_tools::{ErrorCode, ToolError};
@@ -58,6 +59,11 @@ Example, a pangolin: [{\"name\":\"head\",\"length\":2},{\"name\":\"front leg\",\
 {\"name\":\"tail\",\"from\":\"hips\",\"length\":5}]\n\
 - To copy a figure from a picture: draw_tree puts the joints where they are in the picture and \
 the user corrects them over it. Let them review it before design_from_tree without parts.\n\
+- If assign_folds fails on a pattern that is drawn or imported, call suggest_fixes: it finds the \
+creases that are missing, the reference lines that should fold and the points off the grid. Tell \
+the user what it proposes and accept_fixes what they want, then assign_folds again.\n\
+- Put separate things (texture, construction lines) in their own layer, with add_layer in \
+edit_document. The layers the user locked are theirs: never ask to work around them.\n\
 - Before a risky edit, try it with edit_document and dry_run=true: it shows the problems it would \
 cause without touching the pattern.\n\
 - To work on one part of the figure, flaps in get_document gives its region of the paper: pass it \
@@ -165,6 +171,15 @@ pub(crate) struct AssignArgs {
     expected_revision: Option<String>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FixArgs {
+    /// The numbers from suggest_fixes, all or nothing.
+    numbers: Vec<usize>,
+    /// Required: the revision suggest_fixes returned. The numbers only mean something there.
+    expected_revision: String,
+}
+
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct RevisionArgs {
@@ -262,7 +277,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Draw, change, move, copy, repeat, split or delete lines, or construct a fold from what it does (bring this point onto that line). Applies the whole batch or nothing, as one undo step. Returns the ids of new lines in order. With dry_run=true nothing changes and you get the problems the edit would cause (new_problems) and how many it would fix.",
+        description = "Draw, change, move, copy, repeat, split or delete lines, or construct a fold from what it does (bring this point onto that line). Also organizes layers, sets the grid and cuts the paper. Applies the whole batch or nothing, as one undo step. Returns the ids of new lines in order. With dry_run=true nothing changes and you get the problems the edit would cause (new_problems) and how many it would fix.",
         annotations(title = "Edit pattern", destructive_hint = false, open_world_hint = false)
     )]
     pub(crate) async fn edit_document(&self, Parameters(args): Parameters<EditArgs>) -> Answer {
@@ -390,6 +405,44 @@ impl Tools {
             let current = revision(&now.document);
             let mut out = value(self.heavy(move |_| Ok(compute::validate(&now.document))).await?);
             out["revision"] = json!(current);
+            Ok(out)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Find what a drawn or imported pattern needs before it can fold flat, without changing it: creases that are missing, reference lines that should be folds, or points to move onto the grid. completion tells whether the missing creases were found. Accept them by number with accept_fixes.",
+        annotations(title = "Suggest fixes", read_only_hint = true, open_world_hint = false)
+    )]
+    pub(crate) async fn suggest_fixes(&self, Parameters(args): Parameters<RevisionArgs>) -> Answer {
+        answer(async {
+            let now = self.expect(args.expected_revision.as_deref()).await?;
+            let current = revision(&now.document);
+            let search = move |cancelled: &AtomicBool| {
+                repair::suggest_fixes(&now.document, || !cancelled.load(Ordering::Relaxed))
+            };
+            let mut out = value(self.heavy(search).await?);
+            out["revision"] = json!(current);
+            Ok(out)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Apply fixes from suggest_fixes by number, all together as one undo step. One with needs_snap also needs the snap_to_grid fix. New creases have no mountain or valley yet: call assign_folds afterwards.",
+        annotations(title = "Accept fixes", destructive_hint = false, open_world_hint = false)
+    )]
+    pub(crate) async fn accept_fixes(&self, Parameters(args): Parameters<FixArgs>) -> Answer {
+        let numbers = args.numbers;
+        answer(async {
+            let (saved, summary) = self
+                .replace(Some(args.expected_revision), move |doc, cancelled| {
+                    let going = || !cancelled.load(Ordering::Relaxed);
+                    repair::accept_fixes(&doc, &numbers, going)
+                })
+                .await?;
+            let mut out = changed(&saved);
+            out["accepted"] = value(summary);
             Ok(out)
         })
         .await

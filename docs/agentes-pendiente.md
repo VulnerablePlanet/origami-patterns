@@ -16,9 +16,6 @@ igual para el chat integrado y para los agentes externos: usan las mismas herram
 | No puede | Hace falta |
 |---|---|
 | Poner restricciones | Exponer `editor_core::constraints` |
-| Crear, elegir u ocultar capas | Operaciones de capa; respetando las que bloqueó el usuario |
-| Cambiar la rejilla o recortar el papel | Operaciones sobre funciones que ya existen |
-| Convertir referencias en pliegues y aceptar propuestas | Exponer `editor_core::proposals` |
 
 ## Diseñar
 
@@ -34,7 +31,7 @@ capa bloqueada. Si se añade exportar, que sea pidiendo confirmación en la vent
 
 ## Orden propuesto
 
-1. Capas, rejilla y propuestas.
+1. Restricciones y guías.
 2. Texturas, con un estudio previo sobre una sola aleta. El mapa de aletas ya da su zona.
 
 ## Hecho
@@ -53,3 +50,6 @@ capa bloqueada. Si se añade exportar, que sea pidiendo confirmación en la vent
 - El agente ve la selección del usuario, las capas y la rejilla.
 - `view_picture` devuelve el patrón o el árbol dibujados: amplía una zona, resalta líneas, numera las
   aletas y rodea lo que no pliega. Solo se ofrece a los modelos que ven imágenes.
+- `edit_document` crea, elige, renombra, oculta y borra capas y pasa líneas de una a otra; cambia o
+  apaga la rejilla; recorta el papel; y hace pliegue una línea de referencia (`set_kind`).
+- `suggest_fixes` dice qué le falta a un dibujo para plegar y `accept_fixes` lo aplica.

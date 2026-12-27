@@ -225,6 +225,7 @@ fn el_agente_descubre_las_herramientas() {
     let mut names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort_unstable();
     let expected = [
+        "accept_fixes",
         "assign_folds",
         "design_from_tree",
         "draw_tree",
@@ -235,6 +236,7 @@ fn el_agente_descubre_las_herramientas() {
         "history",
         "simulate_3d",
         "sketch_figure",
+        "suggest_fixes",
         "validate",
         "view_picture",
     ];
@@ -558,4 +560,33 @@ fn el_dibujo_viaja_como_imagen() {
     assert_eq!((&content[0]["type"], &content[1]["type"]), (&json!("text"), &json!("image")));
     assert_eq!(content[1]["mimeType"], "image/png");
     assert!(content[1]["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+}
+
+/// GARANTIZA que los arreglos se aceptan sobre lo mismo que se miró, y que con el patrón ya
+/// cambiado se rechazan en vez de aplicar los números a otra cosa.
+#[test]
+fn los_arreglos_exigen_la_revision_que_se_miro() {
+    let rig = Rig::new();
+    // Una cruz de valles a la que le falta un brazo, en una rejilla de cuatro.
+    let line = |a: [f64; 2], b: [f64; 2]| json!({"op": "add_line", "from": {"x": a[0], "y": a[1]}, "to": {"x": b[0], "y": b[1]}, "kind": "valley"});
+    let ops = json!([
+        line([0.0, 0.5], [2.0, 0.5]),
+        line([0.0, 1.0], [2.0, 1.0]),
+        line([0.0, 1.5], [2.0, 1.5]),
+        line([0.5, 0.0], [0.5, 2.0]),
+        line([1.5, 0.0], [1.5, 2.0]),
+        line([1.0, 0.0], [1.0, 0.5]),
+        line([1.0, 1.0], [1.0, 2.0]),
+    ]);
+    rig.call("edit_document", json!({ "operations": ops })).unwrap();
+    let found = rig.call("suggest_fixes", json!({})).unwrap();
+    let args = json!({ "numbers": [1], "expected_revision": found["revision"] });
+    assert_eq!(found["fixes"].as_array().map(Vec::len), Some(1), "{found}");
+    rig.call("edit_document", json!({ "operations": [fold(0.25)] })).unwrap();
+    assert_eq!(rig.call("accept_fixes", args.clone()).unwrap_err()["code"], "conflict");
+    let now = rig.call("get_document", json!({ "elements": false })).unwrap();
+    let undo = json!({ "action": "undo", "expected_revision": now["revision"] });
+    rig.call("history", undo).unwrap();
+    let done = rig.call("accept_fixes", args).unwrap();
+    assert_eq!(done["accepted"]["added"].as_array().map(Vec::len), Some(1), "{done}");
 }

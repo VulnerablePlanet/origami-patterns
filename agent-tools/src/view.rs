@@ -80,6 +80,12 @@ pub struct DocumentView {
 pub struct GridView {
     pub vertical: u32,
     pub horizontal: u32,
+    #[serde(skip_serializing_if = "no_diagonal")]
+    pub diagonal: u32,
+}
+
+fn no_diagonal(n: &u32) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -89,6 +95,7 @@ pub struct LayerView {
     pub locked: bool,
     /// Donde van las líneas nuevas.
     pub active: bool,
+    pub lines: usize,
 }
 
 /// Una aleta: el papel que acaba siendo una punta de la figura.
@@ -219,6 +226,7 @@ fn layers(doc: &EditorDocument) -> Vec<LayerView> {
         visible: l.visible,
         locked: l.locked,
         active: l.id == doc.active_layer(),
+        lines: doc.elements().iter().filter(|e| e.layer == l.id).count(),
     };
     match doc.layers() {
         [only] if only.visible && !only.locked => Vec::new(),
@@ -292,7 +300,7 @@ pub fn document_view(
         counts,
         grid: (!doc.grid_families().is_empty()).then(|| {
             let g = doc.grid_families();
-            GridView { vertical: g.vertical, horizontal: g.horizontal }
+            GridView { vertical: g.vertical, horizontal: g.horizontal, diagonal: g.diag45 }
         }),
         layers: layers(doc),
         tree: if first { tree_view(doc) } else { None },

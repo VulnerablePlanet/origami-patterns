@@ -285,7 +285,7 @@ fn se_entra_y_se_dibuja_con_el_plan() {
     let first = ai.body(0);
     assert_eq!((&first["store"], &first["stream"]), (&json!(false), &json!(true)));
     assert_eq!(first["tools"][0]["type"], "namespace");
-    assert_eq!(first["tools"][0]["tools"].as_array().unwrap().len(), 11);
+    assert_eq!(first["tools"][0]["tools"].as_array().unwrap().len(), 13);
     let second = ai.body(1)["input"].clone();
     assert_eq!(second[1]["encrypted_content"], "cifrado");
     assert_eq!(second[2]["call_id"], "suyo");

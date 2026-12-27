@@ -2,7 +2,8 @@
 
 use editor_core::axioms::{self, Line};
 use editor_core::document::{
-    DocumentError, EditorDocument, Element, ElementId, ElementKind, FoldState, GuideAxis,
+    DocumentError, EditorDocument, Element, ElementId, ElementKind, FoldState, GridFamilies,
+    GridSpec, GuideAxis, Layer,
 };
 use editor_core::snapping::{snap_point, SnapConfig, SnapKind};
 use engine::planar::SegmentAssignment;
@@ -23,6 +24,9 @@ pub const SNAP_RATIO: f64 = 1e-3;
 
 /// Líneas nuevas por copia. Lo mismo que caben en una llamada dibujadas una a una.
 const MAX_COPIES: usize = MAX_OPERATIONS;
+
+/// Divisiones de la rejilla. Más finas no se distinguen ni sirven para plegar.
+const MAX_GRID: u32 = 512;
 
 /// A point on the unfolded paper. Origin is the bottom-left corner, y grows upwards.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -91,7 +95,7 @@ pub enum EditOp {
         to: Pt,
         kind: LineKind,
     },
-    /// Change the fold assignment of existing creases.
+    /// Change the fold assignment of existing creases. A reference line becomes a crease.
     SetKind {
         ids: Vec<ElementId>,
         kind: FoldKind,
@@ -163,6 +167,47 @@ pub enum EditOp {
     },
     /// Swap every mountain and valley of the pattern.
     InvertAll {},
+    /// Create a layer and draw in it from now on. Names are unique.
+    AddLayer {
+        name: String,
+    },
+    /// Draw new lines in this layer from now on.
+    UseLayer {
+        layer: String,
+    },
+    MoveToLayer {
+        ids: Vec<ElementId>,
+        layer: String,
+    },
+    RenameLayer {
+        layer: String,
+        name: String,
+    },
+    /// Hidden layers cannot be edited, but still fold.
+    ShowLayer {
+        layer: String,
+        visible: bool,
+    },
+    /// Delete a layer WITH all its lines.
+    RemoveLayer {
+        layer: String,
+    },
+    /// Set the divisions of the grid the user's mouse and your points snap to. Moves no lines.
+    SetGrid {
+        /// Columns across the width. 0 = none.
+        vertical: u32,
+        /// Rows up the height (default: same as vertical). 0 = none.
+        horizontal: Option<u32>,
+        /// Diagonals at 45 degrees, along the longer side (default 0).
+        #[serde(default)]
+        diagonal: u32,
+    },
+    /// Cut the sheet in two along a line from edge to edge, and throw away the smaller piece with
+    /// what is drawn on it. For a slit inside the paper use add_line with kind cut.
+    CutPaper {
+        from: Pt,
+        to: Pt,
+    },
 }
 
 /// A straight line through two points.
@@ -235,11 +280,14 @@ fn apply_one(
             require_editable(doc, ids)?;
             for id in ids {
                 let element = doc.element(*id).copied().ok_or_else(|| missing(*id))?;
-                if matches!(element.kind, ElementKind::Reference { .. }) {
-                    return Err(ToolError::invalid(format!(
-                        "el elemento {id} es una línea de referencia, no un pliegue: bórralo y \
-                         dibuja un pliegue en su lugar."
-                    )));
+                if let ElementKind::Reference { p1, p2 } = element.kind {
+                    // Se imanta a lo DEMÁS: con ella delante, sus extremos se quedarían donde están.
+                    let mut rest = doc.clone();
+                    rest.delete_elements(&[*id]);
+                    let place = |(x, y)| snap(&rest, Pt { x, y });
+                    let (a, b) = (place(p1)?, place(p2)?);
+                    doc.fold_reference(*id, a, b, kind.assignment()).map_err(document_error)?;
+                    continue;
                 }
                 doc.set_assignment(*id, kind.assignment()).map_err(document_error)?;
                 // Pedir monte o valle es DECIDIR: un trazo «sin asignar» o «sin plegar» deja de
@@ -322,7 +370,123 @@ fn apply_one(
                 return Err(ToolError::invalid("no hay montes ni valles que invertir."));
             }
         }
+        EditOp::AddLayer { name } => {
+            let name = new_layer_name(doc, name)?;
+            let id = doc.add_layer(name);
+            doc.set_active_layer(id).map_err(document_error)?;
+        }
+        EditOp::UseLayer { layer } => {
+            let id = open_layer(doc, layer)?;
+            doc.set_active_layer(id).map_err(document_error)?;
+        }
+        EditOp::MoveToLayer { ids, layer } => {
+            require_editable(doc, ids)?;
+            let id = open_layer(doc, layer)?;
+            doc.move_to_layer(ids, id).map_err(document_error)?;
+        }
+        EditOp::RenameLayer { layer, name } => {
+            let id = unlocked_layer(doc, layer)?.id;
+            if layer.trim() != name.trim() {
+                let name = new_layer_name(doc, name)?;
+                doc.rename_layer(id, name).map_err(document_error)?;
+            }
+        }
+        EditOp::ShowLayer { layer, visible } => {
+            let id = unlocked_layer(doc, layer)?.id;
+            doc.set_layer_visible(id, *visible).map_err(document_error)?;
+        }
+        EditOp::RemoveLayer { layer } => {
+            let id = unlocked_layer(doc, layer)?.id;
+            doc.remove_layer(id).map_err(document_error)?;
+        }
+        EditOp::SetGrid { vertical, horizontal, diagonal } => {
+            let families = GridFamilies {
+                vertical: *vertical,
+                horizontal: horizontal.unwrap_or(*vertical),
+                diag45: *diagonal,
+            };
+            if [families.vertical, families.horizontal, families.diag45]
+                .iter()
+                .any(|&n| n > MAX_GRID)
+            {
+                return Err(ToolError::invalid(format!(
+                    "la rejilla admite {MAX_GRID} divisiones como mucho."
+                )));
+            }
+            // Todo a cero, dicho como familias, sería «la de siempre».
+            doc.set_grid_spec(if families.is_empty() {
+                GridSpec::Off
+            } else {
+                GridSpec::Explicit(families)
+            });
+        }
+        EditOp::CutPaper { from, to } => cut_paper(doc, *from, *to)?,
     }
+    Ok(())
+}
+
+fn find_layer<'a>(doc: &'a EditorDocument, name: &str) -> Result<&'a Layer, ToolError> {
+    let mut found = doc.layers().iter().filter(|l| l.name.trim() == name.trim());
+    let list = || {
+        let names: Vec<_> = doc.layers().iter().map(|l| format!("«{}»", l.name)).collect();
+        names.join(", ")
+    };
+    match (found.next(), found.next()) {
+        (Some(one), None) => Ok(one),
+        (None, _) => Err(ToolError::new(
+            ErrorCode::NotFound,
+            format!("no hay ninguna capa «{name}»; hay {}.", list()),
+        )),
+        _ => Err(ToolError::invalid(format!(
+            "hay varias capas «{name}»: pide al usuario que las distinga por el nombre."
+        ))),
+    }
+}
+
+/// Lo que bloqueó el usuario no lo abre, lo cambia ni lo borra un agente.
+fn unlocked_layer<'a>(doc: &'a EditorDocument, name: &str) -> Result<&'a Layer, ToolError> {
+    let layer = find_layer(doc, name)?;
+    if layer.locked {
+        return Err(ToolError::new(
+            ErrorCode::Locked,
+            format!("la capa «{name}» está bloqueada: solo la desbloquea el usuario."),
+        ));
+    }
+    Ok(layer)
+}
+
+/// Una en la que se puede dibujar.
+fn open_layer(doc: &EditorDocument, name: &str) -> Result<u64, ToolError> {
+    let layer = unlocked_layer(doc, name)?;
+    if !layer.visible {
+        return Err(ToolError::new(
+            ErrorCode::Locked,
+            format!("la capa «{name}» está oculta: muéstrala antes con show_layer."),
+        ));
+    }
+    Ok(layer.id)
+}
+
+fn new_layer_name(doc: &EditorDocument, name: &str) -> Result<String, ToolError> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 60 || name.chars().any(char::is_control) {
+        return Err(ToolError::invalid("el nombre de una capa tiene de 1 a 60 caracteres."));
+    }
+    if doc.layers().iter().any(|l| l.name.trim() == name) {
+        return Err(ToolError::invalid(format!("ya hay una capa «{name}».")));
+    }
+    Ok(name.to_string())
+}
+
+fn cut_paper(doc: &mut EditorDocument, from: Pt, to: Pt) -> Result<(), ToolError> {
+    let (a, b) = (snap(doc, from)?, snap(doc, to)?);
+    let mut next = doc.clone();
+    next.cut_paper(a, b).map_err(|e| ToolError::invalid(format!("{e}.")))?;
+    let kept = |e: &Element| next.element(e.id).is_some_and(|n| n.kind == e.kind);
+    if let Some(e) = doc.elements().iter().find(|e| !doc.element_editable(e) && !kept(e)) {
+        return Err(document_error(DocumentError::LayerLocked(e.layer)));
+    }
+    *doc = next;
     Ok(())
 }
 

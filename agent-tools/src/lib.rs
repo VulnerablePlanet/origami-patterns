@@ -20,6 +20,7 @@ pub mod edit;
 pub mod error;
 pub mod picture;
 pub mod problem;
+pub mod repair;
 pub mod tree;
 pub mod view;
 

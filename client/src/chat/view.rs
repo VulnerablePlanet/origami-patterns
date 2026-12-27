@@ -282,6 +282,8 @@ pub fn tool_label(name: &str) -> &str {
         "edit_tree" => "Retocar el árbol",
         "assign_folds" => "Calcular montes y valles",
         "validate" => "Comprobar los pliegues",
+        "suggest_fixes" => "Buscar qué falta",
+        "accept_fixes" => "Arreglar el patrón",
         "history" => "Deshacer o rehacer",
         "simulate_3d" => "Plegar en 3D",
         other => other,
