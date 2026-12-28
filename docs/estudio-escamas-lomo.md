@@ -1,0 +1,67 @@
+# Estudio: reservar papel para las escamas del lomo
+
+Fecha: 2026-12-28. Continúa `docs/estudio-zonas-anchas.md`. Prototipo en la rama `estudio/escamas-lomo`
+(`cargo run -p agent-tools --example ridge_study <carpeta>`), que no es para fusionar.
+
+## Conclusión
+
+**Es viable, y con pocas filas compensa claramente.** Con muchas filas sobra papel a los lados, y recogerlo
+engorda la figura tanto o más que el método de hoy. No conviene llevarlo a la aplicación sin resolver eso, o
+sin limitarlo a pocas filas.
+
+## La idea
+
+Cada fila de escamas es una CRESTA: una punta corta del árbol puesta sobre el eje del cuerpo. El generador ya
+sabe reservar papel para una punta. Si la punta está en el eje, el eje sigue plegándose recto, y el pliegue
+que deja cruza la franja del lomo de lado a lado. Nadie decide un patrón fijo: el modelo dice en qué sitio va
+cada cresta y cuánto sobresale.
+
+Las columnas no necesitan nada nuevo: son plisados a lo largo con `fold_figure`, después de diseñar.
+
+## Lo medido
+
+«Pliega» quiere decir que el resolvedor general encuentra un orden de capas para la figura ENTERA. No hay prueba
+con papel. Crestas de una unidad. «Sobra» es lo que asoman los lados más allá del lomo, en unidades.
+
+| Figura | Filas | Rejilla | Capas | Sobra | Capas al recogerlo | Diseñar |
+|---|---|---|---|---|---|---|
+| Cocodrilo, ancho 3 | 0 | 18 | 44 | 1 | no se midió | 0,3 s |
+| Cocodrilo, ancho 3 | 2 | 18 | 46 | 3 | 84 | 0,6 s |
+| Tortuga, ancho 7 | 3 | 16 | 36 | 2 | 50 | 0,8 s |
+| Cocodrilo, ancho 3 | 6 | 26 | 78 | 5 | 148 | 7 s |
+| Cocodrilo, ancho 5 | 6 | 26 | 64 | 7,5 | 106 | 7 s |
+| Lagarto, ancho 3 | 7 | 30 | 84 | 8 y 1 | 100 | 10 s |
+| Pangolín, ancho 5 | 8 | 30 | 70 | 9 | 132 | 15 s |
+
+- **Pliegan las seis con filas.**
+- **Dos columnas encima** forman tejas y no suben el máximo de capas en ninguna; comprobarlo tarda menos de 2 s.
+- **El lomo queda fino**: de 1 a 6 capas donde menos hay en cada corte con filas. El grosor está en los lados.
+
+Con el método de hoy, plisando ese cocodrilo ya plegado: 2 filas, 108 a 112 capas; 4 filas, 108; 5 filas, 108 a
+114. No sobra nada y el papel no crece, pero el cuerpo se acorta.
+
+## El problema: lo que sobra
+
+Las filas acortan el lomo, y los lados, que no las llevan, siguen midiendo lo mismo. El papel no puede
+desaparecer: asoma en dos tiras. Con 6 filas de una unidad se gastan 12 de papel.
+
+- Doblarlas hacia dentro con `fold_figure` pliega siempre, con el grosor de la tabla.
+- Elegir entre las colocaciones la figura más corta no lo arregla: en casi todas sobra algo menos, pero las
+  capas suben (el pangolín, de 70 a 116).
+
+## Límites
+
+- Son cuatro figuras. Antes de darlo por bueno hay que pasarlo por los bancos.
+- Una rejilla más fina, para crestas menores que la unidad, dobla las capas de los lados: el cocodrilo con 5
+  crestas de media unidad da 94.
+- No se ha medido la barra 3D.
+- El prototipo confunde una cresta con la punta de la cola si miden lo mismo. En el árbol, la cresta tendría que
+  ser un dato propio del hueso, no una punta más.
+
+## Opciones
+
+1. **Pocas filas (2 a 4), dichas por el modelo**: posición y saliente de cada cresta. Avisa de lo que sobra. Es lo
+   que ya compensa.
+2. **Muchas filas**: antes hay que aprovechar lo que sobra en los lados, por ejemplo para patas más largas o
+   placas laterales. Otro estudio, sin resultado asegurado.
+3. **Seguir como hoy**: plisar la figura plegada. Sirve para cualquier zona, con unas 110 capas en este cocodrilo.
