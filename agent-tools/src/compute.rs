@@ -443,6 +443,34 @@ pub fn compare(before: &EditorDocument, after: &EditorDocument) -> Trial {
     Trial { validation: new, new_problems, new_count, fixed_count }
 }
 
+/// Un cambio que ha dejado sin plegar lo que plegaba.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Broken {
+    pub count: usize,
+    /// Como mucho 3; el resto, con `validate`.
+    pub problems: Vec<Problem>,
+    pub advice: &'static str,
+}
+
+/// `Some` si `before` pasaba las comprobaciones locales y `after` no. Quien dibuja desde cero no las pasa
+/// hasta el final, y no hay que decírselo en cada trazo.
+pub fn breaks_fold(before: &EditorDocument, after: &EditorDocument) -> Option<Broken> {
+    let old = check(before);
+    if !old.locally_flat_foldable || old.interior_vertices == 0 {
+        return None;
+    }
+    let mut problems = check(after).problems;
+    let count = problems.len();
+    problems.truncate(3);
+    (count > 0).then_some(Broken {
+        count,
+        problems,
+        advice:
+            "the pattern folded flat before this edit and now it does not: correct it, or go back \
+                 with history. To shape a folded figure use fold_figure, which checks it",
+    })
+}
+
 pub(crate) fn check(doc: &EditorDocument) -> ValidationSummary {
     let mut out = ValidationSummary {
         closes: false,

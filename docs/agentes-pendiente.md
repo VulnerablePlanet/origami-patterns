@@ -31,15 +31,16 @@ capa bloqueada. Si se añade exportar, que sea pidiendo confirmación en la vent
 2. Escamas solo en el lomo: con un cuerpo ancho, la hoja de encima está unida al resto por los bordes, así
    que un pliegue a lo ancho mueve casi todas las capas. Habría que reservar ese papel antes de plegar la
    base, con los pliegues decididos por el modelo. Necesita un estudio.
-3. De la prueba del cocodrilo (DeepSeek, 2026-12-28): `dry_run` con la figura que saldría, explicar que
-   `layers` es todo el montón, volver a un estado anterior de una vez y avisar cuando una edición deja la
-   figura sin plegar.
-4. Repetir la prueba con un modelo real, ahora que puede leer la figura sin verla.
+3. Repetir la prueba con un modelo real, ahora que puede leer la figura sin verla.
 
 ## Hecho
 
 - `design_from_tree` compara otros anchos del cuerpo (`other_widths`): capas y tamaño. El mismo cocodrilo va
   de 80 capas estrecho a 38 con ancho 1.
+- Volver a un estado anterior en una llamada (`history` con `restore`): los 30 últimos que dejaron los agentes.
+  Es un paso nuevo, que se deshace, y se niega si el usuario ha cambiado el dibujo después.
+- `fold_figure` con `dry_run` da la figura que saldría, y `edit_document` avisa si deja sin plegar un patrón que
+  plegaba (comprobaciones locales).
 - Pausa antes del 3D: el chat para en el patrón 2D y pregunta. Si el patrón cambió en esa misma petición,
   `simulate_3d` no se ejecuta y el modelo recibe que tiene que preguntar. Botones «Plegar en 3D» y «Ver el
   patrón». A los agentes externos (MCP) solo se les pide en las instrucciones.

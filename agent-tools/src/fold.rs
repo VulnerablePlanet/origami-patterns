@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::edit::{document_error, Pt};
 use crate::error::{ErrorCode, ToolError};
-use crate::figure;
+use crate::figure::{self, FigureQuery, FigureView};
 use crate::view::{rounded, Region};
 
 /// Dobleces en una llamada: un plisado son dos.
@@ -248,8 +248,27 @@ struct Stage {
 pub fn fold_figure(
     doc: &EditorDocument,
     folds: &[FoldStep],
-    mut going: impl FnMut() -> bool,
+    going: impl FnMut() -> bool,
 ) -> Result<(EditorDocument, FoldSummary), ToolError> {
+    folded(doc, folds, going).map(|(next, summary, _)| (next, summary))
+}
+
+/// Lo que haría [`fold_figure`], y cómo se leería después la figura, vista de frente.
+pub fn try_fold(
+    doc: &EditorDocument,
+    folds: &[FoldStep],
+    going: impl FnMut() -> bool,
+) -> Result<(FoldSummary, FigureView), ToolError> {
+    let (next, summary, solved) = folded(doc, folds, going)?;
+    let view = figure::look(&next, &solved, &FigureQuery::default())?;
+    Ok((summary, view))
+}
+
+fn folded(
+    doc: &EditorDocument,
+    folds: &[FoldStep],
+    mut going: impl FnMut() -> bool,
+) -> Result<(EditorDocument, FoldSummary, Solved), ToolError> {
     if folds.is_empty() || folds.len() > MAX_FOLDS {
         return Err(ToolError::invalid(format!("folds debe tener de 1 a {MAX_FOLDS} dobleces")));
     }
@@ -296,7 +315,7 @@ pub fn fold_figure(
         other_arrangements: solved.layers.solution.complete.iter().any(|c| !c)
             || solved.layers.states() > 1,
     };
-    Ok((next, summary))
+    Ok((next, summary, solved))
 }
 
 pub(crate) fn bounds(points: impl Iterator<Item = P>, side: f64) -> Region {

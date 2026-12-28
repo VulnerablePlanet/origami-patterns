@@ -118,6 +118,7 @@ async fn el_modelo_dobla_la_figura_y_la_mira() {
     ]);
     let read = |text: &str| serde_json::from_str::<Value>(text).unwrap();
     let trial = tools.call("fold_figure", json!({"folds": folds, "dry_run": true})).await;
+    assert!(trial.text.contains("layers_in_stack") && trial.text.contains("slices"));
     assert!(!trial.is_error, "{}", trial.text);
     assert_eq!(read(&trial.text)["folded"]["most_layers"], 3);
     let before = read(&tools.call("get_document", json!({})).await.text);

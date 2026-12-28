@@ -82,6 +82,8 @@ pub struct Sheet {
     /// Enseña el dorso del papel.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub back_of_paper: bool,
+    /// Todo el papel que hay ahí, no el de esta hoja, que es una capa.
+    #[serde(rename = "layers_in_stack")]
     pub layers: usize,
 }
 
@@ -104,7 +106,16 @@ pub fn read_figure(
     ask: &FigureQuery,
     mut going: impl FnMut() -> bool,
 ) -> Result<FigureView, ToolError> {
-    let Solved { figure, layers } = fold::solve(doc, &mut going)?;
+    look(doc, &fold::solve(doc, &mut going)?, ask)
+}
+
+/// Lo mismo, con las capas ya ordenadas.
+pub(crate) fn look(
+    doc: &EditorDocument,
+    solved: &Solved,
+    ask: &FigureQuery,
+) -> Result<FigureView, ToolError> {
+    let Solved { figure, layers } = solved;
     let side = figure.side();
     let whole = fold::bounds(figure.at.iter().copied(), side);
     let region = ask.region.unwrap_or(whole);
@@ -130,7 +141,7 @@ pub fn read_figure(
     let shown = fold::bounds(cells.iter().flat_map(|(c, _)| c.iter().copied()), side);
     let most_layers = cells.iter().map(|(_, s)| s.len()).max().unwrap_or(1);
     let along = usize::from(shown.max.y - shown.min.y >= shown.max.x - shown.min.x);
-    let (visible, not_listed) = visible(&figure, &cells, ask.from);
+    let (visible, not_listed) = visible(figure, &cells, ask.from);
     let tip = |flap: &editor_core::flaps::Flap| {
         let at = figure.map(figure.face_at(flap.tip)?).apply(flap.tip);
         Some(Tip { name: flap.name.clone(), at: rounded(at.into(), side) })

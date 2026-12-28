@@ -24,6 +24,7 @@ use serde_json::{json, Value};
 use tokio::sync::{Mutex, Semaphore};
 
 use crate::bridge::{Bridge, BuildState, Commit, FoldState, Request, Session, Snapshot};
+use crate::states::States;
 
 /// Cómo usar las herramientas, para el modelo.
 pub const INSTRUCTIONS: &str = "\
@@ -100,6 +101,8 @@ the user what it proposes and accept_fixes what they want, then assign_folds aga
 of computing coordinates.\n\
 - Put separate things (texture, construction lines) in their own layer, with add_layer in \
 edit_document. The layers the user locked are theirs: never ask to work around them.\n\
+- To compare variants of a texture: fold_figure with dry_run=true gives the figure it would leave, \
+and history with action=restore goes back to any earlier revision in one call.\n\
 - Before a risky edit, try it with edit_document and dry_run=true: it shows the problems it would \
 cause without touching the pattern.\n\
 - To work on one part of the figure, flaps in get_document gives its region of the paper: pass it \
@@ -134,6 +137,7 @@ struct Shared {
     bridge: Bridge,
     /// Las ediciones de varios agentes van de una en una: leer, aplicar y escribir sin pisarse.
     edits: Mutex<()>,
+    states: std::sync::Mutex<States>,
     heavy: Arc<Semaphore>,
     compute_timeout: Duration,
 }
@@ -215,7 +219,7 @@ pub(crate) struct FoldArgs {
     /// One after another, all or nothing. Coordinates stay put during the call; if view_moved is true
     /// in the result, look again before the next one.
     folds: Vec<FoldStep>,
-    /// true = change nothing: only tell whether it folds and what it would look like in numbers.
+    /// true = change nothing: tell whether it folds and, in figure, what read_figure would say after.
     #[serde(default)]
     dry_run: bool,
     /// Fail with a conflict unless the document still has this revision.
@@ -246,6 +250,9 @@ pub(crate) struct HistoryArgs {
     action: HistoryAction,
     /// Required: the history is shared with the user, so say which state you are undoing.
     expected_revision: String,
+    /// Only for restore: a revision that one of your changes returned, or that it started from.
+    #[serde(default)]
+    to_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -254,6 +261,8 @@ pub(crate) struct HistoryArgs {
 pub(crate) enum HistoryAction {
     Undo,
     Redo,
+    /// Go back to to_revision in one step.
+    Restore,
 }
 
 type Answer = Result<CallToolResult, CallToolResult>;
@@ -281,6 +290,7 @@ impl Tools {
             shared: Arc::new(Shared {
                 bridge,
                 edits: Mutex::new(()),
+                states: Default::default(),
                 heavy: Arc::new(Semaphore::new(HEAVY_JOBS)),
                 compute_timeout,
             }),
@@ -334,7 +344,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Draw, change, move, copy, repeat, split or delete lines, or construct a fold from what it does (bring this point onto that line). Also moves lines to meet geometric rules (constrain), organizes layers, sets the grid and guides, and cuts the paper. Applies the whole batch or nothing, as one undo step. Returns the ids of new lines in order. With dry_run=true nothing changes and you get the problems the edit would cause (new_problems) and how many it would fix.",
+        description = "Draw, change, move, copy, repeat, split or delete lines, or construct a fold from what it does (bring this point onto that line). Also moves lines to meet geometric rules (constrain), organizes layers, sets the grid and guides, and cuts the paper. Applies the whole batch or nothing, as one undo step. Returns the ids of new lines in order, and no_longer_folds if the pattern folded flat before and the edit broke that. With dry_run=true nothing changes and you get the problems the edit would cause (new_problems) and how many it would fix.",
         annotations(title = "Edit pattern", destructive_hint = false, open_world_hint = false)
     )]
     pub(crate) async fn edit_document(&self, Parameters(args): Parameters<EditArgs>) -> Answer {
@@ -461,7 +471,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Read the figure folded flat, in numbers: where each tip ended up, its width and layers of paper at several slices, and the sheets on top seen from one side, each with a point on the figure and the same point on the paper. fold_figure uses these coordinates. Use it to plan texture or shaping and to check the result.",
+        description = "Read the figure folded flat, in numbers: where each tip ended up, its width and layers of paper at several slices, and the sheets on top seen from one side, each with a point on the figure and the same point on the paper. A sheet is one layer: its layers_in_stack counts all the paper there, from front to back, and folding at that point may move all of it. fold_figure uses these coordinates. Use it to plan texture or shaping and to check the result.",
         annotations(
             title = "Read the folded figure",
             read_only_hint = true,
@@ -488,6 +498,7 @@ impl Tools {
     )]
     pub(crate) async fn fold_figure(&self, Parameters(args): Parameters<FoldArgs>) -> Answer {
         let FoldArgs { folds, dry_run, expected_revision } = args;
+        let tried = folds.clone();
         let work = move |doc: EditorDocument, cancelled: &AtomicBool| {
             fold::fold_figure(&doc, &folds, || !cancelled.load(Ordering::Relaxed))
         };
@@ -495,10 +506,12 @@ impl Tools {
             if dry_run {
                 let now = self.expect(expected_revision.as_deref()).await?;
                 let current = revision(&now.document);
-                let (_, summary) =
-                    self.heavy(move |c| work(now.document, c)).await.map_err(too_thick)?;
-                let folded = value(summary);
-                return Ok(json!({ "applied": false, "revision": current, "folded": folded }));
+                let trial = move |cancelled: &AtomicBool| {
+                    fold::try_fold(&now.document, &tried, || !cancelled.load(Ordering::Relaxed))
+                };
+                let (summary, figure) = self.heavy(trial).await.map_err(too_thick)?;
+                return Ok(json!({ "applied": false, "revision": current,
+                    "folded": value(summary), "figure": value(figure) }));
             }
             let (saved, summary) =
                 self.replace(expected_revision, work).await.map_err(too_thick)?;
@@ -563,17 +576,27 @@ impl Tools {
     }
 
     #[tool(
-        description = "Undo or redo one step of the editor history (shared with the user).",
+        description = "Undo or redo one step of the editor history (shared with the user), or restore the pattern as it was at an earlier revision, however many steps back: try a variant, go back, try another, and restore the best. Restoring is a new step, so it can be undone too. It is refused if the user has changed the drawing since then.",
         annotations(title = "Undo / redo", destructive_hint = false, open_world_hint = false)
     )]
     pub(crate) async fn history(&self, Parameters(args): Parameters<HistoryArgs>) -> Answer {
         answer(async {
-            let base = Box::new(self.expect(Some(&args.expected_revision)).await?.document);
+            let now = self.expect(Some(&args.expected_revision)).await?.document;
+            let base = Box::new(now.clone());
             let request = match args.action {
                 HistoryAction::Undo => Request::Undo { base },
                 HistoryAction::Redo => Request::Redo { base },
+                HistoryAction::Restore => {
+                    let wanted = args.to_revision.as_deref().ok_or_else(|| {
+                        ToolError::invalid("restore necesita to_revision: a qué revisión volver")
+                    })?;
+                    let old = self.states().back_to(wanted, &now)?;
+                    return Ok(changed(&self.commit(now, old).await?));
+                }
             };
-            Ok(changed(&self.shared.bridge.ask(request).await?))
+            let saved = self.shared.bridge.ask(request).await?;
+            self.states().changed(&now, &saved.document);
+            Ok(changed(&saved))
         })
         .await
     }
@@ -630,7 +653,15 @@ impl Tools {
         base: EditorDocument,
         next: EditorDocument,
     ) -> Result<Snapshot, ToolError> {
-        self.shared.bridge.ask(Request::Commit(Box::new(Commit { base, next }))).await
+        let from = base.clone();
+        let saved =
+            self.shared.bridge.ask(Request::Commit(Box::new(Commit { base, next }))).await?;
+        self.states().changed(&from, &saved.document);
+        Ok(saved)
+    }
+
+    fn states(&self) -> std::sync::MutexGuard<'_, States> {
+        self.shared.states.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// El cambio sobre una copia, y qué fallos trae. No pide turno para escribir: no escribe.
@@ -663,10 +694,16 @@ impl Tools {
                 tokio::task::spawn_blocking(move || apply_edits(&from, &operations))
                     .await
                     .map_err(panicked)??;
+            let copies = (base.clone(), next.clone());
             match self.commit(base, next).await {
                 Ok(saved) => {
                     let mut out = changed(&saved);
                     out["created"] = json!(created);
+                    let broke = move || compute::breaks_fold(&copies.0, &copies.1);
+                    let broke = tokio::task::spawn_blocking(broke).await.map_err(panicked)?;
+                    if let Some(broke) = broke {
+                        out["no_longer_folds"] = value(broke);
+                    }
                     return Ok(out);
                 }
                 Err(e)

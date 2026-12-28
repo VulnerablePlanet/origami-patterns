@@ -2,7 +2,7 @@
 
 use agent_tools::compute;
 use agent_tools::figure::{read_figure, FigureQuery, THICK};
-use agent_tools::fold::{fold_figure, FoldStep};
+use agent_tools::fold::{fold_figure, try_fold, FoldStep};
 use agent_tools::ErrorCode;
 use editor_core::document::EditorDocument;
 use serde_json::{from_value, json, Value};
@@ -25,6 +25,8 @@ fn the_text_says_what_is_on_top() {
     let (doc, summary) = fold_figure(&sheet(), &fold, || true).unwrap();
     let front = read(&doc, json!({}));
     assert_eq!((front.figure, front.most_layers), (summary.figure, 2));
+    // Probarlo sin aplicarlo dice lo mismo.
+    assert_eq!(try_fold(&sheet(), &fold, || true).unwrap(), (summary, front.clone()));
     assert_eq!((front.figure.max.y, front.slices_across), (1.5, "x"));
     let [sheet, flap] = &front.visible[..] else { panic!("{:?}", front.visible) };
     assert_eq!((sheet.back_of_paper, sheet.layers, sheet.percent), (false, 1, 66.7));
