@@ -236,6 +236,15 @@ impl Folding {
         corners(self.columns.start + cell % width, cell / width, t % 2)
     }
 
+    /// Capas de papel donde más hay. Con la mitad del papel, solo las suyas.
+    pub fn thickness(&self) -> usize {
+        let mut count = std::collections::BTreeMap::new();
+        for cell in &self.cell_of {
+            *count.entry(cell).or_insert(0) += 1;
+        }
+        count.into_values().max().unwrap_or(0)
+    }
+
     pub fn faces(&self) -> usize {
         self.flipped.len()
     }

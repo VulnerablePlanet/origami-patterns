@@ -59,6 +59,8 @@ identifies it (a pangolin's tail is longer than its trunk, a giraffe's neck, a r
 and toes are surface detail, never tips. Most animals need 5 to 8; each extra tip makes \
 everything smaller and the folding much slower, so go above 10 only if the figure really has them \
 (an insect).\n\
+Lengths: small whole numbers, the shortest part 1. Fractions like 0.4 or 1.6 need a finer grid, \
+so a smaller figure with many more layers.\n\
 Example, a pangolin: [{\"name\":\"head\",\"length\":2},{\"name\":\"front leg\",\"length\":2,\"pair\":true},\
 {\"name\":\"hips\",\"length\":3},{\"name\":\"hind leg\",\"from\":\"hips\",\"length\":2,\"pair\":true},\
 {\"name\":\"tail\",\"from\":\"hips\",\"length\":5}]\n\
@@ -82,7 +84,7 @@ folder would: something is trapped. Fold it earlier, choose other pieces or shap
 with edit_document, assign_folds, and read the figure to see if it is what you wanted.\n\
   Thick stacks cannot be folded with real paper: tell the user the most_layers you reach. If a \
 result has a warning about thickness, tell them BEFORE folding any texture, and offer to simplify the \
-tree (fewer tips, shorter legs) or to texture only where there are few layers. If a fold does not \
+tree (whole-number lengths, fewer tips, shorter legs) or to texture only where there are few layers. If a fold does not \
 finish in time, do not insist with small variations.\n\
 - For an animal with a broad back (pangolin, turtle, beetle) set body_width; without it every part, \
 the trunk too, folds into a narrow strip. The head and the tail come out as wide as the body: say so, \

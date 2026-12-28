@@ -68,6 +68,9 @@ pub struct GridDesignOptions {
     pub symmetric: bool,
     /// No usar una rejilla menor que esta. Cero = la más pequeña que salga.
     pub min_grid: i32,
+    /// Colocaciones que se miran después de la primera que sale, para dar la que junte menos capas sin
+    /// agrandar el papel.
+    pub thinner_tries: usize,
 }
 
 impl Default for GridDesignOptions {
@@ -78,6 +81,7 @@ impl Default for GridDesignOptions {
             seed: 1,
             symmetric: true,
             min_grid: 0,
+            thinner_tries: 48,
         }
     }
 }
@@ -189,12 +193,20 @@ pub struct GridDesigner {
     longer: Vec<(NodeId, i32)>,
     /// Con el cuerpo ancho: el patrón hecho, mientras se comprueba que la figura entera pliega.
     checking: Option<Box<(GridDesign, FlatLayerJob)>>,
+    /// La más fina hasta ahora, cuántas colocaciones quedan por mirar y cuánto papel cedió la primera.
+    best: Option<Best>,
     symmetric: bool,
     paper: f64,
     options: GridDesignOptions,
     tried: usize,
     conflicts: u64,
     last: LayerFailure,
+}
+
+struct Best {
+    design: Box<GridDesign>,
+    left: usize,
+    extra: usize,
 }
 
 impl GridDesigner {
@@ -216,6 +228,7 @@ impl GridDesigner {
             },
             longer: Vec::new(),
             checking: None,
+            best: None,
             paper,
             options,
             tried: 0,
@@ -270,7 +283,12 @@ impl GridDesigner {
         &mut self,
         keep_going: &mut dyn FnMut() -> bool,
     ) -> Option<Result<GridDesign, GridDesignError>> {
-        self.advance(keep_going).transpose()
+        let made = match self.advance(keep_going) {
+            // Buscar otra más fina no puede costar la que ya hay.
+            Err(GridDesignError::TooLarge { .. }) if self.best.is_some() => self.finish(),
+            made => made,
+        };
+        made.transpose()
     }
 
     fn advance(
@@ -294,7 +312,15 @@ impl GridDesigner {
         let round = round(plan.tree.leaves.len());
         // Con el cuerpo ancho, donde no sale pronto no suele salir.
         let round = if plan.wide.is_some() { round / WIDE_HASTE } else { round };
-        if k >= (self.options.extra_grid + 1) * round {
+        if let Some(best) = &mut self.best {
+            if best.left == 0 {
+                return self.finish();
+            }
+            best.left -= 1;
+        }
+        // Lo que se cede de papel. Buscando otra más fina, lo mismo que la primera.
+        let extra = self.best.as_ref().map_or(k / round, |b| b.extra);
+        if extra > self.options.extra_grid {
             if plan.mirror.is_none() || plan.wide.is_some() {
                 return Err(GridDesignError::NoLayers { tried: self.tried, last: self.last });
             }
@@ -307,7 +333,7 @@ impl GridDesigner {
         let nth = seed.wrapping_add(k as u64);
         let (placement, axis) = match (&mut plan.wide, &plan.mirror) {
             (Some(wide), Some(mirror)) => {
-                let at = (k, k / round);
+                let at = (k, extra);
                 let (root, placement) =
                     wide.place(mirror, at, self.options.min_grid, nth, keep_going)?;
                 plan.tree.clone_from(&root.tree);
@@ -329,7 +355,7 @@ impl GridDesigner {
                 } else {
                     (Style::Border, border)
                 };
-                let grid = grid.max(self.options.min_grid) + (k / round) as i32;
+                let grid = grid.max(self.options.min_grid) + extra as i32;
                 plan.place(style, grid, nth, keep_going)?
             }
         };
@@ -338,6 +364,17 @@ impl GridDesigner {
             None => Folding::new(&plan.tree, &placement),
         }
         .map_err(GridDesignError::Internal)?;
+        if let Some(Best { design, .. }) = &self.best {
+            let longer = |l: &[(NodeId, i32)]| l.iter().map(|l| l.1).sum::<i32>();
+            if placement.grid > design.grid
+                || longer(&self.longer) > longer(&design.longer)
+                || folding.thickness() >= design.folding.thickness()
+            {
+                plan.tried += 1;
+                self.tried += 1;
+                return Ok(None);
+            }
+        }
         // Con la mitad no hay reflejo que buscar: se hace al final.
         let mirrored = axis.filter(|_| cut.is_none());
         let twin = mirrored
@@ -395,7 +432,19 @@ impl GridDesigner {
             folding,
             layers,
         };
-        if cut.is_none() {
+        let (left, extra) = match &self.best {
+            Some(best) => (best.left, best.extra),
+            None => (self.options.thinner_tries, extra),
+        };
+        self.best = Some(Best { design: Box::new(design), left, extra });
+        Ok(None)
+    }
+
+    /// Da la mejor. Con el cuerpo ancho, falta comprobar la figura entera.
+    fn finish(&mut self) -> Result<Option<GridDesign>, GridDesignError> {
+        let Some(Best { design, .. }) = self.best.take() else { return Ok(None) };
+        let design = GridDesign { tried: self.tried, conflicts: self.conflicts, ..*design };
+        if design.body_width.is_none() {
             return Ok(Some(design));
         }
         let job = FlatLayerJob::new(&design.pattern, LayerParams::default())

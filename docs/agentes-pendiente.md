@@ -23,8 +23,11 @@ capa bloqueada. Si se añade exportar, que sea pidiendo confirmación en la vent
 
 ## Orden propuesto
 
-1. Quitar grosor en el generador: es lo que impide dar escamas a un animal con muchas puntas. El primer
-   intento con un modelo real (pangolín, DeepSeek, 2026-12-28) chocó con eso: 268 capas.
+1. Quitar más grosor en el generador: es lo que impide dar escamas a un animal con muchas puntas. El primer
+   intento con un modelo real (pangolín, DeepSeek, 2026-12-28) chocó con eso: 268 capas. La búsqueda ya da
+   la más fina de las colocaciones que caben en el mismo papel (un pangolín con dedos, de 168 a 114 capas;
+   en los bancos, un 6 % menos de media). Bajar más exige otra construcción: la figura cae en una tira de
+   media unidad.
 2. Repetir la prueba con un modelo real, ahora que puede leer la figura sin verla.
 
 ## Hecho
