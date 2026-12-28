@@ -70,8 +70,21 @@ solo se ve a medio abrir.
 
 ## Propuesta
 
-1. **Anillos por aleta**: el usuario o el agente dice en qué parte, cuántos y cuánto se esconde. El programa
+1. **Anillos por aleta** (HECHO, ver abajo): el usuario o el agente dice en qué parte, cuántos y cuánto se esconde. El programa
    alarga esa parte en el árbol, diseña, añade los pliegues y comprueba la figura entera antes de darla.
    Avisa del número de capas.
 2. **Zonas anchas en el generador**, como estudio aparte. Es lo que hace falta para escamas de verdad.
 3. Tejas con la manera 2 solo después, y sobre esas zonas anchas.
+
+## Lo que se hizo con los anillos
+
+- Van en cualquier hueso del árbol, también en el tronco: de 1 a 6 anillos que esconden entre todos del 10
+  al 100 % de la longitud a la vista, redondeado a unidades de rejilla (una como mínimo).
+- `engine/src/grid_design/rings.rs` los coloca, y el resolvedor de capas general comprueba la figura entera
+  antes de darla. Si no llega a comprobarla, no la da.
+- Medido: pliegan los 48 huesos de los 8 árboles con nombre, uno a uno, y 60 de 60 árboles al azar con dos
+  huesos anillados a la vez (`engine/tests/grid_rings_test.rs`).
+- Los avisos de vértice por redondeo del prototipo venían de tramos demasiado cortos y de recalcular los
+  cruces al cambiar de tamaño de papel. Los anillos ya no se acercan a las líneas de la rejilla y los
+  pliegues se parten en el punto exacto; se comprueba con seis tamaños de papel.
+- Con simetría, los huesos gemelos dan un patrón simétrico, montes y valles incluidos.

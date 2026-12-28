@@ -279,3 +279,54 @@ fn el_resumen_dice_las_capas_y_la_rejilla() {
     assert_eq!(layers.len(), 2);
     assert!(layers[1].locked && layers[0].active && !layers[1].active);
 }
+
+/// GARANTIZA que los anillos se piden al dibujar o al retocar, se ven en el árbol, llegan al patrón
+/// plegando y se quitan; y que lo imposible se dice.
+#[test]
+fn una_parte_se_segmenta_con_anillos() {
+    let req = json!({"parts": [
+        {"name": "head", "length": 2},
+        {"name": "leg", "length": 2, "pair": true, "rings": {"count": 2}},
+        {"name": "hips", "length": 3},
+        {"name": "tail", "from": "hips", "length": 3},
+        {"name": "hind leg", "from": "hips", "length": 2, "pair": true}
+    ]});
+    let doc = compute::sketch_figure(&sheet(), &serde_json::from_value(req).unwrap()).unwrap().0;
+    let rings = |doc: &EditorDocument, name: &str| {
+        let tree = view(doc).tree.unwrap();
+        let bone = tree.bones.into_iter().find(|b| b.name == name).unwrap();
+        bone.rings.map(|r| (r.count, r.hidden_percent))
+    };
+    assert_eq!(rings(&doc, "leg (left)"), Some((2, 50)));
+    assert_eq!(rings(&doc, "leg (right)"), Some((2, 50)));
+    let doc = retouch(
+        &doc,
+        json!([
+            {"op": "set_rings", "part": "leg"},
+            {"op": "set_rings", "part": "tail", "rings": {"count": 3, "hidden_percent": 60}}
+        ]),
+    )
+    .unwrap();
+    assert_eq!((rings(&doc, "leg (left)"), rings(&doc, "tail")), (None, Some((3, 60))));
+
+    let design = |doc: &EditorDocument| {
+        compute::design_from_tree(doc, &FigureRequest::default(), || true).unwrap()
+    };
+    let (made, summary) = design(&doc);
+    assert!(summary.ring_layers.unwrap() >= 3);
+    let checked = compute::validate(&made);
+    assert!(checked.locally_flat_foldable, "{checked:?}");
+    assert_eq!(rings(&made, "tail"), Some((3, 60)), "el árbol se queda como estaba");
+    let plain = retouch(&doc, json!([{"op": "set_rings", "part": "tail"}])).unwrap();
+    let (plain, summary) = design(&plain);
+    assert_eq!(summary.ring_layers, None);
+    assert!(made.elements().len() > plain.elements().len());
+
+    for bad in [
+        json!({"op": "set_rings", "part": "tail", "rings": {"count": 0}}),
+        json!({"op": "set_rings", "part": "tail", "rings": {"count": 2, "hidden_percent": 300}}),
+        json!({"op": "set_rings", "part": "body", "rings": {"count": 2}}),
+    ] {
+        assert_eq!(retouch(&doc, json!([bad])).unwrap_err().code, ErrorCode::InvalidInput);
+    }
+}

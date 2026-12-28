@@ -9,6 +9,7 @@ use engine::planar::SegmentAssignment;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::compute::RingSpec;
 use crate::constrain::Rule;
 pub use crate::edit::LineKind;
 use crate::edit::{Axis, Pt};
@@ -187,6 +188,9 @@ pub struct BoneView {
     pub name: String,
     pub from: String,
     pub length: f64,
+    /// Los dobleces que la segmentan; `length` es lo que queda a la vista.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rings: Option<RingSpec>,
     /// Nada sale de ella: es una punta.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub tip: bool,
@@ -201,6 +205,7 @@ pub fn tree_view(doc: &EditorDocument) -> Option<TreeView> {
             name: tree.handle(end),
             from: tree.handle(e.a + e.b - end),
             length: (1e3 * tree.edge_length(i).unwrap_or(0.0)).round() / 1e3,
+            rings: e.rings.map(RingSpec::from),
             tip: tree.degree(end) == 1,
         }
     });

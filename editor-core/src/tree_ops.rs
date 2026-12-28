@@ -13,7 +13,7 @@
 //!
 //! Módulo PURO. Toda operación o se aplica entera o no toca el boceto.
 
-use crate::tree_sketch::{SketchEdge, SketchError, TreeSketch};
+use crate::tree_sketch::{Rings, SketchEdge, SketchError, TreeSketch};
 use nalgebra::{Point2, Vector2};
 use std::f64::consts::{PI, TAU};
 
@@ -93,11 +93,14 @@ impl Mirror {
     }
 }
 
+/// Posición, padre en la rama y anillos del hueso que los une.
+type ClipNode = (Vector2<f64>, Option<usize>, Option<Rings>);
+
 /// Una rama copiada: posiciones relativas al nodo de unión y, por nodo, su padre dentro de
 /// la rama (`None` = cuelga del nodo de unión). Los padres van siempre antes que sus hijos.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BranchClip {
-    nodes: Vec<(Vector2<f64>, Option<usize>)>,
+    nodes: Vec<ClipNode>,
 }
 
 impl BranchClip {
@@ -110,7 +113,7 @@ impl BranchClip {
     }
 
     fn map(&self, f: impl Fn(Vector2<f64>) -> Vector2<f64>) -> BranchClip {
-        BranchClip { nodes: self.nodes.iter().map(|(v, p)| (f(*v), *p)).collect() }
+        BranchClip { nodes: self.nodes.iter().map(|(v, p, r)| (f(*v), *p, *r)).collect() }
     }
 
     fn rotated(&self, angle: f64) -> BranchClip {
@@ -233,7 +236,7 @@ impl TreeSketch {
             .iter()
             .map(|&n| {
                 let up = parents[n].and_then(|p| ids.iter().position(|&m| m == p));
-                (self.nodes[n] - origin, up)
+                (self.nodes[n] - origin, up, self.part_rings(n))
             })
             .collect();
         Ok(BranchClip { nodes })
@@ -243,13 +246,13 @@ impl TreeSketch {
     fn attach(&mut self, at: usize, clip: &BranchClip) -> Result<usize, OpError> {
         let origin = *self.nodes.get(at).ok_or(SketchError::UnknownNode(at))?;
         let clash = |v: &Vector2<f64>| self.nodes.iter().any(|&q| near(q, origin + v));
-        if clip.nodes.iter().any(|(v, _)| clash(v)) {
+        if clip.nodes.iter().any(|(v, ..)| clash(v)) {
             return Err(OpError::Occupied);
         }
         let base = self.nodes.len();
-        for (k, (v, up)) in clip.nodes.iter().enumerate() {
+        for (k, &(v, up, rings)) in clip.nodes.iter().enumerate() {
             self.add_node(origin + v);
-            self.edges.push(SketchEdge { a: up.map_or(at, |p| base + p), b: base + k });
+            self.edges.push(SketchEdge { a: up.map_or(at, |p| base + p), b: base + k, rings });
         }
         Ok(base)
     }
@@ -263,7 +266,7 @@ impl TreeSketch {
         skip_zero: bool,
     ) -> Result<usize, OpError> {
         let origin = *self.nodes.get(at).ok_or(SketchError::UnknownNode(at))?;
-        let Some((first, _)) = clip.nodes.first() else { return Err(OpError::NoRoom) };
+        let Some((first, ..)) = clip.nodes.first() else { return Err(OpError::NoRoom) };
         let taken: Vec<f64> =
             self.neighbours(at).map(|n| direction(self.nodes[n] - origin)).collect();
         let start = direction(*first);
@@ -348,7 +351,7 @@ impl TreeSketch {
         }
         let new = self.add_node(p);
         self.edges[bone].b = new;
-        self.edges.push(SketchEdge { a: new, b: e.b });
+        self.edges.push(SketchEdge { a: new, b: e.b, rings: None });
         Ok(new)
     }
 
@@ -387,7 +390,7 @@ impl TreeSketch {
             let around: Vec<usize> = next.neighbours(i).collect();
             next.edges.retain(|e| e.a != i && e.b != i);
             if let [a, b] = around[..] {
-                next.edges.push(SketchEdge { a, b });
+                next.edges.push(SketchEdge { a, b, rings: None });
             }
             next.remove_node(i)?;
             alive.remove(i);

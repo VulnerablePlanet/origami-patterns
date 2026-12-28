@@ -484,3 +484,34 @@ fn inserting_a_pattern_keeps_the_tree() {
     assert!(!doc.is_empty());
     assert_eq!(*doc.tree(), tree);
 }
+
+/// GARANTIZA que los anillos se ponen y se quitan desde el panel, a los dos lados, y que se explican.
+#[test]
+fn rings_are_set_from_the_panel_on_both_sides() {
+    let place = |out: &egui::FullOutput, text: &str| {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == text => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+    };
+    let mut bench = Bench::new(TreeTemplate::Quadruped.build());
+    let leg = (1..bench.sketch.nodes().len())
+        .find(|&i| bench.sketch.other_side(i).is_some())
+        .expect("tiene patas");
+    let twin = bench.sketch.other_side(leg).unwrap();
+    bench.state.symmetry = true;
+    bench.state.selected = vec![leg];
+    let out = bench.frame(vec![]);
+    assert!(!texts(&out).iter().any(|t| t == "Papel escondido"));
+    let toggle = place(&out, "Anillos").expect("la casilla está a la vista");
+    bench.click_at(toggle);
+    let some = Rings::new(3, 50);
+    assert_eq!((bench.sketch.part_rings(leg), bench.sketch.part_rings(twin)), (some, some));
+    assert_eq!(bench.state.selected, vec![leg], "sigue elegida");
+    let out = bench.frame(vec![]);
+    assert!(texts(&out).iter().any(|t| t == "Papel escondido"));
+    bench.click_at(toggle);
+    assert_eq!((bench.sketch.part_rings(leg), bench.sketch.part_rings(twin)), (None, None));
+}

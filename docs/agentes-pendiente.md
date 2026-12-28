@@ -15,7 +15,6 @@ igual para el chat integrado y para los agentes externos: usan las mismas herram
 | No puede | Hace falta |
 |---|---|
 | Diseñar en papel que no sea cuadrado | Investigación: el generador supone un cuadrado |
-| Segmentar una aleta con anillos | Estudiado y viable: `docs/estudio-texturas.md` |
 | Escamas en una zona ancha | El generador lo pliega todo en una tira estrecha; hacen falta zonas anchas |
 
 ## Lo que NO debe poder, a propósito (ADR-0017)
@@ -25,11 +24,12 @@ capa bloqueada. Si se añade exportar, que sea pidiendo confirmación en la vent
 
 ## Orden propuesto
 
-1. Anillos por aleta.
-2. Estudio de zonas anchas, para escamas.
+1. Estudio de zonas anchas, para escamas.
 
 ## Hecho
 
+- Anillos en cualquier parte del árbol, para que parezca segmentada: `rings` al dibujarla y `set_rings`
+  en `edit_tree`. El resultado dice cuántas capas juntan. El usuario los tiene en el panel del árbol.
 - Cada fallo de `validate` y `assign_folds` trae sus líneas, sus ángulos y hacia dónde tendría que ir
   una línea para arreglarlo.
 - `edit_document` con `dry_run` enseña los fallos que tendría un cambio, sin aplicarlo.

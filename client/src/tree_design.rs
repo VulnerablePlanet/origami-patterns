@@ -176,8 +176,17 @@ fn result_note(made: &TreePattern) -> Option<String> {
     let uneven = (made.symmetric == Some(false)).then(|| {
         "No se encontró un patrón simétrico para esta figura: este es asimétrico.".to_string()
     });
-    let notes: Vec<String> =
-        uneven.into_iter().chain(rounding_note(made.grid, made.length_error)).collect();
+    let thick = (made.ring_layers > 0).then(|| {
+        let layers = made.ring_layers;
+        format!(
+            "Los anillos juntan hasta {layers} capas de papel: con papel grueso puede no doblarse."
+        )
+    });
+    let notes: Vec<String> = uneven
+        .into_iter()
+        .chain(rounding_note(made.grid, made.length_error))
+        .chain(thick)
+        .collect();
     (!notes.is_empty()).then(|| notes.join(" "))
 }
 
@@ -211,10 +220,13 @@ mod tests {
             grid: 12,
             length_error: 0.0,
             symmetric,
+            ring_layers: 0,
         };
         assert_eq!(result_note(&made(None)), None);
         assert_eq!(result_note(&made(Some(true))), None);
         assert!(result_note(&made(Some(false))).unwrap().contains("asimétrico"));
+        let ringed = TreePattern { ring_layers: 24, ..made(None) };
+        assert!(result_note(&ringed).unwrap().contains("24 capas"));
     }
 
     /// Los dos modos (hilo aparte y un paso por fotograma) dan el mismo patrón.

@@ -27,7 +27,7 @@ use crate::import::document_from_crease_pattern;
 use data::grammar::{self, GrammarParams};
 use engine::box_pleating::accordion_strip;
 use engine::cp::{CreaseAssignment, CreasePattern};
-use engine::grid_design::{GridDesignOptions, GridDesigner};
+use engine::grid_design::{GridDesignOptions, GridDesigner, RingsAsked};
 use engine::molecule::universal_molecule;
 use engine::planar::SegmentAssignment;
 use engine::tree::{Tree, TreeEdge};
@@ -293,11 +293,12 @@ pub struct TreePattern {
     pub length_error: f64,
     /// ¿Salió simétrico? `None` si no se pidió o el árbol no lo es.
     pub symmetric: Option<bool>,
+    /// Capas del montón más grueso que forman los anillos; 0 si no hay.
+    pub ring_layers: usize,
 }
 
 /// Del ÁRBOL DIBUJADO al patrón, por plegado en rejilla ([`engine::grid_design`]), como trabajo
 /// reanudable: con muchas puntas son segundos, y la ventana no puede esperar.
-#[derive(Debug, Clone)]
 pub struct TreePatternJob {
     designer: GridDesigner,
     /// De cada nodo del árbol, su nombre.
@@ -320,7 +321,15 @@ impl TreePatternJob {
         }
         let tree = sketch.to_tree().map_err(|e| GeneratorError::Engine(e.to_string()))?;
         let options = GridDesignOptions { symmetric, ..Default::default() };
-        let designer = GridDesigner::new(&tree, paper, options)
+        let rings: Vec<RingsAsked> = (0..)
+            .zip(sketch.edges())
+            .filter_map(|(bone, e)| {
+                let r = e.rings?;
+                let hidden = f64::from(r.hidden_percent()) / 100.0;
+                Some(RingsAsked { bone, count: r.count(), hidden })
+            })
+            .collect();
+        let designer = GridDesigner::with_rings(&tree, paper, options, &rings)
             .map_err(|e| GeneratorError::Engine(e.to_string()))?;
         Ok(TreePatternJob {
             designer: match drawn_twins(sketch) {
@@ -359,6 +368,7 @@ impl TreePatternJob {
                             document,
                             grid,
                             length_error: design.length_error,
+                            ring_layers: design.ring_layers,
                             symmetric: self
                                 .designer
                                 .is_symmetric()

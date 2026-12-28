@@ -10,7 +10,7 @@ use nalgebra::Point2;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::compute::MAX_TREE_NODES;
+use crate::compute::{RingSpec, MAX_TREE_NODES};
 use crate::error::{ErrorCode, ToolError};
 
 /// Las coordenadas de la imagen van de 0 a esto en cada lado: a los modelos se les da mejor que
@@ -177,6 +177,11 @@ pub enum TreeOp {
         part: String,
         name: String,
     },
+    /// Give a part pleat rings, or change the ones it has. Without rings, removes them.
+    SetRings {
+        part: String,
+        rings: Option<RingSpec>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
@@ -249,6 +254,11 @@ fn apply(tree: &mut TreeSketch, op: &TreeOp, symmetric: bool) -> Result<(), Tool
             let (i, to) = (find(tree, part, symmetric)?, find(tree, to, symmetric)?);
             tree.rehang(i, to, symmetric).map_err(|e| not_body(part, e))
         }
+        TreeOp::SetRings { part, rings } => {
+            let i = find(tree, part, symmetric)?;
+            let rings = rings.map(RingSpec::rings).transpose()?;
+            tree.set_part_rings(i, rings, symmetric).map_err(|e| not_body(part, e))
+        }
         TreeOp::Rename { part, name } => {
             free_name(tree, name)?;
             let i = find(tree, part, symmetric)?;
@@ -266,7 +276,7 @@ fn apply(tree: &mut TreeSketch, op: &TreeOp, symmetric: bool) -> Result<(), Tool
     }
 }
 
-fn sided(name: &str, left: bool) -> String {
+pub(crate) fn sided(name: &str, left: bool) -> String {
     format!("{name} ({})", if left { "left" } else { "right" })
 }
 

@@ -93,7 +93,7 @@ pub fn cell_height(cell: u32, side: i32) -> i32 {
 
 /// Los vértices de un triángulo del papel. Cada celda se parte por la diagonal que une sus
 /// nodos de suma par; el triángulo 0 contiene el lado de abajo y el 1, el de arriba.
-fn corners(cx: i32, cy: i32, which: usize) -> [[i32; 2]; 3] {
+pub(super) fn corners(cx: i32, cy: i32, which: usize) -> [[i32; 2]; 3] {
     let [a, b, c, d] = [[cx, cy], [cx + 1, cy], [cx + 1, cy + 1], [cx, cy + 1]];
     match ((cx + cy) % 2 == 0, which) {
         (true, 0) => [a, b, c],

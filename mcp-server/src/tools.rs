@@ -57,6 +57,9 @@ everything smaller and the folding much slower, so go above 10 only if the figur
 Example, a pangolin: [{\"name\":\"head\",\"length\":2},{\"name\":\"front leg\",\"length\":2,\"pair\":true},\
 {\"name\":\"hips\",\"length\":3},{\"name\":\"hind leg\",\"from\":\"hips\",\"length\":2,\"pair\":true},\
 {\"name\":\"tail\",\"from\":\"hips\",\"length\":5}]\n\
+- For a segmented part (armored tail, insect abdomen, ringed horn) give it rings, 2 to 4, in the \
+tree. They cost paper and thickness: use them on one or two parts, only if they identify the figure, \
+and tell the user the ring_layers of the result.\n\
 - To copy a figure from a picture: draw_tree puts the joints where they are in the picture and \
 the user corrects them over it. Let them review it before design_from_tree without parts.\n\
 - If assign_folds fails on a pattern that is drawn or imported, call suggest_fixes: it finds the \
@@ -363,7 +366,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Retouch the current tree by naming its parts: change a length, add, remove, move or rename. Prefer it to sketch_figure when a tree exists: it keeps everything else, including what the user corrected. Parts are named as in tree of get_document. Both sides change together unless symmetric=false. Instant, one undo step, does not touch the creases: call design_from_tree without parts afterwards.",
+        description = "Retouch the current tree by naming its parts: change a length, add, remove, move or rename, or give it rings. Prefer it to sketch_figure when a tree exists: it keeps everything else, including what the user corrected. Parts are named as in tree of get_document. Both sides change together unless symmetric=false. Instant, one undo step, does not touch the creases: call design_from_tree without parts afterwards.",
         annotations(title = "Retouch tree", destructive_hint = false, open_world_hint = false)
     )]
     pub(crate) async fn edit_tree(&self, Parameters(args): Parameters<TreeEditArgs>) -> Answer {

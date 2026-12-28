@@ -23,11 +23,13 @@ pub mod folding;
 pub mod layers;
 pub mod lengths;
 pub mod placement;
+mod rings;
 pub mod symmetry;
 
 use crate::cp::CreasePattern;
 use crate::flat_diagnosis::{diagnose_flat, DiagnoseConfig, FlatVerdict};
-use crate::planar::{planarize, PlanarError};
+use crate::flat_layers::job::{FlatLayerJob, FlatLayers, JobStatus, LayerParams};
+use crate::planar::{planarize, PlanarError, Segment};
 use crate::tree::{NodeId, Tree};
 use nalgebra::Point2;
 
@@ -35,6 +37,8 @@ pub use folding::Folding;
 pub use layers::{LayerFailure, Layers};
 pub use lengths::GridTree;
 pub use placement::{place, place_mirrored, Placement, Style};
+use rings::Rings;
+pub use rings::RingsAsked;
 pub use symmetry::{Axis, Mirror};
 
 /// Colocaciones por vuelta: muchas con pocas puntas, donde cada una son milisegundos, y menos
@@ -42,6 +46,12 @@ pub use symmetry::{Axis, Mirror};
 fn round(tips: usize) -> usize {
     (400 * 8 * 8 * 8 / tips.pow(3).max(1)).clamp(32, 400)
 }
+
+/// Anillos por hueso: más no se distinguen, y los dobleces quedarían más finos que el papel.
+pub const MAX_RINGS: u32 = 6;
+
+/// Trabajo por paso al comprobar los anillos: milisegundos.
+const CHECK_UNITS: u64 = 200;
 
 /// Una de cada tantas colocaciones es compacta.
 const COMPACT_EVERY: usize = 8;
@@ -84,6 +94,10 @@ pub enum GridDesignError {
         "ninguna de las {tried} colocaciones probadas tiene un orden de capas; la última: {last}"
     )]
     NoLayers { tried: usize, last: LayerFailure },
+    #[error("anillos imposibles: {0:?}")]
+    InvalidRings(RingsAsked),
+    #[error("no se pudo comprobar que la figura pliega con los anillos; prueba con menos")]
+    RingsUnchecked,
     #[error("cancelado")]
     Cancelled,
     /// Un fallo NUESTRO, no del árbol: la construcción garantiza que no ocurre.
@@ -116,8 +130,11 @@ pub struct GridDesign {
     pub tree: GridTree,
     /// El eje en el que el patrón queda igual al reflejarlo, si lo hay.
     pub axis: Option<Axis>,
+    /// El plegado y sus capas ANTES de doblar los anillos, si los hay.
     pub folding: Folding,
     pub layers: Layers,
+    /// Las capas del montón más grueso que forman los anillos; 0 sin ellos.
+    pub ring_layers: usize,
 }
 
 /// Una forma de buscar: las colocaciones simétricas o las libres.
@@ -152,9 +169,11 @@ impl Plan {
 
 /// El diseño como trabajo REANUDABLE: cada [`GridDesigner::step`] prueba una colocación, de
 /// milisegundos a unas décimas de segundo. Lo usa quien no puede bloquear su hilo.
-#[derive(Debug, Clone)]
 pub struct GridDesigner {
     plan: Plan,
+    rings: Vec<Rings>,
+    /// Con anillos: el patrón hecho, mientras se comprueba que la figura entera pliega.
+    checking: Option<Box<(GridDesign, FlatLayerJob)>>,
     symmetric: bool,
     paper: f64,
     options: GridDesignOptions,
@@ -169,10 +188,33 @@ impl GridDesigner {
         paper: f64,
         options: GridDesignOptions,
     ) -> Result<GridDesigner, GridDesignError> {
+        GridDesigner::with_rings(tree, paper, options, &[])
+    }
+
+    /// Con anillos en algunos huesos, como mucho una vez cada uno. Ver [`rings`].
+    pub fn with_rings(
+        tree: &Tree,
+        paper: f64,
+        options: GridDesignOptions,
+        rings: &[RingsAsked],
+    ) -> Result<GridDesigner, GridDesignError> {
         if !paper.is_finite() || paper <= 0.0 {
             return Err(GridDesignError::InvalidPaper(paper));
         }
-        let tree = GridTree::new(tree);
+        let bones = tree.edges();
+        let odd = |r: &RingsAsked| {
+            r.bone >= bones.len()
+                || !(1..=MAX_RINGS).contains(&r.count)
+                || !(r.hidden > 0.0 && r.hidden <= 1.0)
+        };
+        if let Some(r) = rings.iter().find(|r| odd(r)) {
+            return Err(GridDesignError::InvalidRings(*r));
+        }
+        let asked: Vec<_> = rings.iter().map(|r| (r.bone, r.hidden)).collect();
+        let ends = |r: &RingsAsked| (bones[r.bone].a, bones[r.bone].b);
+        let bones: Vec<_> = rings.iter().map(|r| (ends(r), r.count)).collect();
+        let (tree, hidden) = GridTree::with_hidden(tree, &asked);
+        let rings = bones.into_iter().zip(hidden);
         let mirror = Mirror::find(&tree).filter(|_| options.symmetric);
         Ok(GridDesigner {
             symmetric: mirror.is_some(),
@@ -180,6 +222,8 @@ impl GridDesigner {
                 Some(m) => Plan::new(tree.rooted_at(m.spine[0]), Some(m)),
                 None => Plan::new(tree, None),
             },
+            rings: rings.map(|((bone, count), hidden)| Rings { bone, count, hidden }).collect(),
+            checking: None,
             paper,
             options,
             tried: 0,
@@ -221,6 +265,17 @@ impl GridDesigner {
         &mut self,
         keep_going: &mut dyn FnMut() -> bool,
     ) -> Result<Option<GridDesign>, GridDesignError> {
+        if let Some(work) = &mut self.checking {
+            if work.1.step(CHECK_UNITS) != JobStatus::Done {
+                return if keep_going() { Ok(None) } else { Err(GridDesignError::Cancelled) };
+            }
+            let Some(work) = self.checking.take() else { return Ok(None) };
+            let (design, job) = *work;
+            return match job.into_result() {
+                Some(Ok(FlatLayers::Solved(_))) => Ok(Some(design)),
+                _ => Err(GridDesignError::RingsUnchecked),
+            };
+        }
         let seed = self.options.seed;
         let plan = &mut self.plan;
         let [compact, border] = match plan.smallest {
@@ -275,7 +330,9 @@ impl GridDesigner {
         if let Some(axis) = axis {
             symmetry::check(&folding, &layers, axis).map_err(GridDesignError::Internal)?;
         }
-        let pattern = pattern(&folding, &layers, self.paper)?;
+        let (extra, ring_layers) =
+            rings::creases(tree, &placement, &folding, &layers, axis, &self.rings);
+        let pattern = pattern(&folding, &layers, &extra, self.paper)?;
         let unit = self.paper / f64::from(placement.grid);
         let tips = tree
             .leaves
@@ -283,7 +340,7 @@ impl GridDesigner {
             .zip(&placement.tips)
             .map(|(&n, &[x, y])| (n, Point2::new(f64::from(x), f64::from(y)) * unit))
             .collect();
-        Ok(Some(GridDesign {
+        let design = GridDesign {
             pattern,
             grid: placement.grid,
             tips,
@@ -294,7 +351,15 @@ impl GridDesigner {
             axis,
             folding,
             layers,
-        }))
+            ring_layers,
+        };
+        if self.rings.is_empty() {
+            return Ok(Some(design));
+        }
+        let job = FlatLayerJob::new(&design.pattern, LayerParams::default())
+            .map_err(|_| GridDesignError::RingsUnchecked)?;
+        self.checking = Some(Box::new((design, job)));
+        Ok(None)
     }
 }
 
@@ -317,10 +382,12 @@ pub fn design_on_grid(
 fn pattern(
     folding: &Folding,
     layers: &Layers,
+    rings: &[Segment],
     paper: f64,
 ) -> Result<CreasePattern, GridDesignError> {
     // Se planariza en enteros y se escala después: así ningún cruce se recalcula con ruido.
-    let mut cp = planarize(f64::from(folding.side), &folding.strokes(Some(layers)))?;
+    let lines = rings::join(folding.strokes(Some(layers)), rings);
+    let mut cp = planarize(f64::from(folding.side), &lines)?;
     let diagnosis = diagnose_flat(&cp, &DiagnoseConfig::default());
     if diagnosis.verdict != FlatVerdict::Flat {
         return Err(GridDesignError::Internal(format!(

@@ -13,7 +13,7 @@ use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 use editor_core::stage::DesignStage;
 use editor_core::tree_ops::{snap_grid, snap_polar, BranchClip, Mirror, OpError, BODY};
-use editor_core::tree_sketch::{SketchStatus, TreeSketch};
+use editor_core::tree_sketch::{Rings, SketchStatus, TreeSketch};
 use editor_core::tree_templates::TreeTemplate;
 use nalgebra::{Point2, Vector2};
 
@@ -235,6 +235,7 @@ pub enum TreeCommand {
     Delete,
     SetBody,
     SetLength(f64),
+    SetRings(Option<Rings>),
     CompleteSymmetry,
     Picture(PictureAsk),
 }
@@ -346,6 +347,12 @@ fn run(
                         sketch.set_bone_length(bone, length).map_err(text)?;
                     }
                 }
+            }
+            state.selected.clone()
+        }
+        TreeCommand::SetRings(rings) => {
+            for child in picked_bones(sketch, state) {
+                sketch.set_part_rings(child, rings, symmetry).map_err(text)?;
             }
             state.selected.clone()
         }
@@ -904,6 +911,7 @@ fn selection_section(
                 commands.push(TreeCommand::SetLength(value));
             }
         });
+        rings_row(ui, bones.first().and_then(|&i| sketch.part_rings(i)), commands);
     }
     if branch_root(sketch, state).is_ok_and(|i| i != BODY) {
         ui.horizontal_wrapped(|ui| {
@@ -971,6 +979,36 @@ fn selection_section(
             commands.push(TreeCommand::Delete);
         }
     });
+}
+
+/// Los anillos de los huesos elegidos; se enseñan los del primero.
+fn rings_row(ui: &mut egui::Ui, rings: Option<Rings>, commands: &mut Vec<TreeCommand>) {
+    let mut on = rings.is_some();
+    let toggle = ui.checkbox(&mut on, "Anillos").on_hover_text(
+        "Dobleces que cruzan esta parte para que parezca segmentada. Gastan papel, así que el resto \
+         de la figura sale más pequeño, y triplican las capas donde se doblan",
+    );
+    if toggle.changed() {
+        let new = Rings::new(3, Rings::DEFAULT_HIDDEN_PERCENT).filter(|_| on);
+        commands.push(TreeCommand::SetRings(new));
+        return;
+    }
+    let Some(rings) = rings else { return };
+    let (mut count, mut hidden) = (rings.count(), rings.hidden_percent());
+    ui.horizontal(|ui| {
+        ui.label("Cuántos");
+        ui.add(egui::DragValue::new(&mut count).speed(0.05).range(1..=Rings::MAX));
+    });
+    ui.horizontal(|ui| {
+        ui.label("Papel escondido");
+        ui.add(egui::DragValue::new(&mut hidden).range(Rings::HIDDEN_PERCENT).suffix(" %"))
+            .on_hover_text(
+                "Entre todos, respecto a la longitud a la vista. Se redondea a la rejilla",
+            );
+    });
+    if let Some(new) = Rings::new(count, hidden).filter(|new| *new != rings) {
+        commands.push(TreeCommand::SetRings(Some(new)));
+    }
 }
 
 /// Si el árbol está listo, y el paso al patrón.
@@ -1355,6 +1393,16 @@ fn paint(
         if sketch.bone_child(k).is_some_and(|i| state.selected.contains(&i)) {
             let ends = [e.a, e.b].map(|i| at(sketch.nodes()[i]));
             painter.line_segment(ends, egui::Stroke::new(5.0_f32, p.text));
+        }
+    }
+    // Los anillos, como rayas que cruzan su hueso.
+    for e in sketch.edges() {
+        let Some(rings) = e.rings else { continue };
+        let [a, b] = [e.a, e.b].map(|i| at(sketch.nodes()[i]));
+        let across = (b - a).normalized().rot90() * 8.0;
+        for k in 1..=rings.count() {
+            let c = a + (b - a) * (k as f32 / (rings.count() + 1) as f32);
+            painter.line_segment([c - across, c + across], egui::Stroke::new(3.0_f32, p.bone));
         }
     }
     // Lo que aún no está unido al cuerpo se ve de un vistazo.
