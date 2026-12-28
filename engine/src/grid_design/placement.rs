@@ -134,6 +134,10 @@ fn beside_the_spine(
     if random.below(2) == 0 {
         ends.reverse();
     }
+    let depth = |i: usize| tree.depth[tree.leaves[i]];
+    if ends.len() > 2 {
+        return ridged(tree, mirror, twin, style, grid, cut, random);
+    }
     let &[a, b] = &ends[..] else { return None };
     // Las puntas del tronco, a lo justo o con papel de sobra en medio, y pegadas al borde o no.
     let apart = tree.between[a][b];
@@ -146,17 +150,76 @@ fn beside_the_spine(
             (y, y + apart + upto(grid - apart - y))
         }
     };
-    let depth = |i: usize| tree.depth[tree.leaves[i]];
-    let spine = Spine::new(grid, [(y, depth(a)), (z, depth(b))]);
-    let mut placed = vec![(a, [grid / 2, y]), (b, [grid / 2, z])];
+    let spine = Spine::new(grid, &[(y, depth(a)), (z, depth(b))]);
+    let placed = vec![(a, [grid / 2, y]), (b, [grid / 2, z])];
+    let from_first = tree.leaves[a] == mirror.spine[0];
+    legs(tree, mirror, twin, style, grid, cut, random, &spine, placed, from_first)
+}
 
+/// PROTOTIPO: con crestas, puntas del eje entre la cabeza y la cola, en su orden.
+fn ridged(
+    tree: &GridTree,
+    mirror: &Mirror,
+    twin: &[usize],
+    style: Style,
+    grid: i32,
+    cut: i32,
+    random: &mut Random,
+) -> Option<Vec<[i32; 2]>> {
+    let first = mirror.spine[0];
+    let from = tree.clone().rooted_at(first);
+    let last = *mirror.spine.last()?;
+    let mut ends: Vec<usize> = (0..twin.len()).filter(|&i| i == twin[i]).collect();
+    ends.sort_by_key(|&i| {
+        let l = tree.leaves[i];
+        (l == last, if l == first { -1 } else { from.depth[from.meets(l, last)] })
+    });
+    let from_first = random.below(2) == 0;
+    if !from_first {
+        ends.reverse();
+    }
+    let gaps: Vec<i32> = ends.windows(2).map(|w| tree.between[w[0]][w[1]]).collect();
+    let mut spare = grid - gaps.iter().sum::<i32>();
+    if spare < 0 {
+        return None;
+    }
+    let mode = random.below(4);
+    let mut y = if mode < 2 { 0 } else { random.below(spare as usize + 1) as i32 };
+    spare -= y;
+    let lump = if mode == 1 { usize::MAX } else { random.below(gaps.len()) };
+    let more = if mode == 0 { spare } else { random.below(spare as usize + 1) as i32 };
+    let mut placed = vec![(ends[0], [grid / 2, y])];
+    for (k, gap) in gaps.iter().enumerate() {
+        y += gap + if k == lump { more } else { 0 };
+        placed.push((ends[k + 1], [grid / 2, y]));
+    }
+    let on: Vec<(i32, i32)> =
+        placed.iter().map(|&(i, p)| (p[1], tree.depth[tree.leaves[i]])).collect();
+    let spine = Spine::new(grid, &on);
+    legs(tree, mirror, twin, style, grid, cut, random, &spine, placed, from_first)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn legs(
+    tree: &GridTree,
+    mirror: &Mirror,
+    twin: &[usize],
+    style: Style,
+    grid: i32,
+    cut: i32,
+    random: &mut Random,
+    spine: &Spine,
+    mut placed: Vec<(usize, [i32; 2])>,
+    from_first: bool,
+) -> Option<Vec<[i32; 2]>> {
+    let depth = |i: usize| tree.depth[tree.leaves[i]];
     let margin = (cut + 1) / 2;
     let ok = |i: usize, p: [i32; 2], placed: &[(usize, [i32; 2])]| {
         fits(tree, placed, (i, p), (twin[i], [grid - p[0], p[1]])) && spine.clear(p, depth(i))
     };
     if style == Style::Border {
         let mut order = half_contour(tree, mirror, &mut |n| random.below(n));
-        if tree.leaves[a] != mirror.spine[0] {
+        if !from_first {
             order.reverse();
         }
         let mut path: Vec<[i32; 2]> = (margin..grid / 2).rev().map(|x| [x, 0]).collect();

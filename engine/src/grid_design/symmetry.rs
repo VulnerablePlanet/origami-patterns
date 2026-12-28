@@ -75,6 +75,32 @@ pub struct Mirror {
 impl Mirror {
     /// La simetría con menos ramas en el eje, si el árbol tiene alguna que valga.
     pub fn find(tree: &GridTree) -> Option<Mirror> {
+        Mirror::new(tree, Mirror::twins(tree))
+    }
+
+    /// PROTOTIPO: con crestas. El tronco es el camino más largo del eje; lo demás del eje, puntas sueltas.
+    pub fn ridged(tree: &GridTree, twin: Option<Vec<NodeId>>) -> Option<Mirror> {
+        let twin = twin.unwrap_or_else(|| Mirror::twins(tree));
+        let on: Vec<usize> =
+            (0..tree.leaves.len()).filter(|&i| twin[tree.leaves[i]] == tree.leaves[i]).collect();
+        let (_, a, b) = on
+            .iter()
+            .flat_map(|&a| on.iter().map(move |&b| (tree.between[a][b], a, b)))
+            .max_by_key(|&(l, a, b)| (l, std::cmp::Reverse((a, b))))?;
+        let from = tree.clone().rooted_at(tree.leaves[a]);
+        let mut spine = vec![tree.leaves[b]];
+        while from.parent[*spine.last()?] != *spine.last()? {
+            spine.push(from.parent[*spine.last()?]);
+        }
+        let whole = (0..twin.len()).all(|n| {
+            twin[n] != n
+                || spine.contains(&n)
+                || (tree.leaves.contains(&n) && spine.contains(&from.parent[n]))
+        });
+        (whole && twin.iter().enumerate().any(|(a, &b)| a != b)).then_some(Mirror { twin, spine })
+    }
+
+    fn twins(tree: &GridTree) -> Vec<NodeId> {
         let children = tree.children();
         let mut names = BTreeMap::new();
         let mut class = vec![0; tree.parent.len()];
@@ -105,7 +131,7 @@ impl Mirror {
                 }
             }
         }
-        Mirror::new(tree, twin)
+        twin
     }
 
     /// La simetría que empareja cada nodo con `twin`. `None` si no lo es de verdad (longitudes

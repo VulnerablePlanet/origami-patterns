@@ -57,7 +57,7 @@ pub(super) fn roots(tree: &GridTree, mirror: &Mirror) -> Option<Vec<Rooted>> {
     let reach: Vec<(i32, i32)> = inner
         .iter()
         .map(|&n| {
-            let off = |&&l: &&NodeId| l != last && tree.meets(l, last) == n;
+            let off = |&&l: &&NodeId| l != last && mirror.twin[l] != l && tree.meets(l, last) == n;
             let far = tree.leaves.iter().filter(off).map(|&l| tree.depth[l] - tree.depth[n]);
             (tree.depth[n], far.max().unwrap_or(0))
         })
@@ -142,9 +142,11 @@ pub(super) struct Spine {
 
 impl Spine {
     /// `ends`: a qué altura del papel está cada extremo del tronco y su distancia a la raíz.
-    pub fn new(grid: i32, ends: [(i32, i32); 2]) -> Spine {
-        let at = |k: i32| ends.map(|(y, depth)| 4 * depth - (4 * y - (2 * k + 1)).abs());
-        let heights = (0..2 * grid).map(|k| at(k).into_iter().max().unwrap_or(0)).collect();
+    pub fn new(grid: i32, ends: &[(i32, i32)]) -> Spine {
+        let at = |k: i32| {
+            ends.iter().map(move |&(y, depth)| 4 * depth - (4 * y - (2 * k + 1)).abs()).max()
+        };
+        let heights = (0..2 * grid).map(|k| at(k).unwrap_or(0)).collect();
         Spine { grid, heights }
     }
 

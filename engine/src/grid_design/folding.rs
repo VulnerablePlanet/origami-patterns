@@ -238,6 +238,11 @@ impl Folding {
 
     /// Capas de papel donde más hay. Con la mitad del papel, solo las suyas.
     pub fn thickness(&self) -> usize {
+        if std::env::var("PROTO_SPAN").is_ok() {
+            let h = |c: &u32| c / 4;
+            let (a, b) = (self.cell_of.iter().map(h).min(), self.cell_of.iter().map(h).max());
+            return (b.unwrap_or(0) - a.unwrap_or(0)) as usize;
+        }
         let mut count = std::collections::BTreeMap::new();
         for cell in &self.cell_of {
             *count.entry(cell).or_insert(0) += 1;

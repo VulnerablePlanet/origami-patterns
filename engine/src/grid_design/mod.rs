@@ -23,6 +23,8 @@ pub mod folding;
 pub mod layers;
 pub mod lengths;
 pub mod placement;
+#[cfg(test)]
+mod ridge_probe;
 pub mod symmetry;
 mod wide;
 
@@ -193,6 +195,7 @@ pub struct GridDesigner {
     longer: Vec<(NodeId, i32)>,
     /// Con el cuerpo ancho: el patrón hecho, mientras se comprueba que la figura entera pliega.
     checking: Option<Box<(GridDesign, FlatLayerJob)>>,
+    ridged: Option<Vec<NodeId>>,
     /// La más fina hasta ahora, cuántas colocaciones quedan por mirar y cuánto papel cedió la primera.
     best: Option<Best>,
     symmetric: bool,
@@ -228,6 +231,7 @@ impl GridDesigner {
             },
             longer: Vec::new(),
             checking: None,
+            ridged: None,
             best: None,
             paper,
             options,
@@ -240,6 +244,11 @@ impl GridDesigner {
     /// Con la simetría que ya se conoce (la pareja de cada nodo) en vez de la que se encuentre:
     /// en una figura con ramas iguales puede haber varias. Si no vale, se queda la encontrada.
     pub fn with_twins(mut self, twin: Vec<NodeId>) -> GridDesigner {
+        if Mirror::new(&self.plan.tree, twin.clone()).is_none() {
+            self.plan.mirror = None;
+            self.ridged = Some(twin);
+            return self;
+        }
         if let Some(m) = Mirror::new(&self.plan.tree, twin).filter(|_| self.options.symmetric) {
             self.plan = Plan::new(self.plan.tree.rooted_at(m.spine[0]), Some(m));
             self.symmetric = true;
@@ -258,7 +267,9 @@ impl GridDesigner {
         if !width.is_finite() || width <= 0.0 {
             return Err(GridDesignError::InvalidWidth(width));
         }
-        let mirror = self.plan.mirror.take().ok_or(GridDesignError::WideNotSymmetric)?;
+        let mirror =
+            self.plan.mirror.take().or_else(|| Mirror::ridged(&self.plan.tree, self.ridged.take()));
+        let mirror = mirror.ok_or(GridDesignError::WideNotSymmetric)?;
         let roots =
             wide::roots(&self.plan.tree, &mirror).ok_or(GridDesignError::WideWithoutEnds)?;
         let cut = wide::cut(lengths::in_units(tree, width));
