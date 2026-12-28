@@ -15,7 +15,8 @@ igual para el chat integrado y para los agentes externos: usan las mismas herram
 | No puede | Hace falta |
 |---|---|
 | Diseñar en papel que no sea cuadrado | Investigación: el generador supone un cuadrado |
-| Añadir texturas (escamas, Miura, waterbomb) a una zona | Investigación: hay que reservar papel al diseñar y absorber los pliegues alrededor |
+| Segmentar una aleta con anillos | Estudiado y viable: `docs/estudio-texturas.md` |
+| Escamas en una zona ancha | El generador lo pliega todo en una tira estrecha; hacen falta zonas anchas |
 
 ## Lo que NO debe poder, a propósito (ADR-0017)
 
@@ -24,7 +25,8 @@ capa bloqueada. Si se añade exportar, que sea pidiendo confirmación en la vent
 
 ## Orden propuesto
 
-1. Texturas, con un estudio previo sobre una sola aleta. El mapa de aletas ya da su zona.
+1. Anillos por aleta.
+2. Estudio de zonas anchas, para escamas.
 
 ## Hecho
 
