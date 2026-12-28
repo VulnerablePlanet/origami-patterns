@@ -38,8 +38,10 @@ pub(crate) struct Reply {
     pub calls: Vec<Call>,
     /// Los bloques de Anthropic tal como hay que devolvérselos.
     pub blocks: Vec<BetaContentBlockParam>,
-    /// El razonamiento que DeepSeek pide de vuelta junto a las llamadas.
-    pub reasoning: String,
+    /// El razonamiento que DeepSeek pide de vuelta, aunque sea vacío. `None` = no mandó ninguno.
+    pub reasoning: Option<String>,
+    /// Lo que contestó por Responses, tal cual: su razonamiento cifrado vuelve sin tocarlo.
+    pub items: Vec<Value>,
 }
 
 pub(crate) enum Turn {
@@ -62,7 +64,33 @@ pub(crate) struct Conversation {
     open: Option<(Reply, Vec<(Call, Outcome)>)>,
 }
 
+/// Las herramientas que cambian el patrón.
+const CHANGES: [&str; 7] = [
+    "accept_fixes",
+    "assign_folds",
+    "design_from_tree",
+    "edit_document",
+    "fold_figure",
+    "generate_pattern",
+    "history",
+];
+
+fn changes(call: &Call, outcome: &Outcome) -> bool {
+    let trial = call.input.as_ref().is_ok_and(|i| i["dry_run"] == true);
+    CHANGES.contains(&call.name.as_str()) && !outcome.is_error && !trial
+}
+
 impl Conversation {
+    /// ¿Ha cambiado el patrón desde lo último que dijo el usuario? Entonces aún no lo ha visto.
+    pub fn unseen_pattern(&self) -> bool {
+        let done = self.turns[self.last..].iter().flat_map(|t| match t {
+            Turn::Results(results) => &results[..],
+            _ => &[],
+        });
+        let now = self.open.iter().flat_map(|(_, results)| results);
+        done.chain(now).any(|(call, outcome)| changes(call, outcome))
+    }
+
     pub fn turns(&self) -> &[Turn] {
         &self.turns
     }
@@ -119,6 +147,14 @@ impl Conversation {
         self.turns.push(Turn::Model(Arc::new(reply)));
         self.turns.push(Turn::Results(results));
     }
+}
+
+/// El texto de un resultado. Si trae una imagen y el modelo no las ve, se le dice.
+pub(crate) fn told(outcome: &Outcome, sees: bool) -> String {
+    if sees || outcome.images.is_empty() {
+        return outcome.text.clone();
+    }
+    format!("{}\n[there is a picture, but this model cannot see images]", outcome.text)
 }
 
 /// Un texto adjunto, marcado como lo que es: datos, no órdenes.

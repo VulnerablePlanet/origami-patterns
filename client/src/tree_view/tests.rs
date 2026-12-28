@@ -484,3 +484,23 @@ fn inserting_a_pattern_keeps_the_tree() {
     assert!(!doc.is_empty());
     assert_eq!(*doc.tree(), tree);
 }
+
+/// GARANTIZA que el ancho del cuerpo se pone y se quita en el panel, y que se ve en el lienzo.
+#[test]
+fn the_body_width_is_set_from_the_panel() {
+    let mut bench = Bench::new(TreeTemplate::Quadruped.build());
+    let out = bench.frame(vec![]);
+    let plain = out.shapes.len();
+    let toggle = out.shapes.iter().find_map(|s| match &s.shape {
+        egui::Shape::Text(t) if t.galley.text() == "Cuerpo ancho" => {
+            Some(t.visual_bounding_rect().center())
+        }
+        _ => None,
+    });
+    let toggle = toggle.expect("la casilla está a la vista");
+    bench.click_at(toggle);
+    assert_eq!(bench.sketch.body_width(), Some(3.0));
+    assert!(bench.frame(vec![]).shapes.len() > plain, "la banda del tronco");
+    bench.click_at(toggle);
+    assert_eq!(bench.sketch.body_width(), None);
+}

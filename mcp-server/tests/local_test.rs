@@ -33,6 +33,8 @@ fn window(jobs: Jobs, open: Arc<Mutex<EditorDocument>>) {
                     view: View::Flat,
                     simulation: BuildState::Idle,
                     tree_picture: None,
+                    fold: None,
+                    selected: Vec::new(),
                 },
             })
         });
@@ -52,7 +54,7 @@ fn rig() -> (LocalTools, Arc<Mutex<EditorDocument>>) {
 async fn todas_las_herramientas_anunciadas_se_atienden() {
     let (tools, _) = rig();
     let all = tools.list();
-    assert_eq!(all.len(), 9);
+    assert_eq!(all.len(), 15);
     assert_eq!(all, tools.list(), "siempre en el mismo orden");
     for tool in all {
         assert!(!tool.description.is_empty(), "{}", tool.name);
@@ -81,4 +83,48 @@ async fn genera_y_lee() {
     let (made, read): (Value, Value) =
         (serde_json::from_str(&made.text).unwrap(), serde_json::from_str(&read.text).unwrap());
     assert_eq!(made["revision"], read["revision"]);
+}
+
+/// GARANTIZA que la imagen llega al chat como imagen, con su explicación aparte, y que solo esa
+/// herramienta la devuelve.
+#[tokio::test]
+async fn el_dibujo_llega_como_imagen() {
+    let (tools, _) = rig();
+    let shows: Vec<_> = tools.list().into_iter().filter(|t| t.shows).map(|t| t.name).collect();
+    assert_eq!(shows, ["view_picture"]);
+    let seen = tools.call("view_picture", json!({})).await;
+    assert!(!seen.is_error, "{}", seen.text);
+    let [image] = &seen.images[..] else { panic!("{seen:?}") };
+    assert_eq!(image.media, "image/png");
+    assert!(image.data.starts_with("iVBORw0KGgo"), "la firma de un PNG en base64");
+    let notes: Value = serde_json::from_str(&seen.text).unwrap();
+    assert_eq!(notes["width"], 1024);
+    assert!(notes["revision"].is_string());
+    let failed = tools.call("view_picture", json!({ "highlight": [99] })).await;
+    assert!(failed.is_error && failed.images.is_empty());
+}
+
+/// GARANTIZA el bucle de quien dobla: mirar la figura plegada, doblarla, ver el cambio y deshacer.
+/// Con `dry_run` no se toca nada.
+#[tokio::test]
+async fn el_modelo_dobla_la_figura_y_la_mira() {
+    let (tools, _) = rig();
+    let blank = json!({"pattern": {"type": "blank", "width": 2, "height": 2}});
+    assert!(!tools.call("generate_pattern", blank).await.is_error);
+    let folds = json!([
+        {"line": {"type": "through", "a": {"x": 0, "y": 1.2}, "b": {"x": 2, "y": 1.3}, "moves": {"x": 1, "y": 2}}},
+        {"line": {"type": "through", "a": {"x": 0, "y": 1.1}, "b": {"x": 2, "y": 1.2}, "moves": {"x": 1, "y": 0}},
+         "pieces": "last"}
+    ]);
+    let read = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+    let trial = tools.call("fold_figure", json!({"folds": folds, "dry_run": true})).await;
+    assert!(!trial.is_error, "{}", trial.text);
+    assert_eq!(read(&trial.text)["folded"]["most_layers"], 3);
+    let before = read(&tools.call("get_document", json!({})).await.text);
+    assert_eq!(before["revision"], read(&trial.text)["revision"], "probar no cambia nada");
+    let made = tools.call("fold_figure", json!({"folds": folds})).await;
+    assert_eq!(read(&made.text)["folded"]["steps"].as_array().unwrap().len(), 2, "{}", made.text);
+    let seen = tools.call("view_picture", json!({"what": "folded"})).await;
+    assert_eq!(seen.images.len(), 1, "{}", seen.text);
+    assert_eq!(read(&seen.text)["most_layers"], 3);
 }

@@ -30,6 +30,8 @@
 //!
 //! [`Folding::new`] comprueba además la coincidencia en cada lado de cada celda.
 
+use std::ops::Range;
+
 use super::{GridTree, Layers, Placement};
 use crate::planar::Segment;
 
@@ -72,6 +74,9 @@ pub struct UnitCrease {
 pub struct Folding {
     /// Lado del papel en medias unidades.
     pub side: i32,
+    /// Las columnas de celdas que hay: todas, o una mitad del papel (ver [`super::wide`]). Los
+    /// triángulos van por filas, dos por celda.
+    pub columns: Range<i32>,
     /// Cara (trozo de papel sin pliegues dentro) de cada triángulo.
     pub face_of: Vec<u32>,
     /// Punta a la que pertenece cada triángulo.
@@ -106,19 +111,34 @@ fn corners(cx: i32, cy: i32, which: usize) -> [[i32; 2]; 3] {
 impl Folding {
     /// Error solo si la construcción se contradice (no debe ocurrir: ver el módulo).
     pub fn new(tree: &GridTree, placement: &Placement) -> Result<Folding, String> {
+        Folding::of(tree, placement, 0..2 * placement.grid)
+    }
+
+    /// Solo el papel que va de `cut` medias unidades al eje vertical, abierto por el eje: allí el papel
+    /// sigue recto, y ningún otro pliegue puede cerrarle el paso.
+    pub(super) fn half(
+        tree: &GridTree,
+        placement: &Placement,
+        cut: i32,
+    ) -> Result<Folding, String> {
+        Folding::of(tree, placement, cut..placement.grid)
+    }
+
+    fn of(tree: &GridTree, placement: &Placement, columns: Range<i32>) -> Result<Folding, String> {
         let side = 2 * placement.grid;
+        let width = columns.end - columns.start;
         let tips: Vec<([i32; 2], i32)> = placement
             .tips
             .iter()
             .zip(&tree.leaves)
             .map(|(p, &l)| (p.map(|c| 2 * c), 2 * tree.depth[l]))
             .collect();
-        let count = (2 * side * side) as usize;
+        let count = (2 * width * side) as usize;
         let mut motions = Vec::with_capacity(count);
         let mut owner_of = Vec::with_capacity(count);
         let mut cell_of = Vec::with_capacity(count);
         for cy in 0..side {
-            for cx in 0..side {
+            for cx in columns.clone() {
                 for which in 0..2 {
                     let t = corners(cx, cy, which);
                     let (motion, owner) = motion(&tips, cx, cy, &t);
@@ -132,22 +152,25 @@ impl Folding {
         // Cada lado interior: o los dos triángulos se mueven igual, o hay pliegue.
         let mut union: Vec<u32> = (0..count as u32).collect();
         let mut edges = Vec::new();
-        let id = |cx: i32, cy: i32, which: usize| (2 * (cy * side + cx)) as usize + which;
+        let id = |cx: i32, cy: i32, which: usize| {
+            (2 * (cy * width + cx - columns.start)) as usize + which
+        };
+        // El borde por el que el papel sigue.
+        let mut open = Vec::new();
         for cy in 0..side {
-            for cx in 0..side {
+            for cx in columns.clone() {
                 let main = (cx + cy) % 2 == 0;
                 let diagonal =
                     if main { [[cx, cy], [cx + 1, cy + 1]] } else { [[cx + 1, cy], [cx, cy + 1]] };
                 edges.push((id(cx, cy, 0), id(cx, cy, 1), diagonal));
-                if cx + 1 < side {
-                    // El lado derecho es del 0 si la diagonal es la principal; la celda vecina
-                    // tiene la otra diagonal.
-                    let which = usize::from(!main);
-                    edges.push((
-                        id(cx, cy, which),
-                        id(cx + 1, cy, 1 - usize::from(main)),
-                        [[cx + 1, cy], [cx + 1, cy + 1]],
-                    ));
+                // El lado derecho es del 0 si la diagonal es la principal; la celda vecina tiene
+                // la otra diagonal.
+                let which = usize::from(!main);
+                let right = [[cx + 1, cy], [cx + 1, cy + 1]];
+                if cx + 1 < columns.end {
+                    edges.push((id(cx, cy, which), id(cx + 1, cy, which), right));
+                } else if cx + 1 < side {
+                    open.push((id(cx, cy, which), right));
                 }
                 if cy + 1 < side {
                     edges.push((
@@ -196,13 +219,21 @@ impl Folding {
                 });
             }
         }
-        Ok(Folding { side, face_of, owner_of, cell_of, flipped, creases, flats })
+        for (t, ends) in open {
+            let mut folded = ends.map(|p| motions[t].at(p));
+            folded.sort_unstable();
+            if folded[0][0] == folded[1][0] {
+                return Err(format!("el eje no se pliega recto en {ends:?}"));
+            }
+            flats.push((face_of[t], folded));
+        }
+        Ok(Folding { side, columns, face_of, owner_of, cell_of, flipped, creases, flats })
     }
 
     /// Los vértices en el papel del triángulo `t`.
     pub(super) fn corners(&self, t: usize) -> [[i32; 2]; 3] {
-        let cell = (t / 2) as i32;
-        corners(cell % self.side, cell / self.side, t % 2)
+        let (cell, width) = ((t / 2) as i32, self.columns.end - self.columns.start);
+        corners(self.columns.start + cell % width, cell / width, t % 2)
     }
 
     pub fn faces(&self) -> usize {

@@ -235,6 +235,7 @@ pub enum TreeCommand {
     Delete,
     SetBody,
     SetLength(f64),
+    SetBodyWidth(Option<f64>),
     CompleteSymmetry,
     Picture(PictureAsk),
 }
@@ -346,6 +347,12 @@ fn run(
                         sketch.set_bone_length(bone, length).map_err(text)?;
                     }
                 }
+            }
+            state.selected.clone()
+        }
+        TreeCommand::SetBodyWidth(width) => {
+            if !sketch.set_body_width(width) {
+                return Err("ese ancho no vale".to_string());
             }
             state.selected.clone()
         }
@@ -828,6 +835,9 @@ fn panel(
         {
             commands.push(TreeCommand::CompleteSymmetry);
         }
+        if !sketch.is_empty() {
+            width_row(ui, sketch.body_width(), commands);
+        }
     });
     if !sketch.is_empty() {
         ui.separator();
@@ -969,6 +979,31 @@ fn selection_section(
         }
         if ui.button(icons::with_text(icons::DELETE, "Borrar")).on_hover_text("Supr").clicked() {
             commands.push(TreeCommand::Delete);
+        }
+    });
+}
+
+/// El ancho del cuerpo, que es de la figura entera.
+fn width_row(ui: &mut egui::Ui, width: Option<f64>, commands: &mut Vec<TreeCommand>) {
+    ui.horizontal(|ui| {
+        let mut on = width.is_some();
+        let toggle = ui.checkbox(&mut on, "Cuerpo ancho").on_hover_text(
+            "Una espalda lisa de la cabeza a la cola, con las patas a los lados. La figura tiene que \
+             ser simétrica y tener una punta en cada extremo del tronco. Gasta papel, y la cabeza y la \
+             cola salen igual de anchas",
+        );
+        if toggle.changed() {
+            commands.push(TreeCommand::SetBodyWidth(on.then_some(3.0)));
+        }
+        let Some(mut value) = width else { return };
+        let edit = ui.add(
+            egui::DragValue::new(&mut value)
+                .speed(0.05)
+                .range(TreeSketch::BODY_WIDTHS)
+                .max_decimals(2),
+        );
+        if edit.changed() && !toggle.changed() {
+            commands.push(TreeCommand::SetBodyWidth(Some(value)));
         }
     });
 }
@@ -1343,6 +1378,15 @@ fn paint(
             8.0,
             6.0,
         ));
+    }
+
+    // El cuerpo ancho: una banda a lo largo del tronco, que son los nodos del eje.
+    if let Some(width) = sketch.body_width() {
+        let px = (at(Point2::new(width, 0.0)).x - at(Point2::origin()).x).abs();
+        for e in sketch.edges().iter().filter(|e| [e.a, e.b].iter().all(|&i| sketch.on_axis(i))) {
+            let ends = [e.a, e.b].map(|i| at(sketch.nodes()[i]));
+            painter.line_segment(ends, egui::Stroke::new(px, p.bone.gamma_multiply(0.25)));
+        }
     }
 
     if let Some(picture) = state.picture.as_ref().filter(|p| p.visible) {

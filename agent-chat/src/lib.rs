@@ -9,6 +9,8 @@
 //! Anthropic, o uno que corra en su equipo. [`provider`] dice con quién se habla y los módulos
 //! `claude` y `openai`, cómo.
 //!
+//! También puede usar su plan de ChatGPT, entrando con el navegador (ADR-0020, `session`).
+//!
 //! Las claves son del usuario y solo viven en el almacén de credenciales del sistema ([`key`]):
 //! nunca en un archivo, en un proyecto ni en el registro.
 
@@ -16,11 +18,14 @@ mod attach;
 mod chat;
 mod claude;
 mod conversation;
+mod http;
 pub mod key;
 mod model;
 mod openai;
 mod problem;
 pub mod provider;
+mod responses;
+mod session;
 mod wire;
 
 pub use attach::{Attachment, EXTENSIONS, MAX_FILES};
@@ -30,3 +35,4 @@ pub use key::{ApiKey, KeyStore, SystemStore};
 pub use model::Usage;
 pub use problem::{Fix, Problem};
 pub use provider::{ModelInfo, ModelRef, Protocol, Provider, Providers, Route};
+pub use session::Endpoints;

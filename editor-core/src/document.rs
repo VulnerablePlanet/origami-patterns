@@ -32,6 +32,7 @@
 //!    parte del estado clonado, así que undo/redo mantiene la estabilidad.
 
 use crate::constraints::Constraint;
+use crate::flaps::{Flap, FlapMap};
 use crate::tree_sketch::TreeSketch;
 use engine::assignment::role::CreaseRole;
 use engine::cp::CreasePattern;
@@ -423,6 +424,10 @@ pub struct EditorDocument {
     /// entra en [`EditorDocument::validation_hash`]: no cambia los pliegues.
     #[serde(default, skip_serializing_if = "TreeSketch::is_empty")]
     tree: TreeSketch,
+    /// Dónde quedó cada punta del árbol en el papel, si el patrón salió de uno. Se lee con
+    /// [`EditorDocument::flaps`], que lo ignora cuando los pliegues ya no son aquellos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    flaps: Option<FlapMap>,
     next_id: u64,
 }
 
@@ -573,6 +578,7 @@ impl EditorDocument {
                 }
             }
         });
+        self.prune_constraints();
         self.set_paper(Paper::Polygon { outline: keep })
             .map_err(|_| crate::paper_cut::CutError::DegenerateResult)
     }
@@ -623,6 +629,7 @@ impl EditorDocument {
             grid_families: GridFamilies::default(),
             grid_off: false,
             tree: TreeSketch::new(),
+            flaps: None,
             next_id: 1,
         })
     }
@@ -880,6 +887,16 @@ impl EditorDocument {
 
     pub fn set_tree(&mut self, tree: TreeSketch) {
         self.tree = tree;
+    }
+
+    /// Las aletas del patrón; vacío si no salió de un árbol o si sus líneas han cambiado.
+    pub fn flaps(&self) -> &[Flap] {
+        self.flaps.as_ref().map_or(&[], |map| map.of(self))
+    }
+
+    /// Anota las aletas del patrón que hay AHORA.
+    pub fn set_flaps(&mut self, flaps: Vec<Flap>) {
+        self.flaps = Some(FlapMap::new(self, flaps));
     }
 
     pub fn len(&self) -> usize {
@@ -1375,6 +1392,49 @@ impl EditorDocument {
         self.constraints.retain(|c| {
             c.referenced_elements().iter().all(|id| elements.iter().any(|e| e.id == *id))
         });
+    }
+
+    /// Pasa los elementos a otra capa. Todo o nada: `Err(LayerLocked)` si la de alguno, o la de
+    /// destino, no es editable.
+    pub fn move_to_layer(&mut self, ids: &[ElementId], to: LayerId) -> Result<(), DocumentError> {
+        let editable = |l: &Layer| l.visible && !l.locked;
+        if !editable(self.layer(to).ok_or(DocumentError::NotFound)?) {
+            return Err(DocumentError::LayerLocked(to));
+        }
+        for id in ids {
+            let e = self.element(*id).ok_or(DocumentError::NotFound)?;
+            if !self.element_editable(e) {
+                return Err(DocumentError::LayerLocked(e.layer));
+            }
+        }
+        for e in self.elements.iter_mut().filter(|e| ids.contains(&e.id)) {
+            e.layer = to;
+        }
+        Ok(())
+    }
+
+    /// Hace pliegue una línea de referencia, con esos extremos y el mismo ID, capa y grupo. Su
+    /// monte o valle queda decidido, como el de uno dibujado a mano.
+    pub fn fold_reference(
+        &mut self,
+        id: ElementId,
+        p1: (f64, f64),
+        p2: (f64, f64),
+        assignment: SegmentAssignment,
+    ) -> Result<(), DocumentError> {
+        let e = *self.element(id).ok_or(DocumentError::NotFound)?;
+        if !self.element_editable(&e) {
+            return Err(DocumentError::LayerLocked(e.layer));
+        }
+        if !matches!(e.kind, ElementKind::Reference { .. }) {
+            return Err(DocumentError::NotFound);
+        }
+        if p1 == p2 {
+            return Err(DocumentError::InvalidGeometry);
+        }
+        let kind = ElementKind::Crease { p1, p2, assignment };
+        self.replace_element(id, kind, StrokeInfo::default());
+        Ok(())
     }
 
     /// Sustituye la crease `id` por los trozos `pieces` (extremos y asignación),
@@ -2475,6 +2535,20 @@ mod tests {
         let v = d.add_crease((1.8, 0.2), (0.2, 1.8), SegmentAssignment::Valley).unwrap();
         assert!(v.is_some(), "valle tras recortar");
         assert_eq!(d.elements().len(), 2, "ambos trazos entran");
+    }
+
+    /// GARANTIZA: lo que se lleva la tijera se lleva también sus restricciones.
+    #[test]
+    fn cutting_the_paper_prunes_constraints() {
+        use crate::constraints::Constraint;
+        let mut d = EditorDocument::new(2.0, 8).unwrap();
+        let mut add = |a, b| d.add_crease(a, b, SegmentAssignment::Valley).unwrap().unwrap();
+        let (gone, stays) = (add((0.0, 0.2), (0.2, 0.0)), add((1.0, 0.0), (1.0, 2.0)));
+        d.add_constraint(Constraint::Length { element: gone, length: 0.3 });
+        d.add_constraint(Constraint::Length { element: stays, length: 2.0 });
+        d.cut_paper((0.0, 0.5), (0.5, 0.0)).unwrap();
+        assert!(d.element(gone).is_none());
+        assert_eq!(d.constraints(), [Constraint::Length { element: stays, length: 2.0 }]);
     }
 
     /// GARANTIZA: «empezar de cero» deja la hoja LIMPIA —papel cuadrado, sin

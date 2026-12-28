@@ -12,7 +12,7 @@ use mcp_server::ToolSpec;
 use serde_json::{json, Value};
 
 use crate::attach::{Attachment, Content};
-use crate::conversation::{text_file, unseen_image, Call, Origin, Reply, Turn};
+use crate::conversation::{text_file, told, unseen_image, Call, Origin, Reply, Turn};
 use crate::model::{Model, Usage};
 use crate::problem::{Failure, Kind};
 use crate::provider::{ModelInfo, Route};
@@ -103,7 +103,7 @@ fn reply(origin: Origin, message: BetaMessage) -> Reply {
         })
         .map(|(_, block)| block.into())
         .collect();
-    Reply { origin, text, calls, blocks, reasoning: String::new() }
+    Reply { origin, text, calls, blocks, reasoning: None, items: Vec::new() }
 }
 
 fn request(ask: &Ask) -> MessageCreateParams {
@@ -165,10 +165,20 @@ fn messages(ask: &Ask) -> Vec<BetaMessageParam> {
                 raw("assistant", content)
             }
             Turn::Results(results) => {
+                let sees = ask.route.model.images;
                 let content = results.iter().map(|(call, outcome)| {
+                    let text = told(outcome, sees);
+                    let content = if sees && !outcome.images.is_empty() {
+                        let shown = outcome.images.iter().map(|i| image(&i.media, &i.data));
+                        std::iter::once(json!({ "type": "text", "text": text }))
+                            .chain(shown)
+                            .collect()
+                    } else {
+                        json!(text)
+                    };
                     json!({
                         "type": "tool_result", "tool_use_id": call.id,
-                        "content": outcome.text, "is_error": outcome.is_error,
+                        "content": content, "is_error": outcome.is_error,
                     })
                 });
                 raw("user", content.collect())
@@ -181,12 +191,16 @@ fn raw(role: &str, content: Vec<Value>) -> BetaMessageParam {
     BetaMessageParam::from_raw(json!({ "role": role, "content": content }))
 }
 
+fn image(media: &str, data: &str) -> Value {
+    json!({
+        "type": "image",
+        "source": { "type": "base64", "media_type": media, "data": data },
+    })
+}
+
 fn file(file: &Attachment, sees: bool) -> Value {
     match &file.content {
-        Content::Image { media, data } if sees => json!({
-            "type": "image",
-            "source": { "type": "base64", "media_type": media, "data": &**data },
-        }),
+        Content::Image { media, data } if sees => image(media, data),
         Content::Image { .. } => json!({ "type": "text", "text": unseen_image(&file.name) }),
         Content::Text(text) => json!({ "type": "text", "text": text_file(&file.name, text) }),
     }

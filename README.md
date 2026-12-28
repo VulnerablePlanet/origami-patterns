@@ -262,8 +262,8 @@ edita el proyecto abierto, y ves cada cambio en el lienzo (ADR-0017).
    «calcula montes y valles». El esqueleto de la figura queda en la pestaña Árbol para retocarlo.
 
 Cada llamada es UN Ctrl+Z. El agente puede leer (`get_document`), dibujar y editar
-(`edit_document`), generar (`generate_pattern`, `design_from_tree`), sacar el esqueleto de una
-imagen (`draw_tree`), asignar montes y valles
+(`edit_document`), generar (`generate_pattern`, `design_from_tree`), dibujar solo el árbol
+de una figura para revisarlo (`sketch_figure`), sacar el esqueleto de una imagen (`draw_tree`), asignar montes y valles
 (`assign_folds`), comprobar (`validate`), deshacer (`history`) y simular (`simulate_3d`). No
 puede abrir archivos ni otros proyectos.
 
@@ -273,12 +273,17 @@ clave» desconecta a todos. La configuración está en `agents.json`, junto a `c
 ### Chat dentro del editor
 
 El botón del bocadillo, en la barra, abre un chat que dibuja y diseña en el proyecto abierto
-(ADR-0018 y 0019). Solo escritorio. El modelo lo pones tú, en Ajustes, «Modelos», «Añadir proveedor»:
+(ADR-0018, 0019 y 0020). Solo escritorio. El modelo lo pones tú, en Ajustes, «Modelos», «Añadir proveedor»:
 
 - **Proveedor conocido:** eliges uno de la lista (Anthropic, OpenAI, Google Gemini, DeepSeek,
   OpenRouter, Mistral, Groq, Ollama, LM Studio…) y pegas su clave. Los modelos se buscan solos. Se
   paga a cada proveedor según el uso; los que corren en tu equipo son gratis y no piden clave.
+- **ChatGPT:** usa tu plan Plus o Pro, sin clave. Pulsa «Continuar con ChatGPT» y termina en el
+  navegador. Cuenta para los límites de tu plan.
 - **API personalizada:** cualquier dirección compatible con OpenAI o con Anthropic.
+
+La suscripción de Claude no se puede usar en este chat: Anthropic no lo permite a otras aplicaciones.
+Quien la tenga puede conectar su Claude Code (apartado anterior).
 
 El modelo tiene que saber usar herramientas. Los locales, además, cargarse con 32 mil tokens de
 contexto o más. Sin proveedor, modelo o clave el chat se abre igual y dice qué falta, pero no envía.
@@ -294,7 +299,7 @@ modelo en el propio chat sin perder la conversación. Con `/` salen los comandos
 `/comprobar`, `/corregir`, `/asignar`, `/explicar`, `/modelo`…). Para adjuntar imágenes o patrones,
 usa el clip, suéltalos sobre la ventana o pégalos con Ctrl+V.
 
-Las claves se guardan en el almacén de credenciales del sistema. Lo que escribas, lo que adjuntes y
+Las claves y la sesión de ChatGPT se guardan en el almacén de credenciales del sistema. Lo que escribas, lo que adjuntes y
 el patrón abierto se envían al proveedor elegido. Las pruebas no usan la red.
 
 ### «Generar con IA» en el escritorio
@@ -444,6 +449,7 @@ ORIGAMI_INFERENCE_ENDPOINT=/infer trunk build --release
 - `docs/adr/0017-agentes-externos-por-mcp.md` — agentes externos por MCP.
 - `docs/adr/0018-chat-integrado.md` — chat integrado con la clave del usuario.
 - `docs/adr/0019-proveedores-de-modelos.md` — cualquier modelo en el chat, adjuntos y comandos.
+- `docs/adr/0020-continuar-con-chatgpt.md` — el plan de ChatGPT en el chat, sin clave.
 
 ## Estado
 

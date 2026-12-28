@@ -24,12 +24,20 @@ pub enum Fix {
     Settings,
     OtherModel,
     NewChat,
+    /// Los límites del plan de ChatGPT, en su página.
+    Usage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Kind {
     NoKey,
     BadKey,
+    /// Hay que entrar otra vez en ChatGPT.
+    SignIn,
+    /// Se ha llegado al límite del plan, o al que el usuario puso a esta aplicación.
+    PlanLimit,
+    /// Esta cuenta no puede usar su plan fuera de ChatGPT.
+    PlanOff,
     NoCredit,
     Forbidden,
     NoModel,
@@ -83,6 +91,16 @@ impl Failure {
         let (text, fix) = match self.kind {
             NoKey => (format!("Falta la clave de {who}."), Fix::Settings),
             BadKey => (format!("{who} no reconoce la clave."), Fix::Settings),
+            SignIn => (format!("Vuelve a entrar en {who} para seguir."), Fix::Settings),
+            PlanLimit => (
+                "Has llegado al límite de tu plan de ChatGPT o al que tiene esta aplicación."
+                    .into(),
+                Fix::Usage,
+            ),
+            PlanOff => (
+                "ChatGPT no deja usar el plan de esta cuenta en otras aplicaciones.".into(),
+                Fix::OtherModel,
+            ),
             NoCredit => (
                 format!("Tu cuenta de {who} no tiene saldo. Añádelo en su página."),
                 Fix::OtherModel,
@@ -206,6 +224,29 @@ pub(crate) fn of_status(status: u16, body: &str, after: Option<Duration>) -> Fai
     Failure { after, ..Failure::new(kind, said) }
 }
 
+/// Lo mismo con el plan de ChatGPT, que tiene códigos propios.
+pub(crate) fn of_plan(status: u16, body: &str, after: Option<Duration>) -> Failure {
+    let failure = of_status(status, body, after);
+    let said = said(body);
+    let has = |words: &[&str]| words.iter().any(|w| said.contains(w));
+    let kind = if has(&["usage_limit_exceeded", "usage_limit_reached"]) {
+        Kind::PlanLimit
+    } else if has(&["user_not_eligible", "chatpass_v2_"]) {
+        Kind::PlanOff
+    } else if has(&["unsupported_capability", "route_not_supported"]) {
+        Kind::Rejected
+    } else if has(&["rate_limit_exceeded"]) {
+        Kind::RateLimit
+    } else {
+        match failure.kind {
+            Kind::BadKey => Kind::SignIn,
+            Kind::Forbidden => Kind::PlanOff,
+            other => other,
+        }
+    };
+    Failure { kind, ..failure }
+}
+
 /// El mensaje de un error, en cualquiera de las formas en que lo mandan. Con su código, que a
 /// veces es lo único que lo distingue.
 pub(crate) fn said(body: &str) -> String {
@@ -257,6 +298,23 @@ mod tests {
             let failure = of_status(status, body, None);
             assert_eq!((failure.kind, failure.passes()), (kind, passes), "{status} {body}");
         }
+    }
+
+    /// GARANTIZA que el límite del plan no se repite solo y que lo pasajero no cierra la sesión.
+    #[test]
+    fn los_fallos_del_plan_se_distinguen() {
+        for (status, code, kind, passes) in [
+            (429, "subscription_sharing_usage_limit_exceeded", Kind::PlanLimit, false),
+            (500, "subscription_sharing_usage_limit_exceeded", Kind::PlanLimit, false),
+            (503, "subscription_sharing_usage_unavailable", Kind::Busy, true),
+            (403, "subscription_sharing_user_not_eligible", Kind::PlanOff, false),
+            (400, "subscription_sharing_unsupported_capability", Kind::Rejected, false),
+            (401, "subscription_sharing_invalid_user", Kind::SignIn, false),
+        ] {
+            let failure = of_plan(status, &format!(r#"{{"error":{{"code":"{code}"}}}}"#), None);
+            assert_eq!((failure.kind, failure.passes()), (kind, passes), "{code}");
+        }
+        assert_eq!(of_plan(403, r#"{"detail":"region"}"#, None).kind, Kind::PlanOff);
     }
 
     /// GARANTIZA que la clave no aparece en pantalla aunque el servicio la repita.

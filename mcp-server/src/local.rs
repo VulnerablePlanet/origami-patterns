@@ -1,5 +1,6 @@
 //! Las MISMAS herramientas, sin puerto ni token, para el chat de dentro de la aplicación.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use rmcp::handler::server::wrapper::Parameters;
@@ -8,7 +9,7 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 
 use crate::bridge::{Bridge, Jobs};
-use crate::tools::Tools;
+use crate::tools::{Tools, SHOWS};
 
 /// Lo que hay que contarle al modelo de cada herramienta.
 #[derive(Debug, Clone, PartialEq)]
@@ -17,12 +18,29 @@ pub struct ToolSpec {
     pub description: String,
     /// JSON Schema de los argumentos.
     pub schema: Value,
+    /// Contesta con una imagen: solo sirve a un modelo que las vea.
+    pub shows: bool,
+}
+
+/// Una imagen que acompaña a un resultado.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Image {
+    pub media: String,
+    /// En base64. `Arc`: va en cada petición mientras dure la conversación.
+    pub data: Arc<str>,
+}
+
+impl std::fmt::Debug for Image {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Image({}, {} bytes)", self.media, self.data.len())
+    }
 }
 
 /// Lo que devuelve una llamada. Un fallo también es texto: el modelo lo lee y se corrige.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub text: String,
+    pub images: Vec<Image>,
     pub is_error: bool,
 }
 
@@ -30,6 +48,7 @@ impl Outcome {
     pub fn error(why: impl std::fmt::Display) -> Self {
         Outcome {
             text: json!({ "error": { "message": why.to_string() } }).to_string(),
+            images: Vec::new(),
             is_error: true,
         }
     }
@@ -58,6 +77,7 @@ impl LocalTools {
             .list()
             .into_iter()
             .map(|t| ToolSpec {
+                shows: t.name == SHOWS,
                 name: t.name.to_string(),
                 description: t.description.unwrap_or_default().to_string(),
                 schema: Value::Object((*t.input_schema).clone()),
@@ -71,12 +91,18 @@ impl LocalTools {
         let t = &self.0;
         let answer = match name {
             "get_document" => with(args, |a| t.get_document(a)).await,
+            "view_picture" => with(args, |a| t.view_picture(a)).await,
             "edit_document" => with(args, |a| t.edit_document(a)).await,
             "generate_pattern" => with(args, |a| t.generate_pattern(a)).await,
             "design_from_tree" => with(args, |a| t.design_from_tree(a)).await,
+            "sketch_figure" => with(args, |a| t.sketch_figure(a)).await,
+            "edit_tree" => with(args, |a| t.edit_tree(a)).await,
             "draw_tree" => with(args, |a| t.draw_tree(a)).await,
             "assign_folds" => with(args, |a| t.assign_folds(a)).await,
             "validate" => with(args, |a| t.validate(a)).await,
+            "suggest_fixes" => with(args, |a| t.suggest_fixes(a)).await,
+            "accept_fixes" => with(args, |a| t.accept_fixes(a)).await,
+            "fold_figure" => with(args, |a| t.fold_figure(a)).await,
             "history" => with(args, |a| t.history(a)).await,
             "simulate_3d" => with(args, |a| t.simulate_3d(a)).await,
             other => return Outcome::error(format!("no existe la herramienta «{other}»")),
@@ -102,5 +128,14 @@ async fn with<A: DeserializeOwned, F: std::future::Future<Output = Answer>>(
 fn outcome(result: &CallToolResult) -> Outcome {
     let text: Vec<&str> =
         result.content.iter().filter_map(|c| c.as_text()).map(|t| t.text.as_str()).collect();
-    Outcome { text: text.join("\n"), is_error: result.is_error == Some(true) }
+    let images = result
+        .content
+        .iter()
+        .filter_map(|c| c.as_image())
+        .map(|i| Image { media: i.mime_type.clone(), data: i.data.as_str().into() });
+    Outcome {
+        text: text.join("\n"),
+        images: images.collect(),
+        is_error: result.is_error == Some(true),
+    }
 }

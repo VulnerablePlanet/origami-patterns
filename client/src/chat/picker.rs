@@ -106,7 +106,8 @@ fn menu(
                 ui.weak(&provider.name);
                 if !usable && view.key(provider).is_some() {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.small_button("Poner la clave").clicked() {
+                        let fix = if provider.signs_in() { "Entrar" } else { "Poner la clave" };
+                        if ui.small_button(fix).clicked() {
                             ask = Some(Ask::Edit(provider.id.clone()));
                         }
                     });

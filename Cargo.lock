@@ -103,6 +103,7 @@ dependencies = [
  "keyring",
  "mcp-server",
  "reqwest",
+ "ring",
  "rustls",
  "serde",
  "serde_json",
@@ -116,10 +117,12 @@ dependencies = [
  "editor-core",
  "engine",
  "figure-protocol",
+ "formats",
  "nalgebra",
  "schemars",
  "serde",
  "serde_json",
+ "tiny-skia",
 ]
 
 [[package]]
@@ -4582,6 +4585,7 @@ version = "0.3.0"
 dependencies = [
  "agent-tools",
  "axum",
+ "base64 0.22.1",
  "editor-core",
  "engine",
  "rmcp",

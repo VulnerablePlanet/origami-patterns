@@ -16,8 +16,13 @@
 //! El transporte (MCP) está en `mcp-server`; quién aplica el resultado, en `client`.
 
 pub mod compute;
+pub mod constrain;
 pub mod edit;
 pub mod error;
+pub mod fold;
+pub mod picture;
+pub mod problem;
+pub mod repair;
 pub mod tree;
 pub mod view;
 
