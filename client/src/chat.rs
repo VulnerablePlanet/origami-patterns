@@ -33,7 +33,8 @@ use project_store::ProjectId;
 use crate::agents::waker;
 use crate::app_screen::ScreenSet;
 use crate::settings::{Preferences, PreferencesRes, Section, SettingsRes};
-use crate::ui::ChatStatusRes;
+use crate::ui::{ChatStatusRes, UiActionMsg};
+use crate::ui_panel::UiAction;
 use view::ChatView;
 
 /// Cuánto se espera a la ventana: más que con un agente externo, porque aquí un gesto a medias es
@@ -65,6 +66,8 @@ pub struct ChatRes {
     watched: HashSet<String>,
     /// El proveedor que se está añadiendo o cambiando en los ajustes.
     form: Option<models::Form>,
+    /// Se ha pedido ir al apartado «Agentes».
+    to_agents: bool,
     /// El que se ha pedido eliminar y falta confirmarlo.
     deleting: Option<String>,
     /// El panel se veía en el fotograma anterior.
@@ -106,6 +109,11 @@ impl ChatRes {
         if !new.is_empty() {
             self.send(Command::Watch(new));
         }
+    }
+
+    /// `true` una vez tras pedir ir a «Agentes».
+    pub fn take_agents_request(&mut self) -> bool {
+        std::mem::take(&mut self.to_agents)
     }
 
     pub fn providers(&self) -> &Providers {
@@ -218,6 +226,7 @@ fn chat_ui(
     mut status: ResMut<ChatStatusRes>,
     mut prefs: ResMut<PreferencesRes>,
     mut settings: ResMut<SettingsRes>,
+    mut actions: MessageWriter<UiActionMsg>,
     proxy: Option<Res<EventLoopProxyWrapper>>,
 ) -> Result {
     if !status.open {
@@ -250,6 +259,13 @@ fn chat_ui(
             }
             panel::Ask::Paste => chat.files.paste(waker(proxy)),
             panel::Ask::Settings => settings.open_at(Section::Models),
+            // Lo mismo que pulsar la pestaña.
+            panel::Ask::Tree => {
+                actions.write(UiActionMsg(UiAction::StageTree));
+            }
+            panel::Ask::Pattern => {
+                actions.write(UiActionMsg(UiAction::StagePattern));
+            }
             panel::Ask::Edit(id) => {
                 chat.edit(&id);
                 settings.open_at(Section::Models);

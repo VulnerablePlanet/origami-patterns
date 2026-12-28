@@ -4,13 +4,14 @@
 use std::collections::HashMap;
 
 use editor_core::document::EditorDocument;
+use editor_core::tree_ops::OpError;
 use editor_core::tree_sketch::{SketchStatus, TreeSketch};
 use nalgebra::Point2;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::compute::MAX_TREE_NODES;
-use crate::error::ToolError;
+use crate::compute::{set_width, MAX_TREE_NODES};
+use crate::error::{ErrorCode, ToolError};
 
 /// Las coordenadas de la imagen van de 0 a esto en cada lado: a los modelos se les da mejor que
 /// los píxeles, y no hace falta que sepan el tamaño.
@@ -101,8 +102,10 @@ pub fn draw_tree(
     let joints = read(&req.joints, &frame)?;
     let side = frame.size[0].max(frame.size[1]);
     let mut sketch = TreeSketch::new();
-    for joint in &joints {
-        sketch.add_node(joint.at);
+    for (joint, spec) in joints.iter().zip(&req.joints) {
+        check_name(&spec.name)?;
+        let i = sketch.add_node(joint.at);
+        sketch.set_name(i, &spec.name);
     }
     let mut bones = Vec::new();
     for (i, (spec, joint)) in req.joints.iter().zip(&joints).enumerate().skip(1) {
@@ -123,6 +126,183 @@ pub fn draw_tree(
     let mut next = doc.clone();
     next.set_tree(sketch);
     Ok((next, SkeletonSummary { tips: leaves, bones }))
+}
+
+/// Un nombre que se pueda usar después para referirse a la parte. `#` es de los que no tienen.
+pub(crate) fn check_name(name: &str) -> Result<(), ToolError> {
+    if name.trim().is_empty() || name.starts_with('#') || name.chars().count() > MAX_NAME {
+        return Err(ToolError::invalid(format!(
+            "«{name}» no sirve de nombre: de 1 a {MAX_NAME} letras y sin empezar por #"
+        )));
+    }
+    Ok(())
+}
+
+/// Letras de un nombre como mucho: va en cada lectura del documento.
+const MAX_NAME: usize = 40;
+/// Retoques por llamada.
+const MAX_TREE_OPERATIONS: usize = 200;
+
+/// One change to the tree. Parts are named as in "tree" of get_document; "leg" also works for the
+/// pair "leg (left)" and "leg (right)".
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+#[schemars(inline)]
+pub enum TreeOp {
+    /// Change the length of the bone that holds a part. What hangs from it moves along.
+    SetLength {
+        part: String,
+        length: f64,
+    },
+    /// Add a bone. Its place is chosen for you.
+    Add {
+        name: String,
+        /// The part it grows from. Default: "body".
+        from: Option<String>,
+        length: f64,
+        /// true = one on each side. Whatever grows from a pair is on both sides anyway.
+        #[serde(default)]
+        pair: bool,
+    },
+    /// Remove a part and everything that grows from it.
+    Remove {
+        part: String,
+    },
+    /// Hang a part, with everything that grows from it, from another one.
+    Move {
+        part: String,
+        to: String,
+    },
+    Rename {
+        part: String,
+        name: String,
+    },
+    /// How wide the trunk is, from head to tail, in the units of the lengths (see body_width in
+    /// design_from_tree). Without width, narrow again.
+    SetBodyWidth {
+        width: Option<f64>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+pub struct TreeEditRequest {
+    /// Applied in order, all or nothing.
+    pub operations: Vec<TreeOp>,
+    /// Do the same on the other side when the part has a mirror twin (default true).
+    pub symmetric: Option<bool>,
+}
+
+/// El documento con el árbol retocado. Los pliegues no se tocan.
+pub fn edit_tree(doc: &EditorDocument, req: &TreeEditRequest) -> Result<EditorDocument, ToolError> {
+    if doc.tree().is_empty() {
+        return Err(ToolError::invalid("no hay ningún árbol: dibújalo antes con sketch_figure"));
+    }
+    if req.operations.is_empty() {
+        return Err(ToolError::invalid("operations está vacío"));
+    }
+    if req.operations.len() > MAX_TREE_OPERATIONS {
+        return Err(ToolError::invalid(format!("como mucho {MAX_TREE_OPERATIONS} operaciones")));
+    }
+    let mut tree = doc.tree().clone();
+    // Los que no tienen un nombre propio llevan su número COMO nombre durante el lote: así `#7`
+    // sigue siendo el mismo aunque se borren otros.
+    let mut numbered: HashMap<String, String> = HashMap::new();
+    let handles: Vec<String> = (0..tree.nodes().len()).map(|i| tree.handle(i)).collect();
+    for (i, handle) in handles.into_iter().enumerate().filter(|(_, h)| h.starts_with('#')) {
+        numbered.insert(handle.clone(), tree.name(i).to_string());
+        tree.set_name(i, handle);
+    }
+    let symmetric = req.symmetric.unwrap_or(true);
+    for (k, op) in req.operations.iter().enumerate() {
+        apply(&mut tree, op, symmetric).map_err(|e| ToolError {
+            message: format!("operations[{k}]: {}. No se aplicó ninguna operación.", e.message),
+            ..e
+        })?;
+    }
+    if tree.nodes().len() > MAX_TREE_NODES {
+        return Err(ToolError::invalid(format!("una figura admite hasta {MAX_TREE_NODES} nodos")));
+    }
+    for i in 0..tree.nodes().len() {
+        if let Some(original) = numbered.get(tree.name(i)).cloned() {
+            tree.set_name(i, original);
+        }
+    }
+    let mut next = doc.clone();
+    next.set_tree(tree);
+    Ok(next)
+}
+
+fn apply(tree: &mut TreeSketch, op: &TreeOp, symmetric: bool) -> Result<(), ToolError> {
+    let wrong = |e: OpError| ToolError::invalid(e.to_string());
+    match op {
+        TreeOp::SetLength { part, length } => {
+            let i = find(tree, part, symmetric)?;
+            tree.set_part_length(i, *length, symmetric).map_err(|e| not_body(part, e))
+        }
+        TreeOp::Add { name, from, length, pair } => {
+            free_name(tree, name)?;
+            let at = find(tree, from.as_deref().unwrap_or("body"), symmetric)?;
+            tree.grow_part(name, at, *length, *pair, symmetric).map(drop).map_err(wrong)
+        }
+        TreeOp::Remove { part } => {
+            let i = find(tree, part, symmetric)?;
+            tree.remove_part(i, symmetric).map(drop).map_err(|e| not_body(part, e))
+        }
+        TreeOp::Move { part, to } => {
+            let (i, to) = (find(tree, part, symmetric)?, find(tree, to, symmetric)?);
+            tree.rehang(i, to, symmetric).map_err(|e| not_body(part, e))
+        }
+        TreeOp::SetBodyWidth { width } => set_width(tree, *width),
+        TreeOp::Rename { part, name } => {
+            free_name(tree, name)?;
+            let i = find(tree, part, symmetric)?;
+            match tree.other_side(i).filter(|_| symmetric) {
+                Some(t) => {
+                    let left = tree.nodes()[i].x < tree.nodes()[t].x;
+                    for (n, left) in [(i, left), (t, !left)] {
+                        tree.set_name(n, sided(name, left));
+                    }
+                }
+                None => tree.set_name(i, name),
+            }
+            Ok(())
+        }
+    }
+}
+
+fn sided(name: &str, left: bool) -> String {
+    format!("{name} ({})", if left { "left" } else { "right" })
+}
+
+fn not_body(part: &str, e: OpError) -> ToolError {
+    match e {
+        OpError::BodyIsNotABranch => {
+            ToolError::invalid(format!("«{part}» es el cuerpo: no cuelga de ningún hueso"))
+        }
+        e => ToolError::invalid(e.to_string()),
+    }
+}
+
+fn find(tree: &TreeSketch, part: &str, symmetric: bool) -> Result<usize, ToolError> {
+    let pair = || tree.find(&sided(part, false)).filter(|_| symmetric);
+    tree.find(part).or_else(pair).ok_or_else(|| {
+        let all: Vec<String> = (0..tree.nodes().len()).map(|i| tree.handle(i)).collect();
+        ToolError::new(
+            ErrorCode::NotFound,
+            format!("no hay ninguna parte «{part}»; están: {}", all.join(", ")),
+        )
+    })
+}
+
+fn free_name(tree: &TreeSketch, name: &str) -> Result<(), ToolError> {
+    check_name(name)?;
+    let used = [name.to_string(), sided(name, true), sided(name, false)];
+    if used.iter().any(|n| tree.find(n).is_some()) {
+        return Err(ToolError::invalid(format!("ya hay una parte «{name}»")));
+    }
+    Ok(())
 }
 
 struct Joint {

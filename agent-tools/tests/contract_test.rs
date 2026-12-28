@@ -143,6 +143,41 @@ fn validar_dice_que_falla_y_donde() {
     assert_eq!(document_view(&doc, &q).unwrap().counts.valley, 2);
 }
 
+/// GARANTIZA que cada fallo trae los DATOS para corregirlo: qué trazos llegan al vértice, los
+/// sectores entre ellos y lo que se desvía.
+#[test]
+fn un_fallo_trae_los_trazos_y_los_angulos() {
+    let (doc, ids) = edited(
+        &sheet(),
+        &[
+            line((1.0, 1.0), (2.0, 1.0), LineKind::Mountain),
+            line((1.0, 1.0), (1.0, 2.0), LineKind::Mountain),
+            line((1.0, 1.0), (0.0, 1.0), LineKind::Mountain),
+            line((1.0, 1.0), (0.0, 0.0), LineKind::Valley),
+        ],
+    );
+    let v = compute::validate(&doc);
+    let vertex = v.problems.iter().find(|p| p.rule == "kawasaki").unwrap().vertex.clone().unwrap();
+    assert_eq!(
+        vertex.lines.iter().map(|l| l.id.unwrap()).collect::<Vec<_>>(),
+        [ids[3], ids[0], ids[1], ids[2]]
+    );
+    assert_eq!(vertex.lines[0].direction, 225.0);
+    assert_eq!(vertex.sectors, [135.0, 90.0, 90.0, 45.0]);
+    assert_eq!(vertex.angle_error, Some(90.0));
+    // Girar una sola línea hasta ahí bastaría: 270, 0, 90 y 180 son cuatro ángulos rectos.
+    assert_eq!(vertex.lines[0].needed_direction, Some(270.0));
+    assert_eq!((vertex.mountains, vertex.valleys), (3, 1));
+
+    // El mismo detalle cuando no se pueden calcular los montes y valles.
+    let err = compute::assign_folds(&doc, false, || true).unwrap_err();
+    assert_eq!(err.code, ErrorCode::Unsolvable);
+    let at = |p: &&compute::Problem| p.at == Some(Pt { x: 1.0, y: 1.0 });
+    let culprit = err.problems.iter().find(at).unwrap();
+    assert_eq!(culprit.rule, "kawasaki");
+    assert_eq!(culprit.vertex.as_ref().unwrap().sectors, vertex.sectors);
+}
+
 /// GARANTIZA que el cálculo de montes y valles arregla esa cruz sin tocar el original.
 #[test]
 fn asignar_montes_y_valles_deja_un_patron_que_pliega_localmente() {
@@ -154,10 +189,10 @@ fn asignar_montes_y_valles_deja_un_patron_que_pliega_localmente() {
         ],
     );
     let before = revision(&doc);
-    let (next, summary) = compute::assign_folds(&doc, || true).unwrap();
+    let (next, summary) = compute::assign_folds(&doc, false, || true).unwrap();
     assert!(compute::validate(&next).locally_flat_foldable, "{summary:?}");
     assert_eq!(revision(&doc), before);
-    let stopped = compute::assign_folds(&doc, || false).unwrap_err();
+    let stopped = compute::assign_folds(&doc, false, || false).unwrap_err();
     assert_eq!(stopped.code, ErrorCode::Timeout);
 }
 

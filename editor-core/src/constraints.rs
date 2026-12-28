@@ -382,6 +382,30 @@ pub fn solve(
     SolveOutcome { statuses, iterations, converged, residual_norm }
 }
 
+/// ¿Se cumple `c` en el documento, tal como está? Sin resolver nada y con tolerancia RELATIVA: al
+/// papel las distancias y a la longitud de las líneas los ángulos.
+pub fn holds(doc: &EditorDocument, c: &Constraint) -> bool {
+    const NEAR: f64 = 1e-7;
+    let map = VarMap::build(std::slice::from_ref(c));
+    let mut x = Vec::with_capacity(map.n_vars());
+    for &id in &map.order {
+        let Some(e) = doc.element(id) else { return false };
+        let (p1, p2) = e.kind.endpoints();
+        x.extend([p1.0, p1.1, p2.0, p2.1]);
+    }
+    let length = |id| {
+        let (dx, dy) = dir(&x, &map, id);
+        dx.hypot(dy)
+    };
+    let scale = match *c {
+        Constraint::Parallel { a, b }
+        | Constraint::Perpendicular { a, b }
+        | Constraint::Angle { a, b, .. } => length(a) * length(b),
+        _ => doc.paper_size(),
+    };
+    residual(&x, &map, c).iter().all(|r| r.abs() <= NEAR * scale)
+}
+
 /// Clasifica cada restricción en satisfecha / redundante / violada a partir de
 /// la configuración resuelta.
 fn classify(

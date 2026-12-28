@@ -29,7 +29,7 @@ pub struct GridTree {
 
 impl GridTree {
     pub fn new(tree: &Tree) -> GridTree {
-        let (lengths, length_error) = whole_lengths(tree);
+        let (lengths, length_error, _) = whole_lengths(tree);
         let n = tree.node_count();
         let mut next: Vec<Vec<(NodeId, i32)>> = vec![Vec::new(); n];
         for (e, &l) in tree.edges().iter().zip(&lengths) {
@@ -80,6 +80,22 @@ impl GridTree {
         GridTree { depth, parent, ..self }
     }
 
+    /// Dónde se juntan, camino de la raíz, los de `a` y `b`.
+    pub(super) fn meets(&self, a: NodeId, b: NodeId) -> NodeId {
+        let other = self.to_root(b);
+        self.to_root(a).into_iter().find(|n| other.contains(n)).unwrap_or(self.root())
+    }
+
+    /// Alarga el hueso de una punta que no es la raíz.
+    pub(super) fn lengthen(&mut self, tip: NodeId, more: i32) {
+        self.depth[tip] += more;
+        let Some(i) = self.leaves.iter().position(|&l| l == tip) else { return };
+        for j in (0..self.leaves.len()).filter(|&j| j != i) {
+            self.between[i][j] += more;
+            self.between[j][i] += more;
+        }
+    }
+
     /// Camino de `node` a la raíz, los dos incluidos.
     fn to_root(&self, mut node: NodeId) -> Vec<NodeId> {
         let mut path = vec![node];
@@ -100,6 +116,11 @@ impl GridTree {
     }
 }
 
+/// `length` del árbol en unidades enteras, con la misma escala que sus huesos. Al menos una.
+pub(super) fn in_units(tree: &Tree, length: f64) -> i32 {
+    (length * whole_lengths(tree).2).round().clamp(1.0, 1e6) as i32
+}
+
 /// La distancia de cada nodo a `root` y su padre, visto desde ahí.
 fn walk(next: &[Vec<(NodeId, i32)>], root: NodeId) -> (Vec<i32>, Vec<NodeId>) {
     let (mut depth, mut parent) = (vec![0; next.len()], vec![root; next.len()]);
@@ -117,7 +138,8 @@ fn walk(next: &[Vec<(NodeId, i32)>], root: NodeId) -> (Vec<i32>, Vec<NodeId>) {
 /// Longitudes enteras (mínimo 1) y el error que cuesta: la unidad más GRUESA con la que ningún
 /// hueso se aparta más de [`MAX_LENGTH_ERROR`]. Cuanto más gruesa, menos pliegues. Si para eso hay
 /// que pasar de [`COMFORTABLE_SPAN`], la que menos error dé sin pasar.
-fn whole_lengths(tree: &Tree) -> (Vec<i32>, f64) {
+/// Lo último es cuántas unidades vale cada una del árbol.
+fn whole_lengths(tree: &Tree) -> (Vec<i32>, f64, f64) {
     let lengths: Vec<f64> = tree.edges().iter().map(|e| e.length).collect();
     let shortest = lengths.iter().copied().fold(f64::INFINITY, f64::min);
     // Al engrosar la unidad, la condición deja de cumplirse justo cuando un hueso de `w`
@@ -133,7 +155,7 @@ fn whole_lengths(tree: &Tree) -> (Vec<i32>, f64) {
         }
     }
     units.sort_unstable_by(|a, b| b.total_cmp(a));
-    let mut best: Option<(Vec<i32>, f64)> = None;
+    let mut best: Option<(Vec<i32>, f64, f64)> = None;
     let tips = tree.leaves();
     let span = tips
         .iter()
@@ -154,7 +176,7 @@ fn whole_lengths(tree: &Tree) -> (Vec<i32>, f64) {
             .fold((f64::INFINITY, 0.0_f64), |(a, b), r| (a.min(r), b.max(r)));
         let error = (high - low) / (high + low);
         if best.as_ref().is_none_or(|b| error < b.1 - 1e-12) {
-            best = Some((whole.iter().map(|&w| w as i32).collect(), error));
+            best = Some((whole.iter().map(|&w| w as i32).collect(), error, (low + high) / 2.0));
         }
         if best.as_ref().is_some_and(|b| b.1 <= MAX_LENGTH_ERROR) {
             break;

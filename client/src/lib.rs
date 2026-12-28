@@ -122,6 +122,7 @@ pub mod ui_panel;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod update_check;
 pub mod view_transition;
+pub mod web_crash;
 pub mod web_durability;
 pub mod web_import;
 #[cfg(target_arch = "wasm32")]

@@ -90,6 +90,13 @@ cualquier hosting estático (GitHub Pages, Netlify, S3+CloudFront, nginx
 sirviendo un directorio, etc.) — no requiere servidor con estado ni
 runtime de Node/Rust en producción.
 
+Si la web vive en una SUBCARPETA del dominio hay que decirlo al compilar
+(`trunk build --release --public-url /origami-patterns/`) o la página queda en blanco.
+
+**Publicarla (beta):** `.github/workflows/web.yml`, solo a mano y solo desde `main`:
+`gh workflow run web.yml --ref main`. No subas un `dist/` hecho en tu equipo: el `.wasm` lleva
+dentro rutas con tu nombre de usuario.
+
 ### Notas de la portabilidad WASM (Fase 3.4)
 
 - **Features de Bevy por target**: `client/Cargo.toml` bifurca las features

@@ -41,6 +41,10 @@ pub enum OpError {
     TooFewCopies,
     /// El cuerpo une varias ramas: borrarlo dejaría trozos sueltos.
     BodyHoldsBranches,
+    /// Se pidió una pareja en un nodo que no tiene otro igual enfrente.
+    NoTwin,
+    /// Una rama no puede colgar de sí misma.
+    IntoItself,
 }
 
 impl std::fmt::Display for OpError {
@@ -54,6 +58,8 @@ impl std::fmt::Display for OpError {
             OpError::NoRoom => write!(f, "no queda hueco alrededor de ese nodo para otra copia"),
             OpError::InvalidLength(l) => write!(f, "la longitud debe ser mayor que cero ({l})"),
             OpError::TooFewCopies => write!(f, "para repetir hacen falta al menos 2 en total"),
+            OpError::NoTwin => write!(f, "ese nodo no tiene pareja al otro lado"),
+            OpError::IntoItself => write!(f, "una rama no puede colgar de sí misma"),
             OpError::BodyHoldsBranches => {
                 write!(f, "el cuerpo une varias ramas: bórralas antes o elige otro cuerpo")
             }
@@ -202,6 +208,7 @@ impl TreeSketch {
             return Err(SketchError::UnknownNode(i).into());
         }
         self.nodes.swap(BODY, i);
+        self.names.swap(BODY, i);
         for e in &mut self.edges {
             for end in [&mut e.a, &mut e.b] {
                 *end = match *end {
@@ -241,7 +248,7 @@ impl TreeSketch {
         }
         let base = self.nodes.len();
         for (k, (v, up)) in clip.nodes.iter().enumerate() {
-            self.nodes.push(origin + v);
+            self.add_node(origin + v);
             self.edges.push(SketchEdge { a: up.map_or(at, |p| base + p), b: base + k });
         }
         Ok(base)

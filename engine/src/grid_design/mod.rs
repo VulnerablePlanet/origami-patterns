@@ -24,10 +24,12 @@ pub mod layers;
 pub mod lengths;
 pub mod placement;
 pub mod symmetry;
+mod wide;
 
 use crate::cp::CreasePattern;
 use crate::flat_diagnosis::{diagnose_flat, DiagnoseConfig, FlatVerdict};
-use crate::planar::{planarize, PlanarError};
+use crate::flat_layers::job::{FlatLayerJob, FlatLayers, JobStatus, LayerParams};
+use crate::planar::{planarize, PlanarError, Segment};
 use crate::tree::{NodeId, Tree};
 use nalgebra::Point2;
 
@@ -36,12 +38,19 @@ pub use layers::{LayerFailure, Layers};
 pub use lengths::GridTree;
 pub use placement::{place, place_mirrored, Placement, Style};
 pub use symmetry::{Axis, Mirror};
+use wide::WidePlan;
 
 /// Colocaciones por vuelta: muchas con pocas puntas, donde cada una son milisegundos, y menos
 /// cuantas más haya. Buscar más ahorra papel; pasado este punto, medido, ya casi nada.
 fn round(tips: usize) -> usize {
     (400 * 8 * 8 * 8 / tips.pow(3).max(1)).clamp(32, 400)
 }
+
+/// Cuántas veces menos colocaciones por vuelta se prueban con el cuerpo ancho.
+const WIDE_HASTE: usize = 4;
+
+/// Trabajo por paso al comprobar la figura entera: milisegundos.
+const CHECK_UNITS: u64 = 200;
 
 /// Una de cada tantas colocaciones es compacta.
 const COMPACT_EVERY: usize = 8;
@@ -57,11 +66,19 @@ pub struct GridDesignOptions {
     pub seed: u64,
     /// Si el árbol es simétrico, se intenta primero que el patrón también lo sea.
     pub symmetric: bool,
+    /// No usar una rejilla menor que esta. Cero = la más pequeña que salga.
+    pub min_grid: i32,
 }
 
 impl Default for GridDesignOptions {
     fn default() -> Self {
-        GridDesignOptions { extra_grid: 20, conflicts: 4_000, seed: 1, symmetric: true }
+        GridDesignOptions {
+            extra_grid: 20,
+            conflicts: 4_000,
+            seed: 1,
+            symmetric: true,
+            min_grid: 0,
+        }
     }
 }
 
@@ -76,6 +93,21 @@ pub enum GridDesignError {
         "ninguna de las {tried} colocaciones probadas tiene un orden de capas; la última: {last}"
     )]
     NoLayers { tried: usize, last: LayerFailure },
+    #[error("el ancho del cuerpo debe ser finito y mayor que cero ({0})")]
+    InvalidWidth(f64),
+    #[error(
+        "un cuerpo ancho necesita una figura simétrica: los dos lados iguales, y en el centro solo el \
+         tronco"
+    )]
+    WideNotSymmetric,
+    #[error(
+        "un cuerpo ancho necesita una punta en cada extremo del tronco, como una cabeza y una cola; \
+         añade la que falte"
+    )]
+    WideWithoutEnds,
+    /// No se llegó a comprobar la figura entera, así que no se da.
+    #[error("no se pudo comprobar que la figura entera pliega")]
+    Unchecked,
     #[error("cancelado")]
     Cancelled,
     /// Un fallo NUESTRO, no del árbol: la construcción garantiza que no ocurre.
@@ -108,6 +140,11 @@ pub struct GridDesign {
     pub tree: GridTree,
     /// El eje en el que el patrón queda igual al reflejarlo, si lo hay.
     pub axis: Option<Axis>,
+    /// Ancho del cuerpo en unidades de rejilla, si se pidió. Ver [`wide`].
+    pub body_width: Option<i32>,
+    /// Las puntas del tronco que ha habido que alargar para eso, y cuántas unidades.
+    pub longer: Vec<(NodeId, i32)>,
+    /// El plegado y sus capas. Con el cuerpo ancho, solo de la mitad izquierda: la otra es igual.
     pub folding: Folding,
     pub layers: Layers,
 }
@@ -117,6 +154,8 @@ pub struct GridDesign {
 struct Plan {
     tree: GridTree,
     mirror: Option<Mirror>,
+    /// Con el cuerpo ancho, sus colocaciones: `tree` es el de la última.
+    wide: Option<WidePlan>,
     /// La rejilla más pequeña de cada estilo; se busca en el primer paso.
     smallest: Option<[i32; 2]>,
     tried: usize,
@@ -124,7 +163,7 @@ struct Plan {
 
 impl Plan {
     fn new(tree: GridTree, mirror: Option<Mirror>) -> Plan {
-        Plan { tree, mirror, smallest: None, tried: 0 }
+        Plan { tree, mirror, wide: None, smallest: None, tried: 0 }
     }
 
     fn place(
@@ -144,9 +183,12 @@ impl Plan {
 
 /// El diseño como trabajo REANUDABLE: cada [`GridDesigner::step`] prueba una colocación, de
 /// milisegundos a unas décimas de segundo. Lo usa quien no puede bloquear su hilo.
-#[derive(Debug, Clone)]
 pub struct GridDesigner {
     plan: Plan,
+    /// Lo que se han alargado las puntas del tronco para un cuerpo ancho.
+    longer: Vec<(NodeId, i32)>,
+    /// Con el cuerpo ancho: el patrón hecho, mientras se comprueba que la figura entera pliega.
+    checking: Option<Box<(GridDesign, FlatLayerJob)>>,
     symmetric: bool,
     paper: f64,
     options: GridDesignOptions,
@@ -172,6 +214,8 @@ impl GridDesigner {
                 Some(m) => Plan::new(tree.rooted_at(m.spine[0]), Some(m)),
                 None => Plan::new(tree, None),
             },
+            longer: Vec::new(),
+            checking: None,
             paper,
             options,
             tried: 0,
@@ -188,6 +232,31 @@ impl GridDesigner {
             self.symmetric = true;
         }
         self
+    }
+
+    /// Con el cuerpo de `width` de ancho, en las unidades de longitud de `tree`, que es el mismo árbol
+    /// con el que se creó, después de [`GridDesigner::with_twins`]. Se redondea a unidades de rejilla,
+    /// al menos una. Ver [`wide`].
+    pub fn with_body_width(
+        mut self,
+        tree: &Tree,
+        width: f64,
+    ) -> Result<GridDesigner, GridDesignError> {
+        if !width.is_finite() || width <= 0.0 {
+            return Err(GridDesignError::InvalidWidth(width));
+        }
+        let mirror = self.plan.mirror.take().ok_or(GridDesignError::WideNotSymmetric)?;
+        let roots =
+            wide::roots(&self.plan.tree, &mirror).ok_or(GridDesignError::WideWithoutEnds)?;
+        let cut = wide::cut(lengths::in_units(tree, width));
+        self.plan = Plan::new(self.plan.tree.clone(), Some(mirror));
+        self.plan.wide = Some(WidePlan::new(cut, roots));
+        Ok(self)
+    }
+
+    /// Ver [`GridDesignOptions::min_grid`].
+    pub fn set_min_grid(&mut self, grid: i32) {
+        self.options.min_grid = grid;
     }
 
     /// ¿Se ha pedido, y admite el árbol, un patrón simétrico?
@@ -208,19 +277,25 @@ impl GridDesigner {
         &mut self,
         keep_going: &mut dyn FnMut() -> bool,
     ) -> Result<Option<GridDesign>, GridDesignError> {
+        if let Some(work) = &mut self.checking {
+            if work.1.step(CHECK_UNITS) != JobStatus::Done {
+                return if keep_going() { Ok(None) } else { Err(GridDesignError::Cancelled) };
+            }
+            let Some(work) = self.checking.take() else { return Ok(None) };
+            let (design, job) = *work;
+            return match job.into_result() {
+                Some(Ok(FlatLayers::Solved(_))) => Ok(Some(design)),
+                _ => Err(GridDesignError::Unchecked),
+            };
+        }
         let seed = self.options.seed;
         let plan = &mut self.plan;
-        let [compact, border] = match plan.smallest {
-            Some(s) => s,
-            None => {
-                let mut find = |style| plan.place(style, 0, seed, keep_going).map(|(p, _)| p.grid);
-                *plan.smallest.insert([find(Style::Compact)?, find(Style::Border)?])
-            }
-        };
         let k = plan.tried;
         let round = round(plan.tree.leaves.len());
+        // Con el cuerpo ancho, donde no sale pronto no suele salir.
+        let round = if plan.wide.is_some() { round / WIDE_HASTE } else { round };
         if k >= (self.options.extra_grid + 1) * round {
-            if plan.mirror.is_none() {
+            if plan.mirror.is_none() || plan.wide.is_some() {
                 return Err(GridDesignError::NoLayers { tried: self.tried, last: self.last });
             }
             // Sin simetría siempre es mejor que nada.
@@ -228,16 +303,44 @@ impl GridDesigner {
             self.plan = Plan::new(plan.tree.clone().rooted_at(center), None);
             return Ok(None);
         }
-        // Por vueltas; en cada una se cede una unidad más de papel.
-        let (style, grid) = if k.is_multiple_of(COMPACT_EVERY) && compact <= border {
-            (Style::Compact, compact)
-        } else {
-            (Style::Border, border)
+        let cut = plan.wide.as_ref().map(|w| w.cut);
+        let nth = seed.wrapping_add(k as u64);
+        let (placement, axis) = match (&mut plan.wide, &plan.mirror) {
+            (Some(wide), Some(mirror)) => {
+                let at = (k, k / round);
+                let (root, placement) =
+                    wide.place(mirror, at, self.options.min_grid, nth, keep_going)?;
+                plan.tree.clone_from(&root.tree);
+                self.longer.clone_from(&root.longer);
+                (placement, Some(Axis::Middle))
+            }
+            _ => {
+                let [compact, border] = match plan.smallest {
+                    Some(s) => s,
+                    None => {
+                        let mut find =
+                            |style| plan.place(style, 0, seed, keep_going).map(|(p, _)| p.grid);
+                        *plan.smallest.insert([find(Style::Compact)?, find(Style::Border)?])
+                    }
+                };
+                // Por vueltas; en cada una se cede una unidad más de papel.
+                let (style, grid) = if k.is_multiple_of(COMPACT_EVERY) && compact <= border {
+                    (Style::Compact, compact)
+                } else {
+                    (Style::Border, border)
+                };
+                let grid = grid.max(self.options.min_grid) + (k / round) as i32;
+                plan.place(style, grid, nth, keep_going)?
+            }
         };
-        let grid = grid + (k / round) as i32;
-        let (placement, axis) = plan.place(style, grid, seed.wrapping_add(k as u64), keep_going)?;
-        let folding = Folding::new(&plan.tree, &placement).map_err(GridDesignError::Internal)?;
-        let twin = axis
+        let folding = match cut {
+            Some(cut) => Folding::half(&plan.tree, &placement, cut),
+            None => Folding::new(&plan.tree, &placement),
+        }
+        .map_err(GridDesignError::Internal)?;
+        // Con la mitad no hay reflejo que buscar: se hace al final.
+        let mirrored = axis.filter(|_| cut.is_none());
+        let twin = mirrored
             .map(|a| symmetry::twin_faces(&folding, a))
             .transpose()
             .map_err(GridDesignError::Internal)?;
@@ -259,18 +362,26 @@ impl GridDesigner {
         };
         let tree = &self.plan.tree;
         layers.check(tree, &folding).map_err(GridDesignError::Internal)?;
-        if let Some(axis) = axis {
+        if let Some(axis) = mirrored {
             symmetry::check(&folding, &layers, axis).map_err(GridDesignError::Internal)?;
         }
-        let pattern = pattern(&folding, &layers, self.paper)?;
+        let mut lines = folding.strokes(Some(&layers));
+        if let Some(cut) = cut {
+            lines = wide::widen(&lines, folding.side, cut).map_err(GridDesignError::Internal)?;
+        }
+        let pattern = pattern(folding.side, &lines, self.paper)?;
         let unit = self.paper / f64::from(placement.grid);
         let tips = tree
             .leaves
             .iter()
             .zip(&placement.tips)
-            .map(|(&n, &[x, y])| (n, Point2::new(f64::from(x), f64::from(y)) * unit))
+            .map(|(&n, &[x, y])| {
+                // Al recortar los lados, cada mitad se arrima al suyo.
+                let moved = f64::from((2 * x - placement.grid).signum() * cut.unwrap_or(0)) / 2.0;
+                (n, Point2::new(f64::from(x) + moved, f64::from(y)) * unit)
+            })
             .collect();
-        Ok(Some(GridDesign {
+        let design = GridDesign {
             pattern,
             grid: placement.grid,
             tips,
@@ -279,9 +390,18 @@ impl GridDesigner {
             conflicts: self.conflicts,
             tree: tree.clone(),
             axis,
+            body_width: cut.map(|c| c + 1),
+            longer: self.longer.clone(),
             folding,
             layers,
-        }))
+        };
+        if cut.is_none() {
+            return Ok(Some(design));
+        }
+        let job = FlatLayerJob::new(&design.pattern, LayerParams::default())
+            .map_err(|_| GridDesignError::Unchecked)?;
+        self.checking = Some(Box::new((design, job)));
+        Ok(None)
     }
 }
 
@@ -301,13 +421,9 @@ pub fn design_on_grid(
 }
 
 /// El patrón con sus montes y valles, comprobado.
-fn pattern(
-    folding: &Folding,
-    layers: &Layers,
-    paper: f64,
-) -> Result<CreasePattern, GridDesignError> {
+fn pattern(side: i32, lines: &[Segment], paper: f64) -> Result<CreasePattern, GridDesignError> {
     // Se planariza en enteros y se escala después: así ningún cruce se recalcula con ruido.
-    let mut cp = planarize(f64::from(folding.side), &folding.strokes(Some(layers)))?;
+    let mut cp = planarize(f64::from(side), lines)?;
     let diagnosis = diagnose_flat(&cp, &DiagnoseConfig::default());
     if diagnosis.verdict != FlatVerdict::Flat {
         return Err(GridDesignError::Internal(format!(
@@ -315,7 +431,7 @@ fn pattern(
             diagnosis.issues.first()
         )));
     }
-    let unit = paper / f64::from(folding.side);
+    let unit = paper / f64::from(side);
     for v in &mut cp.vertices {
         v.position *= unit;
     }

@@ -7,20 +7,25 @@ use editor_core::assign_plan::{assign_plan, Recalc};
 use editor_core::document::EditorDocument;
 use editor_core::generators::{self, GeneratorError, TreePatternJob};
 use editor_core::tree_parts::{sketch_from_parts, Part};
+use editor_core::tree_sketch::TreeSketch;
 use engine::border_fold::border_defects;
 use engine::flat_fold::local_flat_foldability_check;
 use engine::kawasaki::kawasaki_check;
 use engine::maekawa::maekawa_check;
 use engine::validate::ValidationConfig;
-use figure_protocol::{run_assign, AssignRequest, AssignVerdict, Culprit, CulpritGeom};
+use figure_protocol::{run_assign, AssignRequest, AssignVerdict, Culprit};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::edit::Pt;
 use crate::error::{ErrorCode, ToolError};
+use crate::problem::Explainer;
+pub use crate::problem::Problem;
+use crate::tree::{check_name, Bone, SkeletonSummary};
+use crate::view::{flap_views, FlapView};
 
 /// Fallos que se detallan; del resto se da el recuento.
-const MAX_DETAILS: usize = 20;
+pub(crate) const MAX_DETAILS: usize = 20;
 /// Topes de los generadores: el motor no los pone y un agente puede pedir un millón de celdas.
 const MAX_CELLS: usize = 32;
 
@@ -140,6 +145,84 @@ pub struct FigureRequest {
     pub paper_size: Option<f64>,
     /// Look for a left-right symmetric pattern when the figure allows it (default true).
     pub symmetric: Option<bool>,
+    /// Use a grid of at least this many units per side (maximum 64). A bigger grid than the one
+    /// found makes the figure smaller, leaves spare paper and is slower to fold. Default: the
+    /// smallest that works.
+    pub min_grid: Option<u32>,
+    /// How wide the trunk is, from head to tail, in the units of the lengths: a flat back with the legs
+    /// on its sides (a pangolin, a turtle, a beetle). It needs a left-right symmetric figure with one
+    /// part at each end of the trunk, like a head and a tail, and it costs paper. Default: narrow, or
+    /// what the drawn tree says.
+    pub body_width: Option<f64>,
+}
+
+/// A figure to draw as a stick figure only, for the user to review.
+#[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+pub struct SketchRequest {
+    /// The bones, each after the one it grows from.
+    pub parts: Vec<PartSpec>,
+    /// How wide the trunk is, from head to tail, in the units of the lengths: a flat back with the legs
+    /// on its sides (a pangolin, a turtle, a beetle). It needs a left-right symmetric figure with one
+    /// part at each end of the trunk, like a head and a tail, and it costs paper. Default: narrow.
+    pub body_width: Option<f64>,
+}
+
+fn sketch(parts: &[PartSpec]) -> Result<TreeSketch, ToolError> {
+    parts.iter().try_for_each(|p| check_name(&p.name))?;
+    let parts: Vec<Part> = parts
+        .iter()
+        .map(|p| Part {
+            name: p.name.clone(),
+            from: p.from.clone(),
+            length: p.length,
+            pair: p.pair,
+        })
+        .take(MAX_TREE_NODES + 1)
+        .collect();
+    let sketch = sketch_from_parts(&parts).map_err(ToolError::invalid)?;
+    small_enough(&sketch)?;
+    Ok(sketch)
+}
+
+pub(crate) fn set_width(sketch: &mut TreeSketch, width: Option<f64>) -> Result<(), ToolError> {
+    if sketch.set_body_width(width) {
+        return Ok(());
+    }
+    let (low, high) = (TreeSketch::BODY_WIDTHS.start(), TreeSketch::BODY_WIDTHS.end());
+    Err(ToolError::invalid(format!("body_width va de {low} a {high}")))
+}
+
+fn small_enough(sketch: &TreeSketch) -> Result<(), ToolError> {
+    if sketch.nodes().len() > MAX_TREE_NODES {
+        return Err(ToolError::invalid(format!("una figura admite hasta {MAX_TREE_NODES} nodos")));
+    }
+    Ok(())
+}
+
+fn tips(sketch: &TreeSketch) -> usize {
+    (0..sketch.nodes().len()).filter(|&i| sketch.degree(i) == 1).count()
+}
+
+/// Solo el árbol de la figura, para que el usuario lo revise. Los pliegues no se tocan.
+pub fn sketch_figure(
+    doc: &EditorDocument,
+    req: &SketchRequest,
+) -> Result<(EditorDocument, SkeletonSummary), ToolError> {
+    let mut sketch = sketch(&req.parts)?;
+    set_width(&mut sketch, req.body_width)?;
+    let bones = req.parts.iter().map(|p| Bone { name: p.name.clone(), length: p.length }).collect();
+    let summary = SkeletonSummary { tips: tips(&sketch), bones };
+    let mut next = doc.clone();
+    next.set_tree(sketch);
+    Ok((next, summary))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Longer {
+    pub part: String,
+    pub units: u32,
 }
 
 /// Cómo salió el diseño, para que el agente se lo cuente al usuario y sepa qué ajustar.
@@ -153,10 +236,19 @@ pub struct DesignSummary {
     pub symmetric: Option<bool>,
     /// Lo que más se aparta un hueso de lo pedido, en tanto por ciento.
     pub length_error_percent: f64,
+    /// Con el cuerpo ancho: las puntas del tronco que salen más largas de lo pedido, porque las patas
+    /// lo eran más que ellas, y cuántas unidades de rejilla. Se meten hacia dentro al plegar.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub made_longer: Vec<Longer>,
+    /// Dónde quedó cada punta en el papel.
+    pub flaps: Vec<FlapView>,
 }
 
 /// Tope de nodos. El plazo corta los cálculos largos; esto, los disparates.
 pub(crate) const MAX_TREE_NODES: usize = 64;
+
+/// Más unidades que estas y el patrón no lo pliega nadie.
+const MAX_MIN_GRID: u32 = 64;
 
 /// De la figura al patrón, por el mismo camino que «Generar patrón 2D». El árbol queda en el
 /// documento: el usuario lo ve y lo retoca en la pestaña Árbol.
@@ -165,20 +257,8 @@ pub fn design_from_tree(
     req: &FigureRequest,
     mut keep_going: impl FnMut() -> bool,
 ) -> Result<(EditorDocument, DesignSummary), ToolError> {
-    let sketch = match &req.parts {
-        Some(parts) => {
-            let parts: Vec<Part> = parts
-                .iter()
-                .map(|p| Part {
-                    name: p.name.clone(),
-                    from: p.from.clone(),
-                    length: p.length,
-                    pair: p.pair,
-                })
-                .take(MAX_TREE_NODES + 1)
-                .collect();
-            sketch_from_parts(&parts).map_err(ToolError::invalid)?
-        }
+    let mut sketch = match &req.parts {
+        Some(parts) => sketch(parts)?,
         None if doc.tree().is_empty() => {
             return Err(ToolError::invalid(
                 "no hay ningún árbol dibujado: describe la figura en parts",
@@ -186,13 +266,19 @@ pub fn design_from_tree(
         }
         None => doc.tree().clone(),
     };
-    if sketch.nodes().len() > MAX_TREE_NODES {
-        return Err(ToolError::invalid(format!("una figura admite hasta {MAX_TREE_NODES} nodos")));
+    if req.body_width.is_some() {
+        set_width(&mut sketch, req.body_width)?;
     }
+    small_enough(&sketch)?;
     let paper = req.paper_size.unwrap_or_else(|| doc.paper_size());
     // Un árbol a medias o un papel imposible: cosa de los argumentos, no de la geometría.
+    let min_grid = req.min_grid.unwrap_or(0);
+    if min_grid > MAX_MIN_GRID {
+        return Err(ToolError::invalid(format!("min_grid admite hasta {MAX_MIN_GRID}")));
+    }
     let mut job = TreePatternJob::new(&sketch, paper, req.symmetric.unwrap_or(true))
-        .map_err(|e| ToolError::invalid(e.to_string()))?;
+        .map_err(|e| ToolError::invalid(e.to_string()))?
+        .with_min_grid(min_grid);
     let outcome = loop {
         if !keep_going() {
             return Err(ToolError::new(ErrorCode::Timeout, "cálculo cancelado; no se cambió nada"));
@@ -208,24 +294,16 @@ pub fn design_from_tree(
         other => other.map_err(generator_error)?,
     };
     let summary = DesignSummary {
-        tips: (0..sketch.nodes().len()).filter(|&i| sketch.degree(i) == 1).count(),
+        tips: tips(&sketch),
         grid: made.grid,
         symmetric: made.symmetric,
         length_error_percent: (1000.0 * made.length_error).round() / 10.0,
+        made_longer: made.longer.into_iter().map(|(part, units)| Longer { part, units }).collect(),
+        flaps: flap_views(&made.document),
     };
     let mut next = made.document;
     next.set_tree(sketch);
     Ok((next, summary))
-}
-
-/// Un problema del patrón, con su sitio en el papel cuando lo tiene.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Problem {
-    pub rule: &'static str,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub at: Option<Pt>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub detail: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -247,6 +325,45 @@ pub struct ValidationSummary {
 /// Las comprobaciones LOCALES, las mismas que el editor pinta en vivo. No incluye el solver
 /// rígido: con un patrón de 886 pliegues tarda más de un minuto.
 pub fn validate(doc: &EditorDocument) -> ValidationSummary {
+    let mut out = check(doc);
+    out.problems.truncate(MAX_DETAILS);
+    out
+}
+
+/// Lo que pasaría con un cambio que NO se ha aplicado.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Trial {
+    /// El patrón con el cambio. Sin `problems`: los nuevos van aparte y los demás ya estaban.
+    pub validation: ValidationSummary,
+    /// Los que el cambio provoca. Como mucho 20.
+    pub new_problems: Vec<Problem>,
+    /// Cuántos provoca, y cuántos de los que había arregla.
+    pub new_count: usize,
+    pub fixed_count: usize,
+}
+
+/// Compara el documento con el que quedaría.
+pub fn compare(before: &EditorDocument, after: &EditorDocument) -> Trial {
+    let (old, mut new) = (check(before), check(after));
+    let (width, height) = before.paper_extent();
+    let near = 1e-6 * width.max(height);
+    let same = |a: &Problem, b: &Problem| {
+        a.rule == b.rule
+            && match (a.at, b.at) {
+                (Some(p), Some(q)) => (p.x - q.x).hypot(p.y - q.y) <= near,
+                (p, q) => p.is_none() && q.is_none(),
+            }
+    };
+    let missing = |from: &[Problem], p: &Problem| !from.iter().any(|q| same(p, q));
+    let fixed_count = old.problems.iter().filter(|p| missing(&new.problems, p)).count();
+    let mut new_problems = std::mem::take(&mut new.problems);
+    new_problems.retain(|p| missing(&old.problems, p));
+    let new_count = new_problems.len();
+    new_problems.truncate(MAX_DETAILS);
+    Trial { validation: new, new_problems, new_count, fixed_count }
+}
+
+pub(crate) fn check(doc: &EditorDocument) -> ValidationSummary {
     let mut out = ValidationSummary {
         closes: false,
         locally_flat_foldable: false,
@@ -260,17 +377,14 @@ pub fn validate(doc: &EditorDocument) -> ValidationSummary {
     let cp = match doc.to_crease_pattern() {
         Ok(cp) => cp,
         Err(e) => {
-            out.problems.push(Problem { rule: "planar", at: None, detail: Some(e.to_string()) });
+            out.problems.push(Problem::new("planar", None, Some(e.to_string())));
             return out;
         }
     };
     let tolerance = ValidationConfig::default().kawasaki_tolerance;
-    let at = |v: usize| {
-        let p = cp.vertices[v].position;
-        Some(Pt { x: p.x, y: p.y })
-    };
+    let explain = Explainer::new(doc, &cp);
     let ids = |r: Vec<usize>, rule: &'static str, problems: &mut Vec<Problem>| {
-        problems.extend(r.iter().map(|&v| Problem { rule, at: at(v), detail: None }));
+        problems.extend(r.iter().map(|&v| explain.vertex(rule, v)));
         r.len()
     };
     let kawasaki = kawasaki_check(&cp, tolerance).err().unwrap_or_default();
@@ -287,21 +401,17 @@ pub fn validate(doc: &EditorDocument) -> ValidationSummary {
     let known: Vec<usize> =
         kawasaki.iter().map(|v| v.vertex).chain(maekawa.iter().map(|v| v.vertex)).collect();
     out.local_failures = local.len();
-    ids(
-        local.iter().map(|v| v.vertex).filter(|v| !known.contains(v)).collect(),
-        "local_flat_foldability",
-        &mut out.problems,
-    );
+    out.problems
+        .extend(local.iter().filter(|v| !known.contains(&v.vertex)).map(|v| explain.local(v)));
     let places = border
         .strips
         .iter()
         .map(|s| s.positions[0])
         .chain(border.fans.iter().map(|f| f.position))
-        .map(|(x, y)| Problem { rule: "border", at: Some(Pt { x, y }), detail: None });
+        .map(|(x, y)| Problem::new("border", Some(Pt { x, y }), None));
     out.problems.extend(places);
     out.border_failures = border.strips.len() + border.fans.len();
     out.locally_flat_foldable = out.local_failures == 0 && out.border_failures == 0;
-    out.problems.truncate(MAX_DETAILS);
     out
 }
 
@@ -323,12 +433,17 @@ fn is_zero(n: &usize) -> bool {
 
 /// Calcula montes y valles de TODOS los pliegues editables, por el mismo camino que el botón
 /// «Calcular montes y valles» desde cero. `keep_going` se consulta a menudo: `false` = abandonar.
+///
+/// `ignore_imported`: también los que el archivo traía decididos, como «Recalcular ignorando la
+/// asignación del archivo».
 pub fn assign_folds(
     doc: &EditorDocument,
+    ignore_imported: bool,
     keep_going: impl FnMut() -> bool,
 ) -> Result<(EditorDocument, AssignSummary), ToolError> {
-    let plan = assign_plan(doc, Recalc::Normal)
-        .map_err(|e| ToolError::new(ErrorCode::Unsolvable, e.to_string()))?;
+    let mode = if ignore_imported { Recalc::IgnoreFileAssignment } else { Recalc::Normal };
+    let plan =
+        assign_plan(doc, mode).map_err(|e| ToolError::new(ErrorCode::Unsolvable, e.to_string()))?;
     let editable = |id| doc.element(id).is_some_and(|e| doc.element_editable(e));
     let free = crease_elements(doc, &plan.cp)
         .into_iter()
@@ -342,8 +457,10 @@ pub fn assign_folds(
         ToolError::new(ErrorCode::Timeout, "el cálculo no terminó a tiempo; no se cambió nada")
     })?;
     let unsolvable = |why: &str, culprits: &[Culprit]| {
-        let places: Vec<String> = culprits.iter().take(MAX_DETAILS).map(culprit_text).collect();
-        ToolError::new(ErrorCode::Unsolvable, format!("{why} {}", places.join("; ")))
+        let explain = Explainer::new(doc, &plan.cp);
+        let problems = culprits.iter().take(MAX_DETAILS).map(|c| explain.culprit(c)).collect();
+        let message = format!("{why} ({} en problems)", culprits.len());
+        ToolError { problems, ..ToolError::new(ErrorCode::Unsolvable, message) }
     };
     match report.verdict {
         AssignVerdict::Assigned(a) => {
@@ -362,25 +479,18 @@ pub fn assign_folds(
             Err(ToolError::new(ErrorCode::Unsolvable, "no hay pliegues que asignar"))
         }
         AssignVerdict::NotFlat { culprits } => {
-            Err(unsolvable("el dibujo no pliega plano con ninguna asignación:", &culprits))
+            Err(unsolvable("el dibujo no pliega plano con ninguna asignación", &culprits))
         }
         AssignVerdict::Unsatisfiable { culprits } => {
-            Err(unsolvable("las capas no se pueden apilar:", &culprits))
+            Err(unsolvable("las capas no se pueden apilar", &culprits))
         }
         AssignVerdict::LocallyUnsat { culprits } => {
-            Err(unsolvable("los vértices no se ponen de acuerdo:", &culprits))
+            Err(unsolvable("los vértices no se ponen de acuerdo", &culprits))
         }
         AssignVerdict::TooExpensive { .. } => Err(ToolError::new(
             ErrorCode::Unsolvable,
             "se agotó el tope de trabajo antes de decidir (no significa que no tenga solución)",
         )),
         AssignVerdict::Failed { message } => Err(ToolError::new(ErrorCode::Internal, message)),
-    }
-}
-
-fn culprit_text(c: &Culprit) -> String {
-    match c.geom {
-        CulpritGeom::Point([x, y]) => format!("{} en ({x:.4}, {y:.4})", c.text),
-        _ => c.text.clone(),
     }
 }

@@ -2556,6 +2556,7 @@ pub fn editor_visibility(
     mode: Res<EditorModeRes>,
     figure: Res<crate::final_figure::FinalFigureRes>,
     appearance: Res<crate::appearance::RenderAppearance>,
+    built: Res<Built3dRes>,
     mut papers: Query<&mut Visibility, With<PaperSurface>>,
     mut sides: Query<
         &mut Visibility,
@@ -2565,7 +2566,8 @@ pub fn editor_visibility(
     // Con la figura final a la vista, el plegado animado se esconde (la figura es otra vista del
     // mismo papel; las dos juntas se mezclarían). El papel natural y los dos lados del modo de
     // apariencia son excluyentes: ver `appearance_render`.
-    let shown = !(mode.0 || figure.displayed);
+    // Y sin un papel pedido por el usuario no se enseña nada: sería el ejemplo del arranque.
+    let shown = !(mode.0 || figure.displayed) && (figure.drives || built.has_paper());
     let (natural, own) =
         crate::appearance_render::side_visibility(shown, appearance.effective_mode(figure.layers));
     for mut visibility in &mut papers {

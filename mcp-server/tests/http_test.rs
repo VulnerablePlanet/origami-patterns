@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 use agent_tools::{ErrorCode, ToolError};
 use editor_core::document::EditorDocument;
 use mcp_server::{
-    BuildState, Config, Job, McpServer, Request, Session, Snapshot, StartError, View,
+    BuildState, Config, FoldReport, FoldState, Job, McpServer, Request, Session, Snapshot,
+    StartError, View,
 };
 use serde_json::{json, Value};
 
@@ -19,6 +20,10 @@ struct Window {
     history: Vec<EditorDocument>,
     at: usize,
     commits: usize,
+    /// Lo que la ventana dice del 3D; al pedirlo, cada lectura avanza un paso de `folding`.
+    simulation: BuildState,
+    fold: Option<FoldReport>,
+    folding: Vec<(BuildState, Option<FoldReport>)>,
 }
 
 impl Window {
@@ -34,7 +39,11 @@ impl Window {
             Err(ToolError::conflict("otra"))
         };
         match request {
-            Request::Read | Request::Simulate { .. } => {}
+            Request::Read | Request::Simulate { .. } => {
+                if !self.folding.is_empty() {
+                    (self.simulation, self.fold) = self.folding.remove(0);
+                }
+            }
             Request::Commit(c) => {
                 same(self, &c.base)?;
                 self.history.truncate(self.at + 1);
@@ -59,8 +68,10 @@ impl Window {
                 can_undo: self.at > 0,
                 can_redo: self.at + 1 < self.history.len(),
                 view: View::Flat,
-                simulation: BuildState::Idle,
+                simulation: self.simulation.clone(),
                 tree_picture: None,
+                fold: self.fold.clone(),
+                selected: Vec::new(),
             },
         })
     }
@@ -90,7 +101,14 @@ impl Rig {
         })
         .unwrap();
         let doc = EditorDocument::new(2.0, 8).unwrap();
-        let window = Arc::new(Mutex::new(Window { history: vec![doc], at: 0, commits: 0 }));
+        let window = Arc::new(Mutex::new(Window {
+            history: vec![doc],
+            at: 0,
+            commits: 0,
+            simulation: BuildState::Idle,
+            fold: None,
+            folding: Vec::new(),
+        }));
         let (frozen, stop) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
         let served = Arc::new(AtomicUsize::new(0));
         let thread = {
@@ -207,15 +225,21 @@ fn el_agente_descubre_las_herramientas() {
     let mut names: Vec<_> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     names.sort_unstable();
     let expected = [
+        "accept_fixes",
         "assign_folds",
         "design_from_tree",
         "draw_tree",
         "edit_document",
+        "edit_tree",
+        "fold_figure",
         "generate_pattern",
         "get_document",
         "history",
         "simulate_3d",
+        "sketch_figure",
+        "suggest_fixes",
         "validate",
+        "view_picture",
     ];
     assert_eq!(names, expected);
     for t in tools {
@@ -279,6 +303,79 @@ fn un_agente_disena_una_figura_con_palabras() {
     assert_eq!(tree(&rig)["tips"], 4);
     let err = rig.call("design_from_tree", json!({"figure": {"parts": []}})).unwrap_err();
     assert_eq!((&err["code"], &err["retryable"]), (&json!("invalid_input"), &json!(false)));
+}
+
+/// GARANTIZA que el ejemplo que se le enseña al modelo es de verdad un buen árbol: el tronco
+/// separa las patas de delante de las de detrás, y sale simétrico y con las medidas exactas.
+#[test]
+fn el_ejemplo_de_las_instrucciones_se_puede_disenar() {
+    let example = mcp_server::INSTRUCTIONS
+        .lines()
+        .find_map(|l| l.strip_prefix("Example, a pangolin: "))
+        .expect("falta el ejemplo");
+    let parts: Value = serde_json::from_str(example).unwrap();
+    let rig = Rig::new();
+    let made = rig.call("design_from_tree", json!({"figure": {"parts": parts}})).unwrap();
+    let design = &made["design"];
+    assert_eq!((&design["tips"], &design["symmetric"]), (&json!(6), &json!(true)));
+    assert_eq!(design["length_error_percent"], 0.0);
+    let legs = |name: &str| {
+        let part = parts.as_array().unwrap().iter().find(|p| p["name"] == name).unwrap();
+        part["from"].clone()
+    };
+    assert_ne!(legs("front leg"), legs("hind leg"));
+}
+
+/// GARANTIZA el ENSAYO: se ven los fallos que tendría un cambio, y cuáles son nuevos, sin tocar
+/// el documento ni el historial.
+#[test]
+fn un_cambio_se_ensaya_sin_aplicarlo() {
+    let rig = Rig::new();
+    let before = rig.call("edit_document", json!({"operations": [fold(1.0)]})).unwrap();
+    let cross = json!([{
+        "op": "add_line", "from": {"x": 0, "y": 1}, "to": {"x": 2, "y": 1}, "kind": "mountain"
+    }]);
+    let tried = rig.call("edit_document", json!({"operations": cross, "dry_run": true})).unwrap();
+    assert_eq!(tried["applied"], false);
+    assert_eq!(tried["validation"]["locally_flat_foldable"], false);
+    assert_eq!(tried["new_problems"][0]["at"], json!({"x": 1.0, "y": 1.0}));
+    assert_eq!(tried["revision"], before["revision"], "sigue siendo la de antes");
+    assert_eq!(rig.window.lock().unwrap().commits, 1);
+
+    let bad = json!({"operations": [{"op": "delete", "ids": [999]}], "dry_run": true});
+    assert_eq!(rig.call("edit_document", bad).unwrap_err()["code"], "not_found");
+    let applied = rig.call("edit_document", json!({"operations": cross})).unwrap();
+    assert_ne!(applied["revision"], before["revision"]);
+    assert_eq!(rig.window.lock().unwrap().commits, 2);
+}
+
+/// GARANTIZA que una figura descrita con palabras se puede REVISAR antes de calcular nada: solo
+/// cambia el árbol, el patrón sale de lo que el usuario deje, y no se pisa lo que él corrigió.
+#[test]
+fn el_arbol_se_revisa_antes_de_hacer_el_patron() {
+    let rig = Rig::new();
+    rig.call("edit_document", json!({"operations": [fold(1.0)]})).unwrap();
+    let figure = json!({"figure": {"parts": [
+        {"name": "head", "length": 3},
+        {"name": "wings", "length": 4, "pair": true}
+    ]}});
+    let drawn = rig.call("sketch_figure", figure.clone()).unwrap();
+    assert_eq!(drawn["skeleton"]["tips"], 3);
+    assert_eq!(drawn["skeleton"]["bones"][1], json!({"name": "wings", "length": 4.0}));
+    let read = rig.call("get_document", json!({})).unwrap();
+    assert_eq!(read["elements"].as_array().unwrap().len(), 1, "los pliegues no se tocan");
+    assert_eq!(read["tree"]["tips"], 3);
+
+    // El usuario lo cambia; el modelo, que aún cree que está como lo dejó, se entera.
+    let users = json!({"figure": {"parts": [{"name": "arm", "length": 2, "pair": true}]}});
+    rig.call("sketch_figure", users).unwrap();
+    let mut late = figure;
+    late["expected_revision"] = drawn["revision"].clone();
+    assert_eq!(rig.call("sketch_figure", late).unwrap_err()["code"], "conflict");
+    assert_eq!(rig.call("design_from_tree", json!({})).unwrap()["design"]["tips"], 2);
+
+    let err = rig.call("sketch_figure", json!({"figure": {"parts": []}})).unwrap_err();
+    assert_eq!(err["code"], "invalid_input");
 }
 
 /// GARANTIZA que un agente puede dejar solo el esqueleto, para que el usuario lo corrija, y que el
@@ -415,4 +512,82 @@ fn el_servidor_no_anade_retraso_apreciable() {
     });
     println!("899 trazos: lectura {read:?}, edición {edit:?}");
     assert!(read < Duration::from_millis(500) && edit < Duration::from_millis(500));
+}
+
+/// GARANTIZA que simular espera al PLEGADO, no solo a que el modelo se construya, y que un patrón
+/// rechazado contesta sin esperar a un plegado que no va a haber.
+#[test]
+fn simular_espera_al_resultado_del_plegado() {
+    let rig = Rig::new();
+    let fold = |state| Some(FoldReport { state, ..Default::default() });
+    let steps = vec![
+        (BuildState::Idle, None),
+        (BuildState::Computing, None),
+        (BuildState::Built, None),
+        (BuildState::Built, fold(FoldState::Computing)),
+        (BuildState::Built, fold(FoldState::Partial)),
+    ];
+    rig.window.lock().unwrap().folding = steps;
+    let done = rig.call("simulate_3d", json!({})).unwrap();
+    assert_eq!(done["session"]["fold"]["state"], "partial", "{done}");
+
+    let rejected = BuildState::Rejected("no cierra".into());
+    rig.window.lock().unwrap().folding = vec![(BuildState::Idle, None), (rejected, None)];
+    let before = Instant::now();
+    let done = rig.call("simulate_3d", json!({})).unwrap();
+    assert_eq!(done["session"]["simulation"]["state"], "rejected", "{done}");
+    assert!(before.elapsed() < Duration::from_secs(2));
+}
+
+/// GARANTIZA que retocar el árbol es un solo paso de deshacer y devuelve cómo quedó.
+#[test]
+fn el_arbol_se_retoca_y_se_devuelve() {
+    let rig = Rig::new();
+    let parts = json!([{"name": "head", "length": 2}, {"name": "leg", "length": 2, "pair": true}]);
+    rig.call("sketch_figure", json!({"figure": {"parts": parts}})).unwrap();
+    let ops = json!([{"op": "set_length", "part": "leg", "length": 4}]);
+    let done = rig.call("edit_tree", json!({"changes": {"operations": ops}})).unwrap();
+    let legs = done["tree"]["bones"].as_array().unwrap().iter();
+    assert_eq!(legs.filter(|b| b["length"] == 4.0).count(), 2, "{done}");
+    assert_eq!(rig.window.lock().unwrap().commits, 2);
+}
+
+/// GARANTIZA que por la red la imagen viaja como dice MCP: un bloque propio detrás del texto.
+#[test]
+fn el_dibujo_viaja_como_imagen() {
+    let rig = Rig::new();
+    let res = rpc(&rig.url(), "tools/call", json!({"name": "view_picture", "arguments": {}}));
+    let content = &res["result"]["content"];
+    assert_eq!((&content[0]["type"], &content[1]["type"]), (&json!("text"), &json!("image")));
+    assert_eq!(content[1]["mimeType"], "image/png");
+    assert!(content[1]["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+}
+
+/// GARANTIZA que los arreglos se aceptan sobre lo mismo que se miró, y que con el patrón ya
+/// cambiado se rechazan en vez de aplicar los números a otra cosa.
+#[test]
+fn los_arreglos_exigen_la_revision_que_se_miro() {
+    let rig = Rig::new();
+    // Una cruz de valles a la que le falta un brazo, en una rejilla de cuatro.
+    let line = |a: [f64; 2], b: [f64; 2]| json!({"op": "add_line", "from": {"x": a[0], "y": a[1]}, "to": {"x": b[0], "y": b[1]}, "kind": "valley"});
+    let ops = json!([
+        line([0.0, 0.5], [2.0, 0.5]),
+        line([0.0, 1.0], [2.0, 1.0]),
+        line([0.0, 1.5], [2.0, 1.5]),
+        line([0.5, 0.0], [0.5, 2.0]),
+        line([1.5, 0.0], [1.5, 2.0]),
+        line([1.0, 0.0], [1.0, 0.5]),
+        line([1.0, 1.0], [1.0, 2.0]),
+    ]);
+    rig.call("edit_document", json!({ "operations": ops })).unwrap();
+    let found = rig.call("suggest_fixes", json!({})).unwrap();
+    let args = json!({ "numbers": [1], "expected_revision": found["revision"] });
+    assert_eq!(found["fixes"].as_array().map(Vec::len), Some(1), "{found}");
+    rig.call("edit_document", json!({ "operations": [fold(0.25)] })).unwrap();
+    assert_eq!(rig.call("accept_fixes", args.clone()).unwrap_err()["code"], "conflict");
+    let now = rig.call("get_document", json!({ "elements": false })).unwrap();
+    let undo = json!({ "action": "undo", "expected_revision": now["revision"] });
+    rig.call("history", undo).unwrap();
+    let done = rig.call("accept_fixes", args).unwrap();
+    assert_eq!(done["accepted"]["added"].as_array().map(Vec::len), Some(1), "{done}");
 }

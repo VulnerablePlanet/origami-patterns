@@ -641,7 +641,7 @@ impl Plugin for ClientPlugin {
                         // pausa la animación, el manual manda este mismo frame.
                         fold_scroll,
                         animate_fold,
-                        interaction_input,
+                        interaction_input.run_if(crate::build_task::has_paper),
                         // La vista y las GUÍAS van antes que las herramientas:
                         // el gesto de guía reclama el LMB (6.4).
                         // Solo en la pestaña del patrón: en la del árbol el ratón
@@ -682,10 +682,10 @@ impl Plugin for ClientPlugin {
                         editor_ui::editor_fold_physics.run_if(crate::tree_view::in_pattern_stage),
                         editor_ui::edit_current_pattern.run_if(crate::read_only::editor_writable),
                         // Arranca/detiene la simulación física del modelo 3D (8.7).
-                        physics_mode_toggle,
+                        physics_mode_toggle.run_if(crate::build_task::has_paper),
                         camera_input,
                         sync_camera_transform,
-                        update_picking,
+                        update_picking.run_if(crate::build_task::has_paper),
                     )
                         .chain(),
                     (
@@ -724,7 +724,7 @@ impl Plugin for ClientPlugin {
                             .chain(),
                         editor_ui::editor_visibility,
                         editor_ui::editor_paper_surface,
-                        draw_overlay,
+                        draw_overlay.run_if(crate::build_task::has_paper),
                         // La validación en vivo (4.2) se recalcula DESPUÉS de
                         // toda mutación del sketch del frame (dibujo, borrado,
                         // undo/redo — grupos anteriores) y ANTES de pintarla.

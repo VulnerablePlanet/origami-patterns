@@ -38,6 +38,12 @@ pub enum ToolState {
 pub struct ChatView {
     /// Por cuenta ([`Provider::account`]). La que falta aún no se ha leído del almacén.
     keys: HashMap<String, KeyState>,
+    /// El correo con el que se ha entrado, por cuenta.
+    people: HashMap<String, String>,
+    /// La página para entrar, mientras se espera al navegador, y si ya se ha abierto.
+    pub(super) page: Option<(String, bool)>,
+    /// Acaba de entrar por primera vez: hay que contarle qué se gasta.
+    pub(super) welcome: bool,
     /// El chat no puede funcionar, y por qué.
     pub(super) broken: Option<String>,
     entries: Vec<Entry>,
@@ -70,6 +76,10 @@ pub struct ChatView {
 impl ChatView {
     pub fn key(&self, provider: &Provider) -> Option<&KeyState> {
         self.keys.get(&provider.account())
+    }
+
+    pub fn email(&self, provider: &Provider) -> Option<&str> {
+        self.people.get(&provider.account()).map(String::as_str)
     }
 
     pub fn has_key(&self, provider: &Provider) -> bool {
@@ -112,6 +122,35 @@ impl ChatView {
     /// ¿Se puede repetir lo último?
     pub fn can_retry(&self) -> bool {
         !self.busy && matches!(self.entries.last(), Some(Entry::Problem { retry: true, .. }))
+    }
+
+    /// ¿Hay un árbol dibujado esperando a que el usuario lo dé por bueno?
+    pub fn tree_waits(&self) -> bool {
+        let last = self.entries.iter().rev().find_map(|e| match e {
+            Entry::Tool { name, state: ToolState::Done } => match name.as_str() {
+                "sketch_figure" | "draw_tree" | "edit_tree" => Some(true),
+                "design_from_tree" | "generate_pattern" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        });
+        let failed = matches!(self.entries.last(), Some(Entry::Problem { .. }));
+        !self.busy && !failed && last == Some(true)
+    }
+
+    /// ¿Hay un patrón nuevo o retocado que el usuario no ha pedido aún plegar en 3D?
+    pub fn pattern_waits(&self) -> bool {
+        let last = self.entries.iter().rev().find_map(|e| match e {
+            Entry::Tool { name, state: ToolState::Done } => match name.as_str() {
+                "design_from_tree" | "generate_pattern" | "fold_figure" | "edit_document"
+                | "assign_folds" | "accept_fixes" => Some(true),
+                "simulate_3d" | "sketch_figure" | "draw_tree" | "edit_tree" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        });
+        let failed = matches!(self.entries.last(), Some(Entry::Problem { .. }));
+        !self.busy && !failed && last == Some(true)
     }
 
     /// Los comandos que casan con lo escrito. Vacío = no hay menú.
@@ -162,7 +201,16 @@ impl ChatView {
         match event {
             Event::Key { account, state } => {
                 self.focus |= matches!(state, KeyState::Ready { .. });
+                self.page = None;
                 self.keys.insert(account, state);
+            }
+            Event::SignInPage { url, .. } => self.page = Some((url, false)),
+            Event::Signed { account, email, first } => {
+                self.welcome |= first;
+                match email {
+                    Some(email) => self.people.insert(account, email),
+                    None => self.people.remove(&account),
+                };
             }
             // Es del formulario de los ajustes.
             Event::Models { .. } => {}
@@ -240,12 +288,18 @@ impl ChatView {
 pub fn tool_label(name: &str) -> &str {
     match name {
         "get_document" => "Leer el patrón",
+        "view_picture" => "Mirar el dibujo",
         "edit_document" => "Editar las líneas",
         "generate_pattern" => "Generar un patrón",
         "design_from_tree" => "Diseñar la figura",
+        "sketch_figure" => "Dibujar el árbol",
         "draw_tree" => "Dibujar el esqueleto",
+        "edit_tree" => "Retocar el árbol",
         "assign_folds" => "Calcular montes y valles",
+        "fold_figure" => "Doblar la figura",
         "validate" => "Comprobar los pliegues",
+        "suggest_fixes" => "Buscar qué falta",
+        "accept_fixes" => "Arreglar el patrón",
         "history" => "Deshacer o rehacer",
         "simulate_3d" => "Plegar en 3D",
         other => other,

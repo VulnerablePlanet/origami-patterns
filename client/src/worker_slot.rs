@@ -82,12 +82,19 @@ pub fn is_unavailable(message: &str) -> bool {
     message.starts_with(WORKER_UNAVAILABLE)
 }
 
+/// La carpeta de la página, sin barra final: junto a ella está el worker. No basta el dominio,
+/// porque la web puede vivir en una subcarpeta (GitHub Pages: `/origami-patterns/`).
+pub fn page_folder(href: &str) -> &str {
+    let page = href.split(['?', '#']).next().unwrap_or(href);
+    page.rsplit_once('/').map_or(page, |(folder, _)| folder)
+}
+
 /// El script del `Blob` que carga el worker. `version` es distinta en cada carga de la página e
 /// igual dentro de ella.
-pub fn worker_source(origin: &str, version: f64) -> String {
+pub fn worker_source(folder: &str, version: f64) -> String {
     format!(
-        "importScripts(\"{origin}/figure-worker.js?v={version}\");\
-         wasm_bindgen(\"{origin}/figure-worker_bg.wasm?v={version}\");"
+        "importScripts(\"{folder}/figure-worker.js?v={version}\");\
+         wasm_bindgen(\"{folder}/figure-worker_bg.wasm?v={version}\");"
     )
 }
 
@@ -99,7 +106,7 @@ mod web {
     use std::cell::RefCell;
     use std::sync::mpsc::Sender;
 
-    use super::{unavailable, worker_source, Slot, Slots};
+    use super::{page_folder, unavailable, worker_source, Slot, Slots};
     use figure_protocol::{decode, WorkerMsg, PROTOCOL};
     use wasm_bindgen::prelude::*;
     use wasm_bindgen::JsCast;
@@ -140,10 +147,9 @@ mod web {
     /// Crea el worker de `slot` con el cargador en `Blob`.
     fn spawn(slot: Slot, sender: Sender<WorkerMsg>) -> Result<WorkerHandle, String> {
         let describe = |e: JsValue| format!("{e:?}");
-        let origin =
-            web_sys::window().ok_or("sin ventana")?.location().origin().map_err(describe)?;
+        let href = web_sys::window().ok_or("sin ventana")?.location().href().map_err(describe)?;
         let version = SESSION_VERSION.with(|v| *v);
-        let source = worker_source(&origin, version);
+        let source = worker_source(page_folder(&href), version);
         let options = BlobPropertyBag::new();
         options.set_type("text/javascript");
         let parts = js_sys::Array::of1(&JsValue::from_str(&source));
@@ -280,6 +286,19 @@ mod tests {
         let script = worker_source("https://app.example", 12345.0);
         assert!(script.contains("https://app.example/figure-worker.js?v=12345"), "{script}");
         assert!(script.contains("https://app.example/figure-worker_bg.wasm?v=12345"), "{script}");
+    }
+
+    /// GARANTIZA: el worker se busca junto a la página, esté en la raíz o en una subcarpeta.
+    #[test]
+    fn el_worker_se_busca_en_la_carpeta_de_la_pagina() {
+        for (href, folder) in [
+            ("https://app.example/", "https://app.example"),
+            ("http://127.0.0.1:8081/index.html", "http://127.0.0.1:8081"),
+            ("https://a.github.io/origami-patterns/", "https://a.github.io/origami-patterns"),
+            ("https://a.example/web/index.html?x=/y/#/z", "https://a.example/web"),
+        ] {
+            assert_eq!(page_folder(href), folder, "{href}");
+        }
     }
 
     /// GARANTIZA: el fallo de INFRAESTRUCTURA (el worker no arranca) se distingue del de un

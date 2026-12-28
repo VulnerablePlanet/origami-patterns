@@ -21,11 +21,19 @@ pub enum Ask {
     /// Adjuntar lo que haya en el portapapeles, si no es texto.
     Paste,
     Settings,
+    /// Ir a la pestaña Árbol.
+    Tree,
+    /// Ir al patrón 2D.
+    Pattern,
     /// El formulario de un proveedor.
     Edit(String),
     AddProvider,
     Close,
 }
+
+/// Donde se ve lo gastado del plan de ChatGPT y se ponen límites a cada aplicación.
+pub(super) const USAGE_PAGE: &str = "https://chatgpt.com/settings/usage";
+pub(super) const MANAGE_USAGE: &str = "Gestionar el uso";
 
 const IDEAS: [&str; 3] = [
     "Diseña un zorro con la cola larga",
@@ -79,7 +87,7 @@ fn header(ui: &mut egui::Ui, view: &ChatView, asks: &mut Vec<Ask>) {
 }
 
 pub(super) fn unsaved_text(why: &str) -> String {
-    format!("La clave vale hasta que cierres la aplicación: {why}.")
+    format!("Se olvidará al cerrar la aplicación: {why}.")
 }
 
 fn warning(ui: &egui::Ui, text: &str) -> egui::RichText {
@@ -186,6 +194,12 @@ fn composer(
                 }
             });
         });
+        if route.is_some_and(|r| r.provider.signs_in()) {
+            ui.horizontal_wrapped(|ui| {
+                ui.weak("Usando tu plan de ChatGPT");
+                ui.hyperlink_to(MANAGE_USAGE, USAGE_PAGE);
+            });
+        }
         let spent = view.spent();
         if spent.tokens > 0 {
             ui.weak(spent_text(spent)).on_hover_text(
@@ -212,12 +226,15 @@ fn blocked(ui: &mut egui::Ui, view: &mut ChatView, block: &Block) -> Option<Ask>
         let (icon, text) = match block {
             Block::NoProvider => (icons::ADD, "Añadir proveedor"),
             Block::NoModel => (icons::MODELS, "Elegir modelo"),
+            Block::SignIn { .. } => (icons::KEY, "Entrar"),
             _ => (icons::KEY, "Revisar la clave"),
         };
         if ui.add(icons::primary(ui, icon, text)).clicked() {
             match block {
                 Block::NoProvider => ask = Some(Ask::AddProvider),
-                Block::Key { provider, .. } => ask = Some(Ask::Edit(provider.clone())),
+                Block::Key { provider, .. } | Block::SignIn { provider, .. } => {
+                    ask = Some(Ask::Edit(provider.clone()))
+                }
                 _ => view.open_picker = true,
             }
         }
@@ -377,6 +394,20 @@ fn retry(view: &ChatView, providers: &Providers, route: Option<&Route>, asks: &m
     }
 }
 
+/// Lo que esperaba el visto bueno vale. Lo que se estuviera escribiendo se queda.
+fn go_on(
+    view: &mut ChatView,
+    text: &str,
+    providers: &Providers,
+    route: Option<&Route>,
+    asks: &mut Vec<Ask>,
+) {
+    if let Ok(route) = gate::check(view, providers, route) {
+        let text = text.to_string();
+        asks.push(Ask::Do(Command::Send { text, files: Vec::new(), route: route.clone() }));
+    }
+}
+
 fn say(
     view: &mut ChatView,
     text: String,
@@ -507,7 +538,34 @@ fn messages(
             }
             Some(ProblemAct::Fix(Fix::OtherModel)) => view.open_picker = true,
             Some(ProblemAct::Fix(Fix::NewChat)) => asks.push(Ask::New),
+            Some(ProblemAct::Fix(Fix::Usage)) => {
+                ui.ctx().open_url(egui::OpenUrl::new_tab(USAGE_PAGE));
+            }
             Some(ProblemAct::Fix(Fix::Retry)) | None => {}
+        }
+        if view.tree_waits() {
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(icons::primary(ui, icons::PATTERN, "Crear el patrón")).clicked() {
+                    go_on(view, commands::GO_ON, providers, route, asks);
+                }
+                if ui.button(icons::with_text(icons::TREE, "Ver el árbol")).clicked() {
+                    asks.push(Ask::Tree);
+                }
+            });
+            ui.weak("Corrígelo en la pestaña Árbol o pide aquí los cambios.");
+        }
+        if view.pattern_waits() {
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(icons::primary(ui, icons::VIEW_3D, "Plegar en 3D")).clicked() {
+                    go_on(view, commands::FOLD_IT, providers, route, asks);
+                }
+                if ui.button(icons::with_text(icons::PATTERN, "Ver el patrón")).clicked() {
+                    asks.push(Ask::Pattern);
+                }
+            });
+            ui.weak(
+                "Antes puedes retocar el patrón 2D o pedir aquí escamas, texturas u otros cambios.",
+            );
         }
         let quiet =
             !matches!(view.entries().last(), Some(Entry::Tool { state: ToolState::Running, .. }));
@@ -591,6 +649,7 @@ fn paint_problem(ui: &mut egui::Ui, problem: &Problem, retry: bool) -> Option<Pr
             Fix::Settings => Some((icons::KEY, "Revisar el proveedor")),
             Fix::OtherModel => Some((icons::MODELS, "Elegir otro modelo")),
             Fix::NewChat => Some((icons::NEW_CHAT, "Conversación nueva")),
+            Fix::Usage => Some((icons::STATUS, MANAGE_USAGE)),
         };
         if let Some((icon, text)) = fix {
             if ui.button(icons::with_text(icon, text)).clicked() {

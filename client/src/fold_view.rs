@@ -257,6 +257,19 @@ pub fn fold_view_ui(
         }
     }
 
+    // Sin papel y sin nada en marcha, el lienzo vacío parecería un fallo: se dice cómo llenarlo.
+    let computing = matches!(current, Some(Notice::Computing { .. }));
+    if !computing && !view.built.has_paper() && figure.playable_track().is_none() {
+        egui::Area::new(egui::Id::new("sin papel"))
+            .order(egui::Order::Background)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .fixed_pos(canvas.center())
+            .show(ctx, |ui| {
+                ui.set_max_width(320.0);
+                ui.vertical_centered(|ui| ui.weak(NO_PAPER));
+            });
+    }
+
     // Lo que se cambia va en COPIAS y se escribe al final, solo si cambió: así los recursos no se
     // marcan como modificados cada fotograma.
     let mut mark = figure.mark_penetration;
@@ -341,6 +354,10 @@ fn approx_stages(figure: &FinalFigureRes) -> Vec<(u32, f64)> {
     out.dedup_by_key(|s| s.0);
     out
 }
+
+/// Lo que se lee en el lienzo cuando no hay papel que enseñar.
+const NO_PAPER: &str =
+    "Aquí se verá tu patrón plegado. Ábrelo en «Patrón 2D» y pulsa «Simular en 3D».";
 
 fn approx_headline(stages: usize) -> String {
     match stages {

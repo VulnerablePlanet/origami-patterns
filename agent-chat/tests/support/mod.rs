@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_chat::{
-    ApiKey, Chat, Command, End, Event, KeyState, KeyStore, ModelInfo, Parts, Protocol, Provider,
-    Route,
+    ApiKey, Chat, Command, End, Endpoints, Event, KeyState, KeyStore, ModelInfo, Parts, Protocol,
+    Provider, Route,
 };
 use agent_tools::ToolError;
 use anthropic::transport::mock::MockHttpClient;
@@ -53,6 +53,11 @@ pub fn key() -> ApiKey {
 }
 
 pub fn rig(store: Memory) -> Rig {
+    rig_at(store, Endpoints::default())
+}
+
+/// Con un ChatGPT de mentira.
+pub fn rig_at(store: Memory, chatgpt: Endpoints) -> Rig {
     let mock = MockHttpClient::new();
     let (tools, jobs) = LocalTools::new(|| {}, Duration::from_secs(20), Duration::from_secs(20));
     let store = Arc::new(store);
@@ -62,7 +67,7 @@ pub fn rig(store: Memory) -> Rig {
         Ok(http.client().with_options(quiet))
     });
     let pause = Duration::from_millis(5);
-    let parts = Parts { tools, store: store.clone(), connect, pause };
+    let parts = Parts { tools, store: store.clone(), connect, chatgpt, pause };
     let chat = Chat::start(parts, || {}).unwrap();
     Rig { chat, mock, jobs, doc: EditorDocument::default(), store }
 }
@@ -126,6 +131,8 @@ impl Rig {
                     view: View::Flat,
                     simulation: BuildState::Idle,
                     tree_picture: None,
+                    fold: None,
+                    selected: Vec::new(),
                 },
             })
         });

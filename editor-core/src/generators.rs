@@ -293,12 +293,17 @@ pub struct TreePattern {
     pub length_error: f64,
     /// ¿Salió simétrico? `None` si no se pidió o el árbol no lo es.
     pub symmetric: Option<bool>,
+    /// Las puntas del tronco que un cuerpo ancho ha obligado a alargar, y cuántas unidades de rejilla.
+    pub longer: Vec<(String, u32)>,
 }
 
 /// Del ÁRBOL DIBUJADO al patrón, por plegado en rejilla ([`engine::grid_design`]), como trabajo
 /// reanudable: con muchas puntas son segundos, y la ventana no puede esperar.
-#[derive(Debug, Clone)]
-pub struct TreePatternJob(GridDesigner);
+pub struct TreePatternJob {
+    designer: GridDesigner,
+    /// De cada nodo del árbol, su nombre.
+    names: Vec<String>,
+}
 
 /// La pareja de cada nodo si el dibujo es simétrico de izquierda a derecha.
 fn drawn_twins(sketch: &crate::tree_sketch::TreeSketch) -> Option<Vec<usize>> {
@@ -315,13 +320,30 @@ impl TreePatternJob {
             return Err(GeneratorError::InvalidParams(format!("papel finito y > 0; {paper}")));
         }
         let tree = sketch.to_tree().map_err(|e| GeneratorError::Engine(e.to_string()))?;
+        // Un cuerpo ancho se abre por el eje: sin simetría no lo hay.
+        let symmetric = symmetric || sketch.body_width().is_some();
         let options = GridDesignOptions { symmetric, ..Default::default() };
         let designer = GridDesigner::new(&tree, paper, options)
             .map_err(|e| GeneratorError::Engine(e.to_string()))?;
-        Ok(TreePatternJob(match drawn_twins(sketch) {
+        let mut designer = match drawn_twins(sketch) {
             Some(twins) => designer.with_twins(twins),
             None => designer,
-        }))
+        };
+        if let Some(width) = sketch.body_width() {
+            designer = designer
+                .with_body_width(&tree, width)
+                .map_err(|e| GeneratorError::InvalidParams(e.to_string()))?;
+        }
+        Ok(TreePatternJob {
+            designer,
+            names: (0..sketch.nodes().len()).map(|i| sketch.handle(i)).collect(),
+        })
+    }
+
+    /// Una rejilla de al menos `grid` unidades. La figura sale más pequeña y sobra más papel.
+    pub fn with_min_grid(mut self, grid: u32) -> TreePatternJob {
+        self.designer.set_min_grid(i32::try_from(grid).unwrap_or(i32::MAX));
+        self
     }
 
     /// Un paso, de décimas de segundo como mucho. `None` = hay que seguir.
@@ -329,18 +351,33 @@ impl TreePatternJob {
         &mut self,
         keep_going: &mut dyn FnMut() -> bool,
     ) -> Option<Result<TreePattern, GeneratorError>> {
-        Some(match self.0.step(keep_going)? {
+        Some(match self.designer.step(keep_going)? {
             Ok(design) => {
                 let grid = design.grid.unsigned_abs();
                 // La rejilla del editor pasa por los vértices del patrón, que van de media en
                 // media unidad; si quedaría demasiado densa, por las unidades.
                 let divisions = if grid <= MAX_HALF_UNIT_GRID { 2 * grid } else { grid };
                 document_from_crease_pattern(&design.pattern, divisions)
-                    .map(|document| TreePattern {
-                        document,
-                        grid,
-                        length_error: design.length_error,
-                        symmetric: self.0.is_symmetric().then_some(design.axis.is_some()),
+                    .map(|mut document| {
+                        document.set_flaps(crate::flaps::flaps_of(
+                            &design,
+                            document.paper_size(),
+                            &self.names,
+                        ));
+                        TreePattern {
+                            document,
+                            grid,
+                            length_error: design.length_error,
+                            longer: design
+                                .longer
+                                .iter()
+                                .map(|&(n, by)| (self.names[n].clone(), by.unsigned_abs()))
+                                .collect(),
+                            symmetric: self
+                                .designer
+                                .is_symmetric()
+                                .then_some(design.axis.is_some()),
+                        }
                     })
                     .map_err(|e| GeneratorError::Import(format!("{e:?}")))
             }

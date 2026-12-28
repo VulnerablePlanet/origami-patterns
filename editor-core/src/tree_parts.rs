@@ -13,6 +13,7 @@ use std::f64::consts::FRAC_PI_2;
 
 use nalgebra::{Point2, Vector2};
 
+use crate::tree_edit::sided;
 use crate::tree_ops::BODY;
 use crate::tree_sketch::TreeSketch;
 
@@ -41,7 +42,10 @@ enum Place {
     Lone,
 }
 
-struct Node {
+struct Node<'a> {
+    name: &'a str,
+    /// Es el único con ese nombre.
+    single: bool,
     from: usize,
     length: f64,
     place: Place,
@@ -62,8 +66,15 @@ pub fn sketch_from_parts(parts: &[Part]) -> Result<TreeSketch, String> {
         })
         .unwrap_or_default();
     let mut sketch = TreeSketch::new();
-    for p in at {
-        sketch.add_node(p);
+    for (p, node) in at.into_iter().zip(&nodes) {
+        let i = sketch.add_node(p);
+        // Los dos de una pareja se distinguen por el lado en el que quedan.
+        let name = match node.place {
+            Place::Axis(_) => node.name.to_string(),
+            _ if node.single => node.name.to_string(),
+            _ => sided(node.name, p.x),
+        };
+        sketch.set_name(i, name);
     }
     for (i, n) in nodes.iter().enumerate().skip(1) {
         sketch.connect(n.from, i).map_err(|e| e.to_string())?;
@@ -71,11 +82,12 @@ pub fn sketch_from_parts(parts: &[Part]) -> Result<TreeSketch, String> {
     Ok(sketch)
 }
 
-fn nodes(parts: &[Part]) -> Result<Vec<Node>, String> {
+fn nodes(parts: &[Part]) -> Result<Vec<Node<'_>>, String> {
     if parts.is_empty() {
         return Err("la figura no tiene ninguna parte".to_string());
     }
-    let mut nodes = vec![Node { from: BODY, length: 0.0, place: Place::Axis(0.0) }];
+    let mut nodes =
+        vec![Node { name: "", single: true, from: BODY, length: 0.0, place: Place::Axis(0.0) }];
     // Los nodos de cada nombre: dos si va por parejas.
     let mut named: HashMap<&str, Vec<usize>> = HashMap::from([(BODY_NAME, vec![BODY])]);
     for p in parts {
@@ -100,20 +112,27 @@ fn nodes(parts: &[Part]) -> Result<Vec<Node>, String> {
             vec![(first, Place::Paired(new + 1)), (last, Place::Paired(new))]
         };
         named.insert(&p.name, (new..new + made.len()).collect());
-        nodes.extend(made.into_iter().map(|(from, place)| Node { from, length: p.length, place }));
+        let single = made.len() == 1;
+        nodes.extend(made.into_iter().map(|(from, place)| Node {
+            name: &p.name,
+            single,
+            from,
+            length: p.length,
+            place,
+        }));
     }
     Ok(nodes)
 }
 
 /// Hacia dónde puede seguir el eje desde `base`: la columna no se ramifica.
-fn free_axis(nodes: &[Node], base: usize) -> Option<f64> {
+fn free_axis(nodes: &[Node<'_>], base: usize) -> Option<f64> {
     let Place::Axis(along) = nodes[base].place else { return None };
     let ways = if along == 0.0 { vec![1.0, -1.0] } else { vec![along] };
     ways.into_iter()
         .find(|&w| !nodes.iter().skip(1).any(|n| n.from == base && n.place == Place::Axis(w)))
 }
 
-fn positions(nodes: &[Node], tilt: f64, spread: f64) -> Vec<Point2<f64>> {
+fn positions(nodes: &[Node<'_>], tilt: f64, spread: f64) -> Vec<Point2<f64>> {
     let mut children = vec![Vec::new(); nodes.len()];
     for (i, n) in nodes.iter().enumerate().skip(1) {
         children[n.from].push(i);
@@ -168,7 +187,7 @@ fn separation(at: &[Point2<f64>]) -> f64 {
     pairs.fold(f64::INFINITY, f64::min)
 }
 
-fn crossings(nodes: &[Node], at: &[Point2<f64>]) -> usize {
+fn crossings(nodes: &[Node<'_>], at: &[Point2<f64>]) -> usize {
     let side = |a: Point2<f64>, b: Point2<f64>, c: Point2<f64>| (b - a).perp(&(c - a));
     let column = |i: usize| matches!(nodes[i].place, Place::Axis(_));
     let crossed = |i: usize, j: usize| {
@@ -220,7 +239,8 @@ mod tests {
         let want = [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0, 3.0];
         assert!(got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-12), "{got:?}");
         assert!((0..15).all(|i| s.twin(i).is_some_and(|t| s.twin(t) == Some(i))), "{s:?}");
-        let nodes = nodes(&deer()).unwrap();
+        let deer = deer();
+        let nodes = nodes(&deer).unwrap();
         assert_eq!(crossings(&nodes, s.nodes()), 0);
         assert!(separation(s.nodes()) > 0.4, "{}", separation(s.nodes()));
     }

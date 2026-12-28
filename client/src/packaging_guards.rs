@@ -31,6 +31,8 @@ mod rutas_personales;
 /// Los scripts de `packaging/ci/`, ejecutados de verdad con `bash`.
 #[cfg(unix)]
 mod scripts;
+/// `web.yml`: la web se publica solo a mano y desde `main`.
+mod web;
 
 /// Raíz del workspace: el padre de la carpeta del crate `client`.
 fn repo_root() -> PathBuf {

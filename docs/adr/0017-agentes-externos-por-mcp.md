@@ -62,10 +62,40 @@ posiciones, y con coordenadas a ojo ni las longitudes salen enteras ni los lados
 2D». El árbol queda en el documento: el usuario lo retoca en la pestaña Árbol y el agente puede
 diseñar otra vez a partir de él, sin `parts`.
 
+`sketch_figure` recibe las mismas partes y deja SOLO el árbol: el modelo lo dibuja, explica qué ha
+elegido y espera. El usuario lo corrige, pide cambios o dice que siga, y entonces
+`design_from_tree`, sin `parts`, parte de lo que haya. Un árbol malo no se arregla después: medido
+con un pangolín (2026-12-26), uno de 14 puntas dio 1584 pliegues y no terminó de plegarse en 9
+minutos; el de 6 puntas, 190 pliegues y 17 segundos.
+
+`edit_tree` retoca ese árbol nombrando sus partes. Los nombres se guardan con cada nodo, así que un
+retoque conserva lo que el usuario corrigió, cosa que volver a dibujar no hace. Un nodo sin nombre
+(dibujado con el ratón) se nombra por su número, que no cambia durante el lote.
+
+El documento guarda además dónde quedó cada punta en el papel (`flaps`), con la huella de las líneas a
+las que corresponde. Si las líneas cambian, el mapa deja de valer solo; al deshacer, vuelve.
+
 `draw_tree` es para copiar una figura de una IMAGEN, y ahí sí van coordenadas (de 0 a 1000 en cada
 lado): lo que importa es que cada articulación caiga sobre la imagen que el usuario tiene en el
 lienzo, para corregirla de un vistazo. Solo deja el esqueleto. Las longitudes salen aproximadas y
 las redondea el generador; `mirror_of` hace exactas las parejas, que a ojo nunca lo serían.
+
+**Mirar el dibujo (2026-12-27).** `view_picture` devuelve un PNG del patrón o del árbol. Se dibuja a
+partir del documento, no de la pantalla: no depende de lo que el usuario tenga abierto ni ampliado, y
+se prueba sin ventana. Lo marcado va numerado y los números se explican en el texto, así que no hace
+falta una fuente. En el chat, el resultado de una herramienta de Chat Completions solo admite texto:
+la imagen va detrás, como un mensaje del usuario. A un modelo que no ve imágenes no se le ofrece.
+
+**Capas y arreglos (2026-12-27).** Una capa bloqueada es del usuario: un agente no la desbloquea, ni la
+oculta, ni la borra, ni pierde líneas al recortar el papel. `suggest_fixes` y `accept_fixes` son dos
+herramientas para que la primera sea de solo lectura. No se guarda nada entre las dos: el cálculo es
+determinista y aceptar lo repite, así que exige la revisión que se miró.
+
+**Restricciones (2026-12-27).** El panel del editor resuelve las restricciones moviendo cada línea por
+su cuenta, y el usuario ve si algo se despega. Un agente no lo ve, así que `constrain` le añade al mismo
+solucionador lo que se da por supuesto (lo unido sigue unido, lo del borde se desliza por él, lo
+bloqueado no se mueve) y comprueba el resultado. Si algo no se cumple, o el patrón cerraba y dejaría de
+cerrar, no cambia nada.
 
 ## Seguridad
 

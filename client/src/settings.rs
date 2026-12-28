@@ -360,6 +360,12 @@ pub fn settings_ui(
             done |= desktop_section(ui, section, values, &mut desktop);
         })
     });
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(chat) = desktop.chat.as_mut().map(|c| c.bypass_change_detection()) {
+        if chat.take_agents_request() {
+            view.section = Section::Agents;
+        }
+    }
     if prefs.values != values {
         prefs.values = values;
     }

@@ -138,6 +138,10 @@ impl SketchStatus {
 pub struct TreeSketch {
     pub(crate) nodes: Vec<Point2<f64>>,
     pub(crate) edges: Vec<SketchEdge>,
+    /// Cómo se llama cada nodo («head»), o vacío. Siempre uno por nodo.
+    pub(crate) names: Vec<String>,
+    /// Ver [`TreeSketch::set_body_width`].
+    body_width: Option<f64>,
 }
 
 /// El boceto tal como va en el archivo: posiciones y pares de nodos.
@@ -145,13 +149,20 @@ pub struct TreeSketch {
 struct TreeSketchFile {
     nodes: Vec<[f64; 2]>,
     bones: Vec<[usize; 2]>,
+    /// Solo si alguno tiene nombre: un árbol dibujado a mano da el mismo archivo que antes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    names: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body_width: Option<f64>,
 }
 
 impl From<TreeSketch> for TreeSketchFile {
     fn from(s: TreeSketch) -> Self {
         TreeSketchFile {
+            body_width: s.body_width,
             nodes: s.nodes.iter().map(|p| [p.x, p.y]).collect(),
             bones: s.edges.iter().map(|e| [e.a, e.b]).collect(),
+            names: if s.names.iter().all(String::is_empty) { Vec::new() } else { s.names },
         }
     }
 }
@@ -167,8 +178,14 @@ impl TryFrom<TreeSketchFile> for TreeSketch {
             }
             sketch.add_node(Point2::new(x, y));
         }
+        for (node, name) in sketch.names.iter_mut().zip(file.names) {
+            *node = name;
+        }
         for [a, b] in file.bones {
             sketch.connect(a, b).map_err(|e| format!("árbol inválido: {e}"))?;
+        }
+        if !sketch.set_body_width(file.body_width) {
+            return Err("ancho del cuerpo fuera de rango".to_string());
         }
         Ok(sketch)
     }
@@ -177,6 +194,24 @@ impl TryFrom<TreeSketchFile> for TreeSketch {
 impl TreeSketch {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Los anchos del cuerpo que se admiten.
+    pub const BODY_WIDTHS: std::ops::RangeInclusive<f64> = 0.1..=1000.0;
+
+    /// El ancho del tronco, de la cabeza a la cola, en las mismas unidades que las longitudes: una
+    /// espalda lisa con las patas a los lados. `None` = estrecho, como sale siempre. `false` si no está
+    /// en [`Self::BODY_WIDTHS`].
+    pub fn set_body_width(&mut self, width: Option<f64>) -> bool {
+        let fits = width.is_none_or(|w| Self::BODY_WIDTHS.contains(&w));
+        if fits {
+            self.body_width = width;
+        }
+        fits
+    }
+
+    pub fn body_width(&self) -> Option<f64> {
+        self.body_width
     }
 
     pub fn nodes(&self) -> &[Point2<f64>] {
@@ -200,6 +235,7 @@ impl TreeSketch {
     /// Añade un nodo suelto y devuelve su índice.
     pub fn add_node(&mut self, p: Point2<f64>) -> usize {
         self.nodes.push(p);
+        self.names.push(String::new());
         self.nodes.len() - 1
     }
 
@@ -218,6 +254,7 @@ impl TreeSketch {
             Ok(()) => Ok(new),
             Err(err) => {
                 self.nodes.pop();
+                self.names.pop();
                 Err(err)
             }
         }
@@ -267,6 +304,7 @@ impl TreeSketch {
         }
         self.edges.retain(|e| e.a != i && e.b != i);
         self.nodes.remove(i);
+        self.names.remove(i);
         // Reindexado: todo lo que estaba por encima del hueco baja uno.
         for e in &mut self.edges {
             if e.a > i {

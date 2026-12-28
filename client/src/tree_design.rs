@@ -176,8 +176,19 @@ fn result_note(made: &TreePattern) -> Option<String> {
     let uneven = (made.symmetric == Some(false)).then(|| {
         "No se encontró un patrón simétrico para esta figura: este es asimétrico.".to_string()
     });
-    let notes: Vec<String> =
-        uneven.into_iter().chain(rounding_note(made.grid, made.length_error)).collect();
+    let longer = made.longer.iter().map(|(part, units)| {
+        let part = if part.starts_with('#') { "una punta del tronco" } else { part };
+        let units = if *units == 1 { "1 unidad".into() } else { format!("{units} unidades") };
+        format!(
+            "Para que quepan las patas a los lados del cuerpo, {part} sale {units} de rejilla más \
+             larga: dobla lo que sobre hacia dentro."
+        )
+    });
+    let notes: Vec<String> = uneven
+        .into_iter()
+        .chain(rounding_note(made.grid, made.length_error))
+        .chain(longer)
+        .collect();
     (!notes.is_empty()).then(|| notes.join(" "))
 }
 
@@ -211,10 +222,14 @@ mod tests {
             grid: 12,
             length_error: 0.0,
             symmetric,
+            longer: Vec::new(),
         };
         assert_eq!(result_note(&made(None)), None);
         assert_eq!(result_note(&made(Some(true))), None);
         assert!(result_note(&made(Some(false))).unwrap().contains("asimétrico"));
+        let longer = vec![("cola".to_string(), 1)];
+        let wide = TreePattern { longer, ..made(None) };
+        assert!(result_note(&wide).unwrap().contains("cola sale 1 unidad de rejilla"));
     }
 
     /// Los dos modos (hilo aparte y un paso por fotograma) dan el mismo patrón.

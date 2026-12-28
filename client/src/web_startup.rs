@@ -38,6 +38,7 @@ impl Plugin for WebStartupPlugin {
             // pantalla.
             .add_systems(Update, projects_import_dialog.in_set(ScreenSet::Projects))
             .add_systems(Update, projects_import_poll)
+            .add_systems(Update, hide_loading_screen)
             // El autoguardado antiguo de `localStorage` pasa a ser un «Recuperado».
             .add_systems(Update, web_migrate_legacy)
             // Avisos de otras pestañas y foco: ANTES de la visita, que es quien
@@ -54,6 +55,21 @@ impl Plugin for WebStartupPlugin {
                 arm_hide_save.after(project_autosave_tick).run_if(not(memory_mode)),
             );
         app.insert_non_send_resource(StoreClientRes::web());
+    }
+}
+
+/// Quita la pantalla de carga de `index.html` cuando ya hay algo pintado debajo. Al tercer
+/// fotograma y no al primero: en ese la interfaz aún no se ha dibujado y se vería un parpadeo.
+fn hide_loading_screen(mut frame: Local<u32>) {
+    if *frame > 3 {
+        return;
+    }
+    *frame += 1;
+    if *frame == 3 {
+        let page = web_sys::window().and_then(|w| w.document());
+        if let Some(screen) = page.and_then(|d| d.get_element_by_id("cargando")) {
+            screen.remove();
+        }
     }
 }
 

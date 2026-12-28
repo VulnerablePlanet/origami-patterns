@@ -10,7 +10,7 @@ use bevy::ecs::system::SystemParam;
 use bevy::prelude::*;
 use mcp_server::{BuildState, Commit, Request, Session, Snapshot, View};
 
-use super::AgentsRes;
+use super::{fold, AgentsRes};
 use crate::app_screen::{AppScreen, AppScreenRes};
 use crate::chat::ChatRes;
 use crate::editor::BuildFeedback;
@@ -19,6 +19,7 @@ use crate::editor_ui::{
     EditorGuideGestureRes, EditorHistoryRes, EditorModeRes, EditorSelectGestureRes,
     EditorSelectionRes, EditorStageRes, EditorViewRes,
 };
+use crate::final_figure::FinalFigureRes;
 use crate::project_session::ProjectSessionRes;
 use crate::tree_view::EditorTreeRes;
 use crate::ui::UiActionMsg;
@@ -57,6 +58,7 @@ pub struct Editor<'w> {
     tree: Res<'w, EditorTreeRes>,
     stage: ResMut<'w, EditorStageRes>,
     simulation: ResMut<'w, SimulationRequestRes>,
+    figure: Option<Res<'w, FinalFigureRes>>,
     actions: MessageWriter<'w, UiActionMsg>,
 }
 
@@ -187,6 +189,15 @@ impl Editor<'_> {
                 can_redo: self.history.0.can_redo(),
                 view: if self.mode.0 { View::Flat } else { View::Folded },
                 simulation: self.simulation_state(),
+                fold: self.figure.as_ref().and_then(|f| fold::report(f, &self.document.0)),
+                selected: self
+                    .selection
+                    .0
+                    .selected()
+                    .iter()
+                    .copied()
+                    .take(agent_tools::view::MAX_LIMIT)
+                    .collect(),
                 tree_picture: self
                     .tree
                     .picture
