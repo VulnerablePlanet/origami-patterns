@@ -29,21 +29,7 @@ pub struct GridTree {
 
 impl GridTree {
     pub fn new(tree: &Tree) -> GridTree {
-        GridTree::with_hidden(tree, &[]).0
-    }
-
-    /// Con huesos más largos de lo que se verán: a cada `(hueso, parte)` se le suma esa parte de su
-    /// longitud. Devuelve también las unidades sumadas a cada uno, al menos una. La unidad se elige
-    /// sin contarlas, así que pedir papel escondido no hace más fina la rejilla.
-    pub(super) fn with_hidden(tree: &Tree, hidden: &[(usize, f64)]) -> (GridTree, Vec<i32>) {
-        let (mut lengths, length_error, _) = whole_lengths(tree);
-        let extra: Vec<i32> = hidden
-            .iter()
-            .map(|&(bone, part)| (part * f64::from(lengths[bone])).round().max(1.0) as i32)
-            .collect();
-        for (&(bone, _), more) in hidden.iter().zip(&extra) {
-            lengths[bone] += more;
-        }
+        let (lengths, length_error, _) = whole_lengths(tree);
         let n = tree.node_count();
         let mut next: Vec<Vec<(NodeId, i32)>> = vec![Vec::new(); n];
         for (e, &l) in tree.edges().iter().zip(&lengths) {
@@ -56,12 +42,7 @@ impl GridTree {
         let (depth, parent) = walk(&next, 0);
         let tree = GridTree { leaves, depth, parent, between, length_error };
         let center = tree.center();
-        (tree.rooted_at(center), extra)
-    }
-
-    /// ¿Está `node` más allá de `from`, visto desde la raíz (o es él)?
-    pub(super) fn hangs_from(&self, node: NodeId, from: NodeId) -> bool {
-        self.to_root(node).contains(&from)
+        tree.rooted_at(center)
     }
 
     /// El nodo cuya punta más lejana está más cerca: la raíz de partida.

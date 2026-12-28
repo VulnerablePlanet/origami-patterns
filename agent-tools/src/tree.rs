@@ -10,7 +10,7 @@ use nalgebra::Point2;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::compute::{set_width, RingSpec, MAX_TREE_NODES};
+use crate::compute::{set_width, MAX_TREE_NODES};
 use crate::error::{ErrorCode, ToolError};
 
 /// Las coordenadas de la imagen van de 0 a esto en cada lado: a los modelos se les da mejor que
@@ -177,11 +177,6 @@ pub enum TreeOp {
         part: String,
         name: String,
     },
-    /// Give a part pleat rings, or change the ones it has. Without rings, removes them.
-    SetRings {
-        part: String,
-        rings: Option<RingSpec>,
-    },
     /// How wide the trunk is, from head to tail, in the units of the lengths (see body_width in
     /// design_from_tree). Without width, narrow again.
     SetBodyWidth {
@@ -259,11 +254,6 @@ fn apply(tree: &mut TreeSketch, op: &TreeOp, symmetric: bool) -> Result<(), Tool
             let (i, to) = (find(tree, part, symmetric)?, find(tree, to, symmetric)?);
             tree.rehang(i, to, symmetric).map_err(|e| not_body(part, e))
         }
-        TreeOp::SetRings { part, rings } => {
-            let i = find(tree, part, symmetric)?;
-            let rings = rings.map(RingSpec::rings).transpose()?;
-            tree.set_part_rings(i, rings, symmetric).map_err(|e| not_body(part, e))
-        }
         TreeOp::SetBodyWidth { width } => set_width(tree, *width),
         TreeOp::Rename { part, name } => {
             free_name(tree, name)?;
@@ -282,7 +272,7 @@ fn apply(tree: &mut TreeSketch, op: &TreeOp, symmetric: bool) -> Result<(), Tool
     }
 }
 
-pub(crate) fn sided(name: &str, left: bool) -> String {
+fn sided(name: &str, left: bool) -> String {
     format!("{name} ({})", if left { "left" } else { "right" })
 }
 

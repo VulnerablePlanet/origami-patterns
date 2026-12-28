@@ -383,7 +383,7 @@ fn split_at(lines: Vec<Segment>, rows: &[Segment]) -> Vec<Segment> {
     lines.into_iter().flat_map(split).collect()
 }
 
-/// Las filas: los mismos anillos de `engine::grid_design::rings`, en segmentos sueltos.
+/// Las filas: pliegues dobles que cruzan la figura, en segmentos sueltos.
 fn contours(
     tree: &GridTree,
     placement: &Placement,

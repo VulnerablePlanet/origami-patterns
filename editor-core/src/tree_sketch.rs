@@ -40,36 +40,6 @@ use nalgebra::Point2;
 pub struct SketchEdge {
     pub a: usize,
     pub b: usize,
-    pub rings: Option<Rings>,
-}
-
-/// Anillos: dobleces que cruzan un hueso ya plegado para que parezca segmentado. La longitud
-/// dibujada es la que se VE; el papel que esconden se suma al diseñar.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Rings {
-    count: u32,
-    hidden_percent: u32,
-}
-
-impl Rings {
-    pub const MAX: u32 = engine::grid_design::MAX_RINGS;
-    pub const HIDDEN_PERCENT: std::ops::RangeInclusive<u32> = 10..=100;
-    pub const DEFAULT_HIDDEN_PERCENT: u32 = 50;
-
-    /// `count` anillos que esconden entre todos ese tanto por ciento de la longitud a la vista.
-    pub fn new(count: u32, hidden_percent: u32) -> Option<Rings> {
-        let fits =
-            (1..=Rings::MAX).contains(&count) && Rings::HIDDEN_PERCENT.contains(&hidden_percent);
-        fits.then_some(Rings { count, hidden_percent })
-    }
-
-    pub fn count(&self) -> u32 {
-        self.count
-    }
-
-    pub fn hidden_percent(&self) -> u32 {
-        self.hidden_percent
-    }
 }
 
 /// Motivos por los que una operación sobre el boceto NO se aplica.
@@ -182,28 +152,13 @@ struct TreeSketchFile {
     /// Solo si alguno tiene nombre: un árbol dibujado a mano da el mismo archivo que antes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     names: Vec<String>,
-    /// Solo los huesos que los tienen.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    rings: Vec<RingsFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     body_width: Option<f64>,
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-struct RingsFile {
-    bone: usize,
-    count: u32,
-    hidden_percent: u32,
-}
-
 impl From<TreeSketch> for TreeSketchFile {
     fn from(s: TreeSketch) -> Self {
-        let rings = s.edges.iter().enumerate().filter_map(|(bone, e)| {
-            let Rings { count, hidden_percent } = e.rings?;
-            Some(RingsFile { bone, count, hidden_percent })
-        });
         TreeSketchFile {
-            rings: rings.collect(),
             body_width: s.body_width,
             nodes: s.nodes.iter().map(|p| [p.x, p.y]).collect(),
             bones: s.edges.iter().map(|e| [e.a, e.b]).collect(),
@@ -228,11 +183,6 @@ impl TryFrom<TreeSketchFile> for TreeSketch {
         }
         for [a, b] in file.bones {
             sketch.connect(a, b).map_err(|e| format!("árbol inválido: {e}"))?;
-        }
-        for r in file.rings {
-            let rings = Rings::new(r.count, r.hidden_percent).ok_or("anillos fuera de rango")?;
-            sketch.edges.get_mut(r.bone).ok_or("anillos en un hueso que no existe")?.rings =
-                Some(rings);
         }
         if !sketch.set_body_width(file.body_width) {
             return Err("ancho del cuerpo fuera de rango".to_string());
@@ -329,7 +279,7 @@ impl TreeSketch {
         if self.same_component(a, b) {
             return Err(SketchError::WouldCreateCycle { a, b });
         }
-        self.edges.push(SketchEdge { a, b, rings: None });
+        self.edges.push(SketchEdge { a, b });
         Ok(())
     }
 

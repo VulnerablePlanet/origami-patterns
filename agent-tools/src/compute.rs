@@ -7,7 +7,7 @@ use editor_core::assign_plan::{assign_plan, Recalc};
 use editor_core::document::EditorDocument;
 use editor_core::generators::{self, GeneratorError, TreePatternJob};
 use editor_core::tree_parts::{sketch_from_parts, Part};
-use editor_core::tree_sketch::{Rings, TreeSketch};
+use editor_core::tree_sketch::TreeSketch;
 use engine::border_fold::border_defects;
 use engine::flat_fold::local_flat_foldability_check;
 use engine::kawasaki::kawasaki_check;
@@ -21,7 +21,7 @@ use crate::edit::Pt;
 use crate::error::{ErrorCode, ToolError};
 use crate::problem::Explainer;
 pub use crate::problem::Problem;
-use crate::tree::{check_name, sided, Bone, SkeletonSummary};
+use crate::tree::{check_name, Bone, SkeletonSummary};
 use crate::view::{flap_views, FlapView};
 
 /// Fallos que se detallan; del resto se da el recuento.
@@ -132,44 +132,6 @@ pub struct PartSpec {
     /// on both sides too.
     #[serde(default)]
     pub pair: bool,
-    /// Pleat rings across this part, so it looks segmented.
-    pub rings: Option<RingSpec>,
-}
-
-/// Rings: pleats through every layer of a folded part (an armored tail, an insect's abdomen, a
-/// ringed horn). They cost paper, which shrinks the rest of the figure, and triple the layers there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
-#[schemars(inline)]
-pub struct RingSpec {
-    /// From 1 to 6.
-    pub count: u32,
-    /// Paper hidden by all of them together, as a percentage of the visible length of the part, 10
-    /// to 100. It is rounded to whole grid units, at least one. Default 50.
-    #[serde(default = "default_hidden")]
-    pub hidden_percent: u32,
-}
-
-fn default_hidden() -> u32 {
-    Rings::DEFAULT_HIDDEN_PERCENT
-}
-
-impl RingSpec {
-    pub(crate) fn rings(self) -> Result<Rings, ToolError> {
-        Rings::new(self.count, self.hidden_percent).ok_or_else(|| {
-            let (low, high) = (Rings::HIDDEN_PERCENT.start(), Rings::HIDDEN_PERCENT.end());
-            ToolError::invalid(format!(
-                "rings: count va de 1 a {} y hidden_percent de {low} a {high}",
-                Rings::MAX
-            ))
-        })
-    }
-}
-
-impl From<Rings> for RingSpec {
-    fn from(r: Rings) -> RingSpec {
-        RingSpec { count: r.count(), hidden_percent: r.hidden_percent() }
-    }
 }
 
 /// The figure to design: a stick figure seen from above, tips are the points of the folded model.
@@ -209,7 +171,6 @@ pub struct SketchRequest {
 
 fn sketch(parts: &[PartSpec]) -> Result<TreeSketch, ToolError> {
     parts.iter().try_for_each(|p| check_name(&p.name))?;
-    let ringed: Vec<_> = parts.iter().filter_map(|p| Some((&p.name, p.rings?))).collect();
     let parts: Vec<Part> = parts
         .iter()
         .map(|p| Part {
@@ -220,24 +181,9 @@ fn sketch(parts: &[PartSpec]) -> Result<TreeSketch, ToolError> {
         })
         .take(MAX_TREE_NODES + 1)
         .collect();
-    let mut sketch = sketch_from_parts(&parts).map_err(ToolError::invalid)?;
+    let sketch = sketch_from_parts(&parts).map_err(ToolError::invalid)?;
     small_enough(&sketch)?;
-    for (name, spec) in ringed {
-        let rings = Some(spec.rings()?);
-        for i in
-            (0..sketch.nodes().len()).filter(|&i| is_part(sketch.name(i), name)).collect::<Vec<_>>()
-        {
-            sketch
-                .set_part_rings(i, rings, false)
-                .map_err(|e| ToolError::invalid(e.to_string()))?;
-        }
-    }
     Ok(sketch)
-}
-
-/// ¿Es `node` la parte `name`, o uno de los dos lados de la pareja?
-fn is_part(node: &str, name: &str) -> bool {
-    node == name || [true, false].iter().any(|&left| node == sided(name, left))
 }
 
 pub(crate) fn set_width(sketch: &mut TreeSketch, width: Option<f64>) -> Result<(), ToolError> {
@@ -290,9 +236,6 @@ pub struct DesignSummary {
     pub symmetric: Option<bool>,
     /// Lo que más se aparta un hueso de lo pedido, en tanto por ciento.
     pub length_error_percent: f64,
-    /// Con anillos: las capas del montón más grueso que forman, para avisar al usuario.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ring_layers: Option<usize>,
     /// Con el cuerpo ancho: las puntas del tronco que salen más largas de lo pedido, porque las patas
     /// lo eran más que ellas, y cuántas unidades de rejilla. Se meten hacia dentro al plegar.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -355,7 +298,6 @@ pub fn design_from_tree(
         grid: made.grid,
         symmetric: made.symmetric,
         length_error_percent: (1000.0 * made.length_error).round() / 10.0,
-        ring_layers: (made.ring_layers > 0).then_some(made.ring_layers),
         made_longer: made.longer.into_iter().map(|(part, units)| Longer { part, units }).collect(),
         flaps: flap_views(&made.document),
     };

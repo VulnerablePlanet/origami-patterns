@@ -4,7 +4,6 @@ use engine::flat_fold::local_flat_foldability_check;
 use engine::flat_layers::job::{solve_flat_layers, FlatLayers, LayerParams};
 use engine::grid_design::{
     Axis, GridDesign, GridDesignError, GridDesignOptions, GridDesigner, GridTree, Mirror,
-    RingsAsked,
 };
 use engine::tree::{Tree, TreeEdge};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -36,10 +35,9 @@ fn bench() -> Vec<Case> {
 fn wide(
     tree: &Tree,
     width: f64,
-    rings: &[RingsAsked],
     keep_going: &mut dyn FnMut() -> bool,
 ) -> Result<GridDesign, GridDesignError> {
-    let mut designer = GridDesigner::with_rings(tree, 1.0, GridDesignOptions::default(), rings)?;
+    let mut designer = GridDesigner::new(tree, 1.0, GridDesignOptions::default())?;
     if tree.edges() == dog().edges() {
         // Su cabeza mide lo que sus patas: hay que decir cuál es cuál.
         designer = designer.with_twins(vec![0, 1, 3, 2, 4, 5, 7, 6]);
@@ -93,7 +91,7 @@ fn measure_the_symmetric_trees() {
                     for width in [3.0, 5.0] {
                         let start = Instant::now();
                         let late = &mut || start.elapsed() < Duration::from_secs(limit);
-                        let text = match wide(&tree, width, &[], late) {
+                        let text = match wide(&tree, width, late) {
                             Ok(d) => format!(
                                 "{} ({} probadas, +{:?})",
                                 d.grid,
@@ -138,7 +136,7 @@ fn symmetric_trees_with_both_ends_can_be_wide() {
         for _ in 0..4 {
             s.spawn(|| {
                 while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    let d = wide(&case.tree(), 3.0, &[], &mut || true)
+                    let d = wide(&case.tree(), 3.0, &mut || true)
                         .unwrap_or_else(|e| panic!("{}: {e}", case.name));
                     assert!(d.body_width.is_some());
                     local_flat_foldability_check(&d.pattern, 1e-9).unwrap();
@@ -154,12 +152,12 @@ fn a_short_end_is_made_longer_only_when_needed() {
     // Patas más largas que la cabeza y la cola, y aun así cabe.
     let bones = [(0, 1, 1), (0, 2, 3), (0, 3, 3), (0, 4, 2), (4, 5, 2), (4, 6, 3), (4, 7, 3)];
     let edges: Vec<_> = bones.map(|(a, b, l)| TreeEdge::new(a, b, f64::from(l))).to_vec();
-    let d = wide(&Tree::new(8, &edges).unwrap(), 2.0, &[], &mut || true).unwrap();
+    let d = wide(&Tree::new(8, &edges).unwrap(), 2.0, &mut || true).unwrap();
     assert!(d.longer.is_empty(), "{:?}", d.longer);
 
     let insect = bench().into_iter().find(|c| c.name == "insecto").unwrap().tree();
     let mirror = Mirror::find(&GridTree::new(&insect)).unwrap();
-    let d = wide(&insect, 3.0, &[], &mut || true).unwrap();
+    let d = wide(&insect, 3.0, &mut || true).unwrap();
     let [(tip, 1)] = d.longer[..] else { panic!("{:?}", d.longer) };
     assert!(tip == mirror.spine[0] || Some(&tip) == mirror.spine.last());
 }
@@ -176,7 +174,7 @@ fn dog() -> Tree {
 #[test]
 fn a_wide_body_folds_and_leaves_a_clean_back() {
     for width in [1.0, 2.0, 4.0, 7.0] {
-        let d = wide(&dog(), width, &[], &mut || true).unwrap();
+        let d = wide(&dog(), width, &mut || true).unwrap();
         assert_eq!((d.body_width, d.axis), (Some(width as i32), Some(Axis::Middle)));
         local_flat_foldability_check(&d.pattern, 1e-9).unwrap();
         let whole = solve_flat_layers(&d.pattern, &LayerParams::default());
@@ -201,18 +199,8 @@ fn a_wide_body_folds_and_leaves_a_clean_back() {
 }
 
 #[test]
-fn a_wide_body_can_have_rings() {
-    let rings = |bone| RingsAsked { bone, count: 2, hidden: 0.5 };
-    for asked in [vec![rings(3)], vec![rings(4)], vec![rings(1), rings(2)]] {
-        let d = wide(&dog(), 4.0, &asked, &mut || true).unwrap();
-        assert!(d.ring_layers >= 3);
-        local_flat_foldability_check(&d.pattern, 1e-9).unwrap();
-    }
-}
-
-#[test]
 fn what_cannot_be_wide_says_why() {
-    let error = |tree: &Tree, width| wide(tree, width, &[], &mut || true).unwrap_err();
+    let error = |tree: &Tree, width| wide(tree, width, &mut || true).unwrap_err();
     for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
         assert!(matches!(error(&dog(), bad), GridDesignError::InvalidWidth(_)));
     }
@@ -221,5 +209,5 @@ fn what_cannot_be_wide_says_why() {
     assert_eq!(error(&odd, 2.0), GridDesignError::WideNotSymmetric);
     let star = Tree::new(5, &[1, 2, 3, 4].map(|k| TreeEdge::new(0, k, 1.0))).unwrap();
     assert_eq!(error(&star, 2.0), GridDesignError::WideWithoutEnds);
-    assert_eq!(wide(&dog(), 4.0, &[], &mut || false).unwrap_err(), GridDesignError::Cancelled);
+    assert_eq!(wide(&dog(), 4.0, &mut || false).unwrap_err(), GridDesignError::Cancelled);
 }

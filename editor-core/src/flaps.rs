@@ -112,28 +112,6 @@ mod tests {
         tree_pattern(&dog(), 6.0).unwrap().document
     }
 
-    /// Con anillos el patrón cierra y pliega vértice a vértice en cualquier tamaño de papel (el
-    /// documento lo vuelve a planarizar), y la aleta mide lo que se ve más lo que se esconde.
-    #[test]
-    fn rings_survive_any_paper_size() {
-        let mut tree = dog();
-        let hips = tree.find("hips").unwrap();
-        tree.set_part_rings(hips, crate::tree_sketch::Rings::new(5, 70), true).unwrap();
-        let leg = tree.find("leg (left)").unwrap();
-        tree.set_part_rings(leg, crate::tree_sketch::Rings::new(2, 50), true).unwrap();
-        for paper in [0.1, 1.0, 2.0, 7.3, 21.0, 1000.0 / 3.0] {
-            let made = tree_pattern(&tree, paper).unwrap();
-            let cp = made.document.to_crease_pattern().unwrap();
-            let bad = engine::flat_fold::local_flat_foldability_check(&cp, 1e-9);
-            assert!(bad.is_ok(), "{paper}: {bad:?}");
-            assert_eq!(made.symmetric, Some(true));
-            assert!(made.ring_layers >= 3);
-            let unit = paper / f64::from(made.grid);
-            let flap = made.document.flaps().iter().find(|f| f.name == "leg (left)").unwrap();
-            assert!((flap.length / unit - 3.0).abs() < 1e-9);
-        }
-    }
-
     /// Un cuerpo ancho deja las patas a los lados de la espalda, y cada aleta se encuentra en el papel.
     #[test]
     fn a_wide_body_keeps_its_flaps() {

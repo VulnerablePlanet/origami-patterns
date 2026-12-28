@@ -47,8 +47,7 @@ no el mejor resultado posible.
 
 ## Escamas
 
-Columnas (dobleces a lo largo de la franja) y filas (los anillos que ya existen, puestos en los huesos del
-tronco) se cruzan en tejas. Con franja de 4 y 3 columnas:
+Columnas (dobleces a lo largo de la franja) y filas (pliegues dobles que cruzan el tronco) se cruzan en tejas. Con franja de 4 y 3 columnas:
 
 | Figura | Rejilla con el papel de las filas | Pliegues | Comprobarla |
 |---|---|---|---|
@@ -84,7 +83,7 @@ y con traspasos. Con escamas no se ha medido.
 ## Lo que se hizo con el ancho del cuerpo
 
 El árbol tiene un ancho del cuerpo, en las mismas unidades que las longitudes. `engine/src/grid_design/wide.rs`
-hace la franja y el resolvedor general comprueba la figura entera antes de darla. Admite anillos.
+hace la franja y el resolvedor general comprueba la figura entera antes de darla.
 
 Medido con los 34 árboles simétricos de los bancos que tienen una punta en cada extremo del tronco, de 4 a 16
 puntas (`cargo test -p engine --test grid_wide_test -- --ignored --nocapture`):

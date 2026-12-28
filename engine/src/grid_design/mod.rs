@@ -23,7 +23,6 @@ pub mod folding;
 pub mod layers;
 pub mod lengths;
 pub mod placement;
-mod rings;
 pub mod symmetry;
 mod wide;
 
@@ -38,8 +37,6 @@ pub use folding::Folding;
 pub use layers::{LayerFailure, Layers};
 pub use lengths::GridTree;
 pub use placement::{place, place_mirrored, Placement, Style};
-use rings::Rings;
-pub use rings::RingsAsked;
 pub use symmetry::{Axis, Mirror};
 use wide::WidePlan;
 
@@ -52,10 +49,7 @@ fn round(tips: usize) -> usize {
 /// Cuántas veces menos colocaciones por vuelta se prueban con el cuerpo ancho.
 const WIDE_HASTE: usize = 4;
 
-/// Anillos por hueso: más no se distinguen, y los dobleces quedarían más finos que el papel.
-pub const MAX_RINGS: u32 = 6;
-
-/// Trabajo por paso al comprobar los anillos: milisegundos.
+/// Trabajo por paso al comprobar la figura entera: milisegundos.
 const CHECK_UNITS: u64 = 200;
 
 /// Una de cada tantas colocaciones es compacta.
@@ -99,8 +93,6 @@ pub enum GridDesignError {
         "ninguna de las {tried} colocaciones probadas tiene un orden de capas; la última: {last}"
     )]
     NoLayers { tried: usize, last: LayerFailure },
-    #[error("anillos imposibles: {0:?}")]
-    InvalidRings(RingsAsked),
     #[error("el ancho del cuerpo debe ser finito y mayor que cero ({0})")]
     InvalidWidth(f64),
     #[error(
@@ -114,7 +106,7 @@ pub enum GridDesignError {
     )]
     WideWithoutEnds,
     /// No se llegó a comprobar la figura entera, así que no se da.
-    #[error("no se pudo comprobar que la figura entera pliega; prueba con menos anillos")]
+    #[error("no se pudo comprobar que la figura entera pliega")]
     Unchecked,
     #[error("cancelado")]
     Cancelled,
@@ -152,12 +144,9 @@ pub struct GridDesign {
     pub body_width: Option<i32>,
     /// Las puntas del tronco que ha habido que alargar para eso, y cuántas unidades.
     pub longer: Vec<(NodeId, i32)>,
-    /// El plegado y sus capas ANTES de doblar los anillos, si los hay. Con el cuerpo ancho, solo de
-    /// la mitad izquierda: la otra es igual.
+    /// El plegado y sus capas. Con el cuerpo ancho, solo de la mitad izquierda: la otra es igual.
     pub folding: Folding,
     pub layers: Layers,
-    /// Las capas del montón más grueso que forman los anillos; 0 sin ellos.
-    pub ring_layers: usize,
 }
 
 /// Una forma de buscar: las colocaciones simétricas o las libres.
@@ -196,10 +185,9 @@ impl Plan {
 /// milisegundos a unas décimas de segundo. Lo usa quien no puede bloquear su hilo.
 pub struct GridDesigner {
     plan: Plan,
-    rings: Vec<Rings>,
     /// Lo que se han alargado las puntas del tronco para un cuerpo ancho.
     longer: Vec<(NodeId, i32)>,
-    /// Con anillos o cuerpo ancho: el patrón hecho, mientras se comprueba que la figura entera pliega.
+    /// Con el cuerpo ancho: el patrón hecho, mientras se comprueba que la figura entera pliega.
     checking: Option<Box<(GridDesign, FlatLayerJob)>>,
     symmetric: bool,
     paper: f64,
@@ -215,33 +203,10 @@ impl GridDesigner {
         paper: f64,
         options: GridDesignOptions,
     ) -> Result<GridDesigner, GridDesignError> {
-        GridDesigner::with_rings(tree, paper, options, &[])
-    }
-
-    /// Con anillos en algunos huesos, como mucho una vez cada uno. Ver [`rings`].
-    pub fn with_rings(
-        tree: &Tree,
-        paper: f64,
-        options: GridDesignOptions,
-        rings: &[RingsAsked],
-    ) -> Result<GridDesigner, GridDesignError> {
         if !paper.is_finite() || paper <= 0.0 {
             return Err(GridDesignError::InvalidPaper(paper));
         }
-        let bones = tree.edges();
-        let odd = |r: &RingsAsked| {
-            r.bone >= bones.len()
-                || !(1..=MAX_RINGS).contains(&r.count)
-                || !(r.hidden > 0.0 && r.hidden <= 1.0)
-        };
-        if let Some(r) = rings.iter().find(|r| odd(r)) {
-            return Err(GridDesignError::InvalidRings(*r));
-        }
-        let asked: Vec<_> = rings.iter().map(|r| (r.bone, r.hidden)).collect();
-        let ends = |r: &RingsAsked| (bones[r.bone].a, bones[r.bone].b);
-        let bones: Vec<_> = rings.iter().map(|r| (ends(r), r.count)).collect();
-        let (tree, hidden) = GridTree::with_hidden(tree, &asked);
-        let rings = bones.into_iter().zip(hidden);
+        let tree = GridTree::new(tree);
         let mirror = Mirror::find(&tree).filter(|_| options.symmetric);
         Ok(GridDesigner {
             symmetric: mirror.is_some(),
@@ -249,7 +214,6 @@ impl GridDesigner {
                 Some(m) => Plan::new(tree.rooted_at(m.spine[0]), Some(m)),
                 None => Plan::new(tree, None),
             },
-            rings: rings.map(|((bone, count), hidden)| Rings { bone, count, hidden }).collect(),
             longer: Vec::new(),
             checking: None,
             paper,
@@ -401,9 +365,7 @@ impl GridDesigner {
         if let Some(axis) = mirrored {
             symmetry::check(&folding, &layers, axis).map_err(GridDesignError::Internal)?;
         }
-        let (extra, ring_layers) =
-            rings::creases(tree, &placement, &folding, &layers, mirrored, &self.rings);
-        let mut lines = rings::join(folding.strokes(Some(&layers)), &extra);
+        let mut lines = folding.strokes(Some(&layers));
         if let Some(cut) = cut {
             lines = wide::widen(&lines, folding.side, cut).map_err(GridDesignError::Internal)?;
         }
@@ -432,9 +394,8 @@ impl GridDesigner {
             longer: self.longer.clone(),
             folding,
             layers,
-            ring_layers,
         };
-        if self.rings.is_empty() && cut.is_none() {
+        if cut.is_none() {
             return Ok(Some(design));
         }
         let job = FlatLayerJob::new(&design.pattern, LayerParams::default())

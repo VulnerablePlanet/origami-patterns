@@ -11,7 +11,7 @@ use nalgebra::{Point2, Rotation2, Vector2};
 
 use crate::tree_ops::{OpError, BODY, SAME_PLACE};
 use crate::tree_parts::BODY_NAME;
-use crate::tree_sketch::{Rings, SketchEdge, SketchError, TreeSketch};
+use crate::tree_sketch::{SketchEdge, SketchError, TreeSketch};
 
 /// Direcciones que se prueban para un hueso nuevo, repartidas en la vuelta entera.
 const DIRECTIONS: usize = 72;
@@ -189,26 +189,6 @@ impl TreeSketch {
         Ok(())
     }
 
-    /// Los anillos del hueso que sostiene `i`, y los de su pareja con `symmetric`. `None` los quita.
-    pub fn set_part_rings(
-        &mut self,
-        i: usize,
-        rings: Option<Rings>,
-        symmetric: bool,
-    ) -> Result<(), OpError> {
-        let bone = self.bone_of(i).ok_or(OpError::BodyIsNotABranch)?;
-        let twin = self.other_side(i).filter(|_| symmetric).and_then(|t| self.bone_of(t));
-        for b in std::iter::once(bone).chain(twin) {
-            self.edges[b].rings = rings;
-        }
-        Ok(())
-    }
-
-    /// Los anillos del hueso que sostiene `i`.
-    pub fn part_rings(&self, i: usize) -> Option<Rings> {
-        self.edges[self.bone_of(i)?].rings
-    }
-
     /// Quita `i` con todo lo que cuelga de él, y su pareja con `symmetric`.
     pub fn remove_part(&mut self, i: usize, symmetric: bool) -> Result<usize, OpError> {
         if self.parent(i).is_none() {
@@ -259,10 +239,10 @@ impl TreeSketch {
         for &n in &branch {
             next.nodes[n] = origin + Rotation2::new(turn) * (self.nodes[n] - anchor);
         }
-        next.edges[bone] = SketchEdge { a: to, b: i, ..self.edges[bone] };
+        next.edges[bone] = SketchEdge { a: to, b: i };
         if let Some((t, twin_to, pairs)) = mirrored {
             let bone = self.bone_of(t).ok_or(OpError::BodyIsNotABranch)?;
-            next.edges[bone] = SketchEdge { a: twin_to, b: t, ..self.edges[bone] };
+            next.edges[bone] = SketchEdge { a: twin_to, b: t };
             for (n, t) in pairs {
                 next.nodes[t] = self.reflected(next.nodes[n]);
             }
@@ -325,46 +305,16 @@ mod tests {
         assert!(!serde_json::to_string(&plain).unwrap().contains("names"));
     }
 
-    /// Los anillos son del hueso: siguen en él aunque cambien los números, el cuerpo o de dónde
-    /// cuelga, y el archivo los guarda.
+    /// El ancho del cuerpo se guarda con el árbol, y uno imposible no se admite ni en el archivo.
     #[test]
-    fn rings_follow_their_bone() {
-        let three = Rings::new(3, 50);
+    fn the_body_width_is_kept_in_the_file() {
         let mut s = dog();
-        s.set_part_rings(at(&s, "tail"), three, true).unwrap();
-        s.set_part_rings(at(&s, "hind leg (left)"), Rings::new(2, 100), true).unwrap();
-        assert_eq!(s.part_rings(at(&s, "hind leg (right)")), Rings::new(2, 100));
-        assert_eq!(s.part_rings(at(&s, "leg (right)")), None);
-        assert!(s.set_part_rings(0, three, true).is_err(), "el cuerpo no tiene hueso");
-
-        s.remove_part(at(&s, "leg (left)"), true).unwrap();
-        s.rehang(at(&s, "tail"), 0, true).unwrap();
-        assert_eq!(s.part_rings(at(&s, "tail")), three);
-        let copy = s.duplicate_branch(at(&s, "tail")).unwrap();
-        assert_eq!(s.part_rings(copy), three, "una copia es igual que el original");
-        s.set_body(at(&s, "tail")).unwrap();
-        assert_eq!(s.edges().iter().filter(|e| e.rings == three).count(), 2);
-
-        let text = serde_json::to_string(&s).unwrap();
-        // Solo los huesos: las posiciones giradas pierden el último decimal en `serde_json`.
-        assert_eq!(serde_json::from_str::<TreeSketch>(&text).unwrap().edges(), s.edges());
-        for bad in [
-            text.replace(r#""count":3"#, r#""count":99"#),
-            text.replacen(r#""bone":"#, r#""bone":9"#, 1),
-        ] {
-            assert!(bad != text && serde_json::from_str::<TreeSketch>(&bad).is_err(), "{bad}");
-        }
-        assert!(!serde_json::to_string(&dog()).unwrap().contains("rings"));
-
-        assert!(!text.contains("body_width"));
+        assert!(!serde_json::to_string(&s).unwrap().contains("body_width"));
         assert!(s.set_body_width(Some(2.5)) && !s.set_body_width(Some(f64::NAN)));
         assert!(!s.set_body_width(Some(0.0)));
         let text = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<TreeSketch>(&text).unwrap().body_width(), Some(2.5));
         assert!(serde_json::from_str::<TreeSketch>(&text.replace("2.5", "-2.5")).is_err());
-        assert!([Rings::new(0, 50), Rings::new(7, 50), Rings::new(1, 5), Rings::new(1, 101)]
-            .iter()
-            .all(Option::is_none));
     }
 
     #[test]

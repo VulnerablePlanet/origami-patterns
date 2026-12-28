@@ -27,7 +27,7 @@ use crate::import::document_from_crease_pattern;
 use data::grammar::{self, GrammarParams};
 use engine::box_pleating::accordion_strip;
 use engine::cp::{CreaseAssignment, CreasePattern};
-use engine::grid_design::{GridDesignOptions, GridDesigner, RingsAsked};
+use engine::grid_design::{GridDesignOptions, GridDesigner};
 use engine::molecule::universal_molecule;
 use engine::planar::SegmentAssignment;
 use engine::tree::{Tree, TreeEdge};
@@ -293,8 +293,6 @@ pub struct TreePattern {
     pub length_error: f64,
     /// ¿Salió simétrico? `None` si no se pidió o el árbol no lo es.
     pub symmetric: Option<bool>,
-    /// Capas del montón más grueso que forman los anillos; 0 si no hay.
-    pub ring_layers: usize,
     /// Las puntas del tronco que un cuerpo ancho ha obligado a alargar, y cuántas unidades de rejilla.
     pub longer: Vec<(String, u32)>,
 }
@@ -325,15 +323,7 @@ impl TreePatternJob {
         // Un cuerpo ancho se abre por el eje: sin simetría no lo hay.
         let symmetric = symmetric || sketch.body_width().is_some();
         let options = GridDesignOptions { symmetric, ..Default::default() };
-        let rings: Vec<RingsAsked> = (0..)
-            .zip(sketch.edges())
-            .filter_map(|(bone, e)| {
-                let r = e.rings?;
-                let hidden = f64::from(r.hidden_percent()) / 100.0;
-                Some(RingsAsked { bone, count: r.count(), hidden })
-            })
-            .collect();
-        let designer = GridDesigner::with_rings(&tree, paper, options, &rings)
+        let designer = GridDesigner::new(&tree, paper, options)
             .map_err(|e| GeneratorError::Engine(e.to_string()))?;
         let mut designer = match drawn_twins(sketch) {
             Some(twins) => designer.with_twins(twins),
@@ -378,7 +368,6 @@ impl TreePatternJob {
                             document,
                             grid,
                             length_error: design.length_error,
-                            ring_layers: design.ring_layers,
                             longer: design
                                 .longer
                                 .iter()
