@@ -330,3 +330,31 @@ fn una_parte_se_segmenta_con_anillos() {
         assert_eq!(retouch(&doc, json!([bad])).unwrap_err().code, ErrorCode::InvalidInput);
     }
 }
+
+/// GARANTIZA que el ancho del cuerpo se pide al dibujar, al retocar o al diseñar, y se ve en el árbol.
+#[test]
+fn el_cuerpo_puede_ser_ancho() {
+    let width = |doc: &EditorDocument| view(doc).tree.unwrap().body_width;
+    assert_eq!(width(&dog()), None);
+    let doc = retouch(&dog(), json!([{"op": "set_body_width", "width": 3}])).unwrap();
+    assert_eq!(width(&doc), Some(3.0));
+    let (made, summary) =
+        compute::design_from_tree(&doc, &FigureRequest::default(), || true).unwrap();
+    assert!(compute::validate(&made).locally_flat_foldable);
+    assert_eq!((summary.symmetric, width(&made)), (Some(true), Some(3.0)));
+    // Las patas de atrás miden 2 y la cola 1, pero la raíz puede estar en la cadera.
+    assert!(summary.made_longer.is_empty(), "{:?}", summary.made_longer);
+
+    // Pedirlo al diseñar cuenta igual con el árbol ya dibujado.
+    let req = FigureRequest { body_width: Some(2.0), ..Default::default() };
+    let (made, _) = compute::design_from_tree(&dog(), &req, || true).unwrap();
+    assert_eq!(width(&made), Some(2.0));
+    assert_eq!(width(&retouch(&doc, json!([{"op": "set_body_width"}])).unwrap()), None);
+
+    let bad = retouch(&doc, json!([{"op": "set_body_width", "width": 0}])).unwrap_err();
+    assert_eq!(bad.code, ErrorCode::InvalidInput);
+    let odd = retouch(&doc, json!([{"op": "remove", "part": "tail"}])).unwrap();
+    let error = compute::design_from_tree(&odd, &FigureRequest::default(), || true).unwrap_err();
+    assert_eq!(error.code, ErrorCode::InvalidInput);
+    assert!(error.message.contains("cola"), "{}", error.message);
+}

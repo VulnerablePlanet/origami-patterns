@@ -179,6 +179,8 @@ pub fn flap_views(doc: &EditorDocument) -> Vec<FlapView> {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct TreeView {
     pub tips: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body_width: Option<f64>,
     pub bones: Vec<BoneView>,
 }
 
@@ -211,6 +213,7 @@ pub fn tree_view(doc: &EditorDocument) -> Option<TreeView> {
     });
     (!tree.is_empty()).then(|| TreeView {
         tips: (0..tree.nodes().len()).filter(|&i| tree.degree(i) == 1).count(),
+        body_width: tree.body_width(),
         bones: bones.collect(),
     })
 }

@@ -76,7 +76,42 @@ y con traspasos. Con escamas no se ha medido.
 
 ## Propuesta
 
-1. **Ancho del cuerpo**: en el árbol, un valor para el tronco, en las mismas unidades que las longitudes. El
+1. **Ancho del cuerpo** (HECHO, ver abajo): en el árbol, un valor para el tronco, en las mismas unidades que las longitudes. El
    generador busca colocaciones que dejen esa franja, y si no caben lo dice.
 2. **Escamas**: columnas por filas sobre ese ancho.
 3. Afinar cabeza y cola, solo si al verlo plegado hace falta.
+
+## Lo que se hizo con el ancho del cuerpo
+
+El árbol tiene un ancho del cuerpo, en las mismas unidades que las longitudes. `engine/src/grid_design/wide.rs`
+hace la franja y el resolvedor general comprueba la figura entera antes de darla. Admite anillos.
+
+Medido con los 34 árboles simétricos de los bancos que tienen una punta en cada extremo del tronco, de 4 a 16
+puntas (`cargo test -p engine --test grid_wide_test -- --ignored --nocapture`):
+
+| Ancho | Salen | Tamaño de la figura, mediana | El peor |
+|---|---|---|---|
+| 3 | 34 de 34 | 77 % | 50 % |
+| 5 | 34 de 34 | 63 % | 43 % |
+
+El que más tarda, 4,1 s. Las cuatro figuras de este estudio (`wide_study motor`), en rejilla:
+
+| Figura | Estrecho | 3 | 5 | 7 |
+|---|---|---|---|---|
+| Tortuga | 4 | 6 | 8 | 10 |
+| Pangolín | 10 | 12 | 12 | 12 |
+| Perro | 10 | 12 | 14 | 16 |
+| Escarabajo | 10 | 10 | 14 | 20 |
+
+El ancho del cuerpo es el de la franja más una unidad: cada mitad de la figura pone media.
+
+Lo que se aprendió al pasarlo por los bancos:
+
+- **La raíz importa.** Vista desde un nodo del tronco, una pata estorba al eje si es más larga que el tronco que
+  queda más allá de ella. Se prueban todos los nodos del tronco como raíz.
+- **Cuando ninguna vale**, se alarga la cabeza o la cola lo justo y se dice. En los bancos pasó en 1 de 34.
+- **La cabeza y la cola no van siempre pegadas al borde.** Dejarlas entrar en el papel, y separarlas más de lo justo,
+  bajó la suma de rejillas de 1818 a 1174.
+
+Falta una punta en cada extremo del tronco: sin cola, por ejemplo, no hay por dónde seguir la espalda, y el
+programa pide añadirla.

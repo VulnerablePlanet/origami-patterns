@@ -187,6 +187,11 @@ pub struct FigureRequest {
     /// found makes the figure smaller, leaves spare paper and is slower to fold. Default: the
     /// smallest that works.
     pub min_grid: Option<u32>,
+    /// How wide the trunk is, from head to tail, in the units of the lengths: a flat back with the legs
+    /// on its sides (a pangolin, a turtle, a beetle). It needs a left-right symmetric figure with one
+    /// part at each end of the trunk, like a head and a tail, and it costs paper. Default: narrow, or
+    /// what the drawn tree says.
+    pub body_width: Option<f64>,
 }
 
 /// A figure to draw as a stick figure only, for the user to review.
@@ -196,6 +201,10 @@ pub struct FigureRequest {
 pub struct SketchRequest {
     /// The bones, each after the one it grows from.
     pub parts: Vec<PartSpec>,
+    /// How wide the trunk is, from head to tail, in the units of the lengths: a flat back with the legs
+    /// on its sides (a pangolin, a turtle, a beetle). It needs a left-right symmetric figure with one
+    /// part at each end of the trunk, like a head and a tail, and it costs paper. Default: narrow.
+    pub body_width: Option<f64>,
 }
 
 fn sketch(parts: &[PartSpec]) -> Result<TreeSketch, ToolError> {
@@ -231,6 +240,14 @@ fn is_part(node: &str, name: &str) -> bool {
     node == name || [true, false].iter().any(|&left| node == sided(name, left))
 }
 
+pub(crate) fn set_width(sketch: &mut TreeSketch, width: Option<f64>) -> Result<(), ToolError> {
+    if sketch.set_body_width(width) {
+        return Ok(());
+    }
+    let (low, high) = (TreeSketch::BODY_WIDTHS.start(), TreeSketch::BODY_WIDTHS.end());
+    Err(ToolError::invalid(format!("body_width va de {low} a {high}")))
+}
+
 fn small_enough(sketch: &TreeSketch) -> Result<(), ToolError> {
     if sketch.nodes().len() > MAX_TREE_NODES {
         return Err(ToolError::invalid(format!("una figura admite hasta {MAX_TREE_NODES} nodos")));
@@ -247,12 +264,19 @@ pub fn sketch_figure(
     doc: &EditorDocument,
     req: &SketchRequest,
 ) -> Result<(EditorDocument, SkeletonSummary), ToolError> {
-    let sketch = sketch(&req.parts)?;
+    let mut sketch = sketch(&req.parts)?;
+    set_width(&mut sketch, req.body_width)?;
     let bones = req.parts.iter().map(|p| Bone { name: p.name.clone(), length: p.length }).collect();
     let summary = SkeletonSummary { tips: tips(&sketch), bones };
     let mut next = doc.clone();
     next.set_tree(sketch);
     Ok((next, summary))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Longer {
+    pub part: String,
+    pub units: u32,
 }
 
 /// Cómo salió el diseño, para que el agente se lo cuente al usuario y sepa qué ajustar.
@@ -269,6 +293,10 @@ pub struct DesignSummary {
     /// Con anillos: las capas del montón más grueso que forman, para avisar al usuario.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ring_layers: Option<usize>,
+    /// Con el cuerpo ancho: las puntas del tronco que salen más largas de lo pedido, porque las patas
+    /// lo eran más que ellas, y cuántas unidades de rejilla. Se meten hacia dentro al plegar.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub made_longer: Vec<Longer>,
     /// Dónde quedó cada punta en el papel.
     pub flaps: Vec<FlapView>,
 }
@@ -286,7 +314,7 @@ pub fn design_from_tree(
     req: &FigureRequest,
     mut keep_going: impl FnMut() -> bool,
 ) -> Result<(EditorDocument, DesignSummary), ToolError> {
-    let sketch = match &req.parts {
+    let mut sketch = match &req.parts {
         Some(parts) => sketch(parts)?,
         None if doc.tree().is_empty() => {
             return Err(ToolError::invalid(
@@ -295,6 +323,9 @@ pub fn design_from_tree(
         }
         None => doc.tree().clone(),
     };
+    if req.body_width.is_some() {
+        set_width(&mut sketch, req.body_width)?;
+    }
     small_enough(&sketch)?;
     let paper = req.paper_size.unwrap_or_else(|| doc.paper_size());
     // Un árbol a medias o un papel imposible: cosa de los argumentos, no de la geometría.
@@ -325,6 +356,7 @@ pub fn design_from_tree(
         symmetric: made.symmetric,
         length_error_percent: (1000.0 * made.length_error).round() / 10.0,
         ring_layers: (made.ring_layers > 0).then_some(made.ring_layers),
+        made_longer: made.longer.into_iter().map(|(part, units)| Longer { part, units }).collect(),
         flaps: flap_views(&made.document),
     };
     let mut next = made.document;

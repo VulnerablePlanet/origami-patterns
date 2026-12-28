@@ -6,7 +6,7 @@
 //! lados: la franja es la espalda y las patas salen de sus bordes. En el papel cuadrado, la franja
 //! ocupa lo que las puntas dejen libre a los lados.
 //!
-//! `cargo run -p editor-core --example wide_study [ancho|escamas|3d]`
+//! `cargo run -p editor-core --example wide_study [ancho|escamas|3d|motor]`
 
 use std::time::{Duration, Instant};
 
@@ -19,7 +19,9 @@ use engine::flat_layers::job::{FlatLayerJob, FlatLayers, JobStatus, LayerParams}
 use engine::fold_track::{FoldTrackJob, FoldTrackParams, StageMode, TrackStep};
 use engine::grid_design::folding::UnitCrease;
 use engine::grid_design::layers::solve;
-use engine::grid_design::{design_on_grid, Folding, GridDesignOptions, GridTree, Placement};
+use engine::grid_design::{
+    design_on_grid, Folding, GridDesignError, GridDesignOptions, GridDesigner, GridTree, Placement,
+};
 use engine::planar::{planarize_with_border, PlanarError, Segment, SegmentAssignment};
 use engine::tree::{Tree, TreeEdge};
 
@@ -273,6 +275,7 @@ fn left_half(all: &Folding, cut: i32) -> Folding {
     }
     Folding {
         side,
+        columns: cut..side / 2,
         face_of,
         owner_of: mine.iter().map(|&t| all.owner_of[t]).collect(),
         cell_of: mine.iter().map(|&t| all.cell_of[t]).collect(),
@@ -525,6 +528,35 @@ fn widths(figure: &Figure) -> String {
     out
 }
 
+/// Lo mismo con el generador de la aplicación, que nació de este prototipo.
+fn engine(figure: &Figure) -> String {
+    let tree = figure.tree(false);
+    let mut twins: Vec<usize> = (0..tree.node_count()).collect();
+    figure.pairs.iter().for_each(|&(a, b)| twins.swap(a, b));
+    let run = |width: Option<f64>| {
+        let start = Instant::now();
+        let mut job =
+            GridDesigner::new(&tree, 1.0, GridDesignOptions::default())?.with_twins(twins.clone());
+        if let Some(width) = width {
+            job = job.with_body_width(&tree, width)?;
+        }
+        loop {
+            if let Some(done) = job.step(&mut || true) {
+                return done.map(|d| (d.grid, d.longer, start.elapsed().as_millis()));
+            }
+        }
+    };
+    let mut out = figure.name.to_string();
+    for width in [None, Some(1.0), Some(3.0), Some(5.0), Some(7.0)] {
+        let text = match run(width) {
+            Ok((grid, longer, ms)) => format!("rejilla {grid}, alargadas {longer:?}, {ms} ms"),
+            Err(e) => GridDesignError::to_string(&e),
+        };
+        out += &format!("\n  cuerpo {width:?}: {text}");
+    }
+    out
+}
+
 fn scales(figure: &Figure) -> String {
     let tree = GridTree::new(&figure.tree(true));
     let margin = 2;
@@ -589,7 +621,8 @@ type Measure = fn(&Figure) -> String;
 fn main() {
     let only = std::env::args().nth(1).unwrap_or_default();
     let all = figures();
-    let parts: [(&str, Measure); 3] = [("ancho", widths), ("escamas", scales), ("3d", track)];
+    let parts: [(&str, Measure); 4] =
+        [("ancho", widths), ("escamas", scales), ("3d", track), ("motor", engine)];
     for (part, measure) in parts {
         if !only.is_empty() && only != part {
             continue;

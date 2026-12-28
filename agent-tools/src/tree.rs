@@ -10,7 +10,7 @@ use nalgebra::Point2;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::compute::{RingSpec, MAX_TREE_NODES};
+use crate::compute::{set_width, RingSpec, MAX_TREE_NODES};
 use crate::error::{ErrorCode, ToolError};
 
 /// Las coordenadas de la imagen van de 0 a esto en cada lado: a los modelos se les da mejor que
@@ -182,6 +182,11 @@ pub enum TreeOp {
         part: String,
         rings: Option<RingSpec>,
     },
+    /// How wide the trunk is, from head to tail, in the units of the lengths (see body_width in
+    /// design_from_tree). Without width, narrow again.
+    SetBodyWidth {
+        width: Option<f64>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
@@ -259,6 +264,7 @@ fn apply(tree: &mut TreeSketch, op: &TreeOp, symmetric: bool) -> Result<(), Tool
             let rings = rings.map(RingSpec::rings).transpose()?;
             tree.set_part_rings(i, rings, symmetric).map_err(|e| not_body(part, e))
         }
+        TreeOp::SetBodyWidth { width } => set_width(tree, *width),
         TreeOp::Rename { part, name } => {
             free_name(tree, name)?;
             let i = find(tree, part, symmetric)?;

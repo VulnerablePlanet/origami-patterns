@@ -355,6 +355,13 @@ mod tests {
             assert!(bad != text && serde_json::from_str::<TreeSketch>(&bad).is_err(), "{bad}");
         }
         assert!(!serde_json::to_string(&dog()).unwrap().contains("rings"));
+
+        assert!(!text.contains("body_width"));
+        assert!(s.set_body_width(Some(2.5)) && !s.set_body_width(Some(f64::NAN)));
+        assert!(!s.set_body_width(Some(0.0)));
+        let text = serde_json::to_string(&s).unwrap();
+        assert_eq!(serde_json::from_str::<TreeSketch>(&text).unwrap().body_width(), Some(2.5));
+        assert!(serde_json::from_str::<TreeSketch>(&text.replace("2.5", "-2.5")).is_err());
         assert!([Rings::new(0, 50), Rings::new(7, 50), Rings::new(1, 5), Rings::new(1, 101)]
             .iter()
             .all(Option::is_none));

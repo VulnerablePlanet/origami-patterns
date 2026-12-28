@@ -134,6 +134,30 @@ mod tests {
         }
     }
 
+    /// Un cuerpo ancho deja las patas a los lados de la espalda, y cada aleta se encuentra en el papel.
+    #[test]
+    fn a_wide_body_keeps_its_flaps() {
+        let mut tree = dog();
+        assert!(tree.set_body_width(Some(3.0)));
+        for paper in [1.0, 21.0] {
+            let made = tree_pattern(&tree, paper).unwrap();
+            let cp = made.document.to_crease_pattern().unwrap();
+            let bad = engine::flat_fold::local_flat_foldability_check(&cp, 1e-9);
+            assert!(bad.is_ok(), "{paper}: {bad:?}");
+            assert_eq!(made.symmetric, Some(true));
+            let flaps = made.document.flaps();
+            assert_eq!(flaps.len(), 6);
+            let at = |name: &str| flaps.iter().find(|f| f.name == name).unwrap().tip[0] / paper;
+            assert!((at("head") - 0.5).abs() < 1e-9);
+            // Tres unidades de cuerpo: dos de franja y media de cada lado.
+            let apart = (at("leg (left)") - at("leg (right)")).abs() * f64::from(made.grid);
+            assert!(apart > 2.0, "{apart}");
+        }
+        // Sin una cola no hay por dónde seguir la espalda, y se dice.
+        tree.remove_part(tree.find("tail").unwrap(), true).unwrap();
+        assert!(tree_pattern(&tree, 1.0).unwrap_err().to_string().contains("cola"));
+    }
+
     /// El cuadrado ES la aleta: el plegado de verdad da cada celda de dentro a esa punta, y a la
     /// altura que le toca.
     #[test]

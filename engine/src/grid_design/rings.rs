@@ -12,7 +12,7 @@
 //! Que la figura entera pliegue con ellos lo comprueba después el resolvedor de capas, que no sabe
 //! nada de esto. Medidas y límites en `docs/estudio-texturas.md`.
 
-use super::folding::{cell_height, corners};
+use super::folding::cell_height;
 use super::placement::chebyshev;
 use super::{Axis, Folding, GridTree, Layers, Placement};
 use crate::planar::Segment;
@@ -181,39 +181,33 @@ fn contour(
         let from = tips().map(|(a, &l)| 2 * tree.depth[l] - chebyshev(p, a.map(|c| 2 * c)));
         FINE * from.max().unwrap_or(0)
     };
-    let side = folding.side;
     let mut pieces = Vec::new();
-    for cy in 0..side {
-        for cx in 0..side {
-            for which in 0..2 {
-                let t = 2 * (cy * side + cx) as usize + which;
-                if !beyond[folding.owner_of[t] as usize] {
-                    continue;
-                }
-                let at = corners(cx, cy, which).map(|p| (p, g(p)));
-                // En un triángulo la altura es lineal y sube de 0 a 1 entre dos vértices vecinos.
-                let mut cut = Vec::new();
-                for (i, j) in [(0, 1), (1, 2), (2, 0)] {
-                    let ((p, hp), (q, hq)) = (at[i], at[j]);
-                    if (hp < height) != (hq < height) {
-                        let along = (height - hp) / (hq - hp).signum();
-                        cut.push([0, 1].map(|k| FINE * p[k] + along * (q[k] - p[k])));
-                    }
-                }
-                if let [p, q] = cut[..] {
-                    let vertical = p[0] == q[0];
-                    let k = usize::from(vertical);
-                    let face = folding.face_of[t];
-                    pieces.push(Piece {
-                        vertical,
-                        line: p[1 - k],
-                        face,
-                        from: p[k].min(q[k]),
-                        to: p[k].max(q[k]),
-                        mountain: folding.flipped[face as usize] == other_way,
-                    });
-                }
+    for t in 0..folding.face_of.len() {
+        if !beyond[folding.owner_of[t] as usize] {
+            continue;
+        }
+        let at = folding.corners(t).map(|p| (p, g(p)));
+        // En un triángulo la altura es lineal y sube de 0 a 1 entre dos vértices vecinos.
+        let mut cut = Vec::new();
+        for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+            let ((p, hp), (q, hq)) = (at[i], at[j]);
+            if (hp < height) != (hq < height) {
+                let along = (height - hp) / (hq - hp).signum();
+                cut.push([0, 1].map(|k| FINE * p[k] + along * (q[k] - p[k])));
             }
+        }
+        if let [p, q] = cut[..] {
+            let vertical = p[0] == q[0];
+            let k = usize::from(vertical);
+            let face = folding.face_of[t];
+            pieces.push(Piece {
+                vertical,
+                line: p[1 - k],
+                face,
+                from: p[k].min(q[k]),
+                to: p[k].max(q[k]),
+                mountain: folding.flipped[face as usize] == other_way,
+            });
         }
     }
     pieces.sort_unstable();

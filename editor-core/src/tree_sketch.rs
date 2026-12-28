@@ -170,6 +170,8 @@ pub struct TreeSketch {
     pub(crate) edges: Vec<SketchEdge>,
     /// Cómo se llama cada nodo («head»), o vacío. Siempre uno por nodo.
     pub(crate) names: Vec<String>,
+    /// Ver [`TreeSketch::set_body_width`].
+    body_width: Option<f64>,
 }
 
 /// El boceto tal como va en el archivo: posiciones y pares de nodos.
@@ -183,6 +185,8 @@ struct TreeSketchFile {
     /// Solo los huesos que los tienen.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     rings: Vec<RingsFile>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    body_width: Option<f64>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -200,6 +204,7 @@ impl From<TreeSketch> for TreeSketchFile {
         });
         TreeSketchFile {
             rings: rings.collect(),
+            body_width: s.body_width,
             nodes: s.nodes.iter().map(|p| [p.x, p.y]).collect(),
             bones: s.edges.iter().map(|e| [e.a, e.b]).collect(),
             names: if s.names.iter().all(String::is_empty) { Vec::new() } else { s.names },
@@ -229,6 +234,9 @@ impl TryFrom<TreeSketchFile> for TreeSketch {
             sketch.edges.get_mut(r.bone).ok_or("anillos en un hueso que no existe")?.rings =
                 Some(rings);
         }
+        if !sketch.set_body_width(file.body_width) {
+            return Err("ancho del cuerpo fuera de rango".to_string());
+        }
         Ok(sketch)
     }
 }
@@ -236,6 +244,24 @@ impl TryFrom<TreeSketchFile> for TreeSketch {
 impl TreeSketch {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Los anchos del cuerpo que se admiten.
+    pub const BODY_WIDTHS: std::ops::RangeInclusive<f64> = 0.1..=1000.0;
+
+    /// El ancho del tronco, de la cabeza a la cola, en las mismas unidades que las longitudes: una
+    /// espalda lisa con las patas a los lados. `None` = estrecho, como sale siempre. `false` si no está
+    /// en [`Self::BODY_WIDTHS`].
+    pub fn set_body_width(&mut self, width: Option<f64>) -> bool {
+        let fits = width.is_none_or(|w| Self::BODY_WIDTHS.contains(&w));
+        if fits {
+            self.body_width = width;
+        }
+        fits
+    }
+
+    pub fn body_width(&self) -> Option<f64> {
+        self.body_width
     }
 
     pub fn nodes(&self) -> &[Point2<f64>] {

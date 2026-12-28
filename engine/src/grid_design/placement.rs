@@ -6,6 +6,7 @@
 //! órdenes al azar en rejillas cada vez mayores y se queda con la primera que cabe.
 
 use super::symmetry::{fits, half_contour, Axis, Mirror};
+use super::wide::Spine;
 use super::{GridDesignError, GridTree};
 
 /// Repartos que se prueban en cada tamaño de rejilla antes de pasar al siguiente. Los del borde
@@ -67,7 +68,7 @@ pub fn place(
     seed: u64,
     keep_going: &mut dyn FnMut() -> bool,
 ) -> Result<Placement, GridDesignError> {
-    search(tree, style, from, seed, keep_going, |grid, random| match style {
+    search(tree, style, from..=MAX_GRID, seed, keep_going, |grid, random| match style {
         Style::Compact => compact(tree, grid, random),
         Style::Border => around(tree, grid, random),
     })
@@ -84,7 +85,7 @@ pub fn place_mirrored(
     keep_going: &mut dyn FnMut() -> bool,
 ) -> Result<(Placement, Axis), GridDesignError> {
     let twin = mirror.tips(tree);
-    search(tree, style, from, seed, keep_going, |grid, random| {
+    search(tree, style, from..=MAX_GRID, seed, keep_going, |grid, random| {
         let axis = if random.below(2) == 0 { Axis::Middle } else { Axis::Diagonal };
         let tips = match style {
             Style::Compact => compact_mirrored(tree, &twin, axis, grid, random),
@@ -95,11 +96,130 @@ pub fn place_mirrored(
     .map(|(grid, (tips, axis))| (Placement { grid, tips }, axis))
 }
 
+/// Como [`place_mirrored`] respecto a la recta vertical, dejando libres `cut` medias unidades a cada
+/// lado y con el eje plegado en línea recta. El árbol es el de [`super::wide::roots`].
+pub(super) fn place_wide(
+    tree: &GridTree,
+    mirror: &Mirror,
+    cut: i32,
+    style: Style,
+    grids: std::ops::RangeInclusive<i32>,
+    seed: u64,
+    keep_going: &mut dyn FnMut() -> bool,
+) -> Result<Placement, GridDesignError> {
+    let twin = mirror.tips(tree);
+    // Con las puntas del tronco en el eje, el papel es par.
+    let grids = (cut + 2).max(*grids.start())..=*grids.end();
+    search(tree, style, grids, seed, keep_going, |grid, random| {
+        (grid % 2 == 0)
+            .then(|| beside_the_spine(tree, mirror, &twin, style, grid, cut, random))
+            .flatten()
+    })
+    .map(|(grid, tips)| Placement { grid, tips })
+}
+
+/// El tronco en el eje vertical y las patas por parejas: cada una donde más aprovecha o, con
+/// [`Style::Border`], por el borde del papel que quedará al recortar los lados, en el orden en que
+/// salen del tronco.
+fn beside_the_spine(
+    tree: &GridTree,
+    mirror: &Mirror,
+    twin: &[usize],
+    style: Style,
+    grid: i32,
+    cut: i32,
+    random: &mut Random,
+) -> Option<Vec<[i32; 2]>> {
+    let mut ends: Vec<usize> = (0..twin.len()).filter(|&i| i == twin[i]).collect();
+    if random.below(2) == 0 {
+        ends.reverse();
+    }
+    let &[a, b] = &ends[..] else { return None };
+    // Las puntas del tronco, a lo justo o con papel de sobra en medio, y pegadas al borde o no.
+    let apart = tree.between[a][b];
+    let mut upto = |most: i32| random.below(most as usize + 1) as i32;
+    let (y, z) = match upto(3) {
+        0 => (0, grid),
+        1 => (0, apart),
+        _ => {
+            let y = upto(grid - apart);
+            (y, y + apart + upto(grid - apart - y))
+        }
+    };
+    let depth = |i: usize| tree.depth[tree.leaves[i]];
+    let spine = Spine::new(grid, [(y, depth(a)), (z, depth(b))]);
+    let mut placed = vec![(a, [grid / 2, y]), (b, [grid / 2, z])];
+
+    let margin = (cut + 1) / 2;
+    let ok = |i: usize, p: [i32; 2], placed: &[(usize, [i32; 2])]| {
+        fits(tree, placed, (i, p), (twin[i], [grid - p[0], p[1]])) && spine.clear(p, depth(i))
+    };
+    if style == Style::Border {
+        let mut order = half_contour(tree, mirror, &mut |n| random.below(n));
+        if tree.leaves[a] != mirror.spine[0] {
+            order.reverse();
+        }
+        let mut path: Vec<[i32; 2]> = (margin..grid / 2).rev().map(|x| [x, 0]).collect();
+        path.extend((1..grid).map(|y| [margin, y]));
+        path.extend((margin..grid / 2).map(|x| [x, grid]));
+        let inward = random.below(2) == 0;
+        let mut s = 0;
+        for i in order {
+            while !ok(i, *path.get(s)?, &placed) {
+                s += 1;
+            }
+            let mut p = path[s];
+            if inward && random.below(3) == 0 {
+                let inset = (margin + 1 + random.below(MAX_INSET) as i32).min(grid / 2 - 1);
+                let q = [p[0].max(inset), p[1]];
+                if ok(i, q, &placed) {
+                    p = q;
+                }
+            }
+            put(&mut placed, (i, twin[i]), p, Axis::Middle, grid);
+        }
+        return Some(in_order(placed));
+    }
+    let mut order: Vec<usize> = (0..twin.len()).filter(|&i| i < twin[i]).collect();
+    for i in (1..order.len()).rev() {
+        order.swap(i, random.below(i + 1));
+    }
+    let mut best = Vec::new();
+    for &i in &order {
+        best.clear();
+        let mut best_score = -1;
+        for x in margin..=grid / 2 {
+            for y in 0..=grid {
+                let edges = i32::from(x == margin) + i32::from(y == 0 || y == grid);
+                let p = [x, y];
+                if !ok(i, p, &placed) {
+                    continue;
+                }
+                let tight =
+                    placed.iter().filter(|(k, at)| chebyshev(p, *at) == tree.between[i][*k]);
+                let score = 2 * edges + tight.count() as i32;
+                if score > best_score {
+                    best_score = score;
+                    best.clear();
+                }
+                if score == best_score {
+                    best.push(p);
+                }
+            }
+        }
+        if best.is_empty() {
+            return None;
+        }
+        put(&mut placed, (i, twin[i]), best[random.below(best.len())], Axis::Middle, grid);
+    }
+    Some(in_order(placed))
+}
+
 /// Prueba repartos en rejillas cada vez mayores hasta que uno cabe.
 fn search<T>(
     tree: &GridTree,
     style: Style,
-    from: i32,
+    grids: std::ops::RangeInclusive<i32>,
     seed: u64,
     keep_going: &mut dyn FnMut() -> bool,
     mut attempt: impl FnMut(i32, &mut Random) -> Option<T>,
@@ -110,7 +230,7 @@ fn search<T>(
         Style::Border => BORDER_TRIES,
     };
     let smallest = tree.between.iter().flatten().copied().max().unwrap_or(1);
-    for grid in smallest.max(from)..=MAX_GRID {
+    for grid in smallest.max(*grids.start())..=*grids.end() {
         for _ in 0..tries {
             if !keep_going() {
                 return Err(GridDesignError::Cancelled);

@@ -15,7 +15,7 @@ igual para el chat integrado y para los agentes externos: usan las mismas herram
 | No puede | Hace falta |
 |---|---|
 | Diseñar en papel que no sea cuadrado | Investigación: el generador supone un cuadrado |
-| Un cuerpo ancho, con escamas | Estudiado y viable: `docs/estudio-zonas-anchas.md` |
+| Escamas sobre el cuerpo ancho | Estudiado y viable: `docs/estudio-zonas-anchas.md` |
 
 ## Lo que NO debe poder, a propósito (ADR-0017)
 
@@ -24,11 +24,12 @@ capa bloqueada. Si se añade exportar, que sea pidiendo confirmación en la vent
 
 ## Orden propuesto
 
-1. Ancho del cuerpo en el árbol.
-2. Escamas sobre ese ancho.
+1. Escamas sobre el cuerpo ancho.
 
 ## Hecho
 
+- Cuerpo ancho: `body_width` al dibujar o diseñar y `set_body_width` en `edit_tree`. El resultado dice si
+  hubo que alargar la cabeza o la cola. El usuario lo tiene en el panel del árbol.
 - Anillos en cualquier parte del árbol, para que parezca segmentada: `rings` al dibujarla y `set_rings`
   en `edit_tree`. El resultado dice cuántas capas juntan. El usuario los tiene en el panel del árbol.
 - Cada fallo de `validate` y `assign_folds` trae sus líneas, sus ángulos y hacia dónde tendría que ir

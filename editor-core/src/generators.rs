@@ -295,6 +295,8 @@ pub struct TreePattern {
     pub symmetric: Option<bool>,
     /// Capas del montón más grueso que forman los anillos; 0 si no hay.
     pub ring_layers: usize,
+    /// Las puntas del tronco que un cuerpo ancho ha obligado a alargar, y cuántas unidades de rejilla.
+    pub longer: Vec<(String, u32)>,
 }
 
 /// Del ÁRBOL DIBUJADO al patrón, por plegado en rejilla ([`engine::grid_design`]), como trabajo
@@ -320,6 +322,8 @@ impl TreePatternJob {
             return Err(GeneratorError::InvalidParams(format!("papel finito y > 0; {paper}")));
         }
         let tree = sketch.to_tree().map_err(|e| GeneratorError::Engine(e.to_string()))?;
+        // Un cuerpo ancho se abre por el eje: sin simetría no lo hay.
+        let symmetric = symmetric || sketch.body_width().is_some();
         let options = GridDesignOptions { symmetric, ..Default::default() };
         let rings: Vec<RingsAsked> = (0..)
             .zip(sketch.edges())
@@ -331,11 +335,17 @@ impl TreePatternJob {
             .collect();
         let designer = GridDesigner::with_rings(&tree, paper, options, &rings)
             .map_err(|e| GeneratorError::Engine(e.to_string()))?;
+        let mut designer = match drawn_twins(sketch) {
+            Some(twins) => designer.with_twins(twins),
+            None => designer,
+        };
+        if let Some(width) = sketch.body_width() {
+            designer = designer
+                .with_body_width(&tree, width)
+                .map_err(|e| GeneratorError::InvalidParams(e.to_string()))?;
+        }
         Ok(TreePatternJob {
-            designer: match drawn_twins(sketch) {
-                Some(twins) => designer.with_twins(twins),
-                None => designer,
-            },
+            designer,
             names: (0..sketch.nodes().len()).map(|i| sketch.handle(i)).collect(),
         })
     }
@@ -369,6 +379,11 @@ impl TreePatternJob {
                             grid,
                             length_error: design.length_error,
                             ring_layers: design.ring_layers,
+                            longer: design
+                                .longer
+                                .iter()
+                                .map(|&(n, by)| (self.names[n].clone(), by.unsigned_abs()))
+                                .collect(),
                             symmetric: self
                                 .designer
                                 .is_symmetric()
