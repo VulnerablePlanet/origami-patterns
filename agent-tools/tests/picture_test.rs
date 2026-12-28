@@ -46,7 +46,7 @@ fn yellow([r, g, b]: [u8; 3]) -> bool {
 
 fn look(doc: &EditorDocument, ask: Value) -> Result<Shot, agent_tools::ToolError> {
     let ask: PictureRequest = serde_json::from_value(ask).unwrap();
-    let made = picture(doc, &ask)?;
+    let made = picture(doc, &ask, || true)?;
     Ok(Shot { notes: made.notes, pixels: Pixmap::decode_png(&made.png).unwrap() })
 }
 

@@ -10,12 +10,13 @@ use formats::style::{stroke_for_element, ExportProfile, Stroke as Role};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use tiny_skia::{
-    Color, LineCap, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, StrokeDash, Transform,
+    Color, FillRule, LineCap, Paint, Path, PathBuilder, Pixmap, Rect, Stroke, StrokeDash, Transform,
 };
 
 use crate::compute;
 use crate::edit::Pt;
 use crate::error::{ErrorCode, ToolError};
+use crate::fold::{self, Solved};
 use crate::view::{flap_views, rounded, Region};
 
 /// Lado mayor de la imagen, en píxeles: se distinguen los pliegues y cuesta poco leerla.
@@ -32,6 +33,9 @@ const CROWDED: usize = 400;
 const INK: [u8; 3] = [0, 0, 0];
 const UNASSIGNED: [u8; 3] = [0x1f, 0x99, 0x3d];
 const GLOW: [u8; 3] = [0xff, 0xd5, 0x33];
+/// La cara del papel y su dorso.
+const FACE: [u8; 3] = [0xfb, 0xf3, 0xdc];
+const BACK: [u8; 3] = [0x9c, 0xbc, 0xe0];
 const TROUBLE: [u8; 3] = [0xf5, 0x7c, 0x00];
 /// Zonas vecinas, con tonos distintos.
 const TINTS: [[u8; 3]; 6] = [
@@ -52,20 +56,35 @@ pub enum Subject {
     Pattern,
     /// The stick figure, with every joint numbered.
     Tree,
+    /// The figure folded flat, with the layers that are really on top.
+    Folded,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+#[schemars(inline)]
+pub enum Seen {
+    #[default]
+    Front,
+    /// What the back shows, NOT mirrored: every point keeps its coordinates.
+    Back,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields, default)]
 pub struct PictureRequest {
     pub what: Subject,
-    /// Zoom into this area of the paper, such as the region of a flap (default: all of it).
+    /// Zoom into this area of the paper, such as the region of a flap (default: all of it). With
+    /// what=folded, an area of the folded figure.
     pub region: Option<Region>,
     /// Ids of lines to highlight in yellow.
     pub highlight: Vec<ElementId>,
-    /// Tint and number the area of each flap.
+    /// Tint and number the area of each flap. With what=folded, number where each tip is.
     pub flaps: bool,
     /// Circle and number the points that do not fold flat, as validate finds them.
     pub problems: bool,
+    /// Only for what=folded: the side you look from.
+    pub from: Seen,
 }
 
 /// Un número de la imagen y la parte de la figura que es.
@@ -107,6 +126,9 @@ pub struct Notes {
     pub problems: Option<Troubles>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parts: Option<Vec<Label>>,
+    /// Capas de papel donde más hay, en la figura plegada.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub most_layers: Option<usize>,
 }
 
 pub struct Picture {
@@ -114,8 +136,17 @@ pub struct Picture {
     pub notes: Notes,
 }
 
-pub fn picture(doc: &EditorDocument, ask: &PictureRequest) -> Result<Picture, ToolError> {
+/// `going` corta el cálculo de las capas, que solo hace falta para la figura plegada.
+pub fn picture(
+    doc: &EditorDocument,
+    ask: &PictureRequest,
+    mut going: impl FnMut() -> bool,
+) -> Result<Picture, ToolError> {
+    if ask.from != Seen::Front && ask.what != Subject::Folded {
+        return Err(ToolError::invalid("from es solo de la figura plegada (what=folded)"));
+    }
     match ask.what {
+        Subject::Folded => folded(doc, ask, &mut going),
         Subject::Pattern => pattern(doc, ask),
         Subject::Tree => {
             if *ask != (PictureRequest { what: Subject::Tree, ..Default::default() }) {
@@ -226,6 +257,78 @@ fn troubles(doc: &EditorDocument, side: f64, canvas: &mut Canvas) -> Troubles {
     out
 }
 
+/// La figura plegada: en cada zona, el papel que queda encima, y una línea donde cambia.
+fn folded(
+    doc: &EditorDocument,
+    ask: &PictureRequest,
+    going: &mut dyn FnMut() -> bool,
+) -> Result<Picture, ToolError> {
+    if ask.problems || !ask.highlight.is_empty() {
+        return Err(ToolError::invalid("highlight y problems son del patrón, no de la figura"));
+    }
+    let Solved { figure, layers } = fold::solve(doc, going)?;
+    let whole = fold::bounds(figure.at.iter().copied(), figure.side());
+    let region = ask.region.unwrap_or(whole);
+    let least = CLOSEST * figure.side();
+    let (w, h) = (region.max.x - region.min.x, region.max.y - region.min.y);
+    let touches = region.min.x < whole.max.x
+        && region.max.x > whole.min.x
+        && region.min.y < whole.max.y
+        && region.max.y > whole.min.y;
+    if !(touches && w >= least && h >= least && w.max(h) <= 10.0 * figure.side()) {
+        return Err(ToolError::invalid(format!(
+            "region debe tocar la figura, que va de ({}, {}) a ({}, {}), y medir al menos {least} \
+             por lado",
+            whole.min.x, whole.min.y, whole.max.x, whole.max.y
+        )));
+    }
+    let mut canvas = Canvas::new(region)?;
+    let (graph, sheets) = (layers.graph(), figure.sheets());
+    let front = ask.from == Seen::Front;
+    // Las pilas van de delante a atrás.
+    let top = |cell: usize| {
+        let stack = &layers.state.stacks[cell];
+        if front { stack.first() } else { stack.last() }.map(|&f| f as usize)
+    };
+    for (cell, points) in graph.cells_points.iter().enumerate() {
+        let Some(face) = top(cell) else { continue };
+        let color = if figure.shows_back(face) == front { BACK } else { FACE };
+        canvas.polygon(points.iter().map(|&i| graph.points[i].into()), color);
+    }
+    for (ends, cells) in graph.segments_points.iter().zip(&graph.segments_cells) {
+        let sheet = |c: usize| top(c).map(|f| sheets[f]);
+        let same = matches!(cells[..], [a, b] if sheet(a) == sheet(b));
+        if !same && cells.iter().any(|&c| top(c).is_some()) {
+            let [a, b] = ends.map(|i| graph.points[i].into());
+            canvas.line((a, b), INK, 1.8, false);
+        }
+    }
+    let flaps = ask.flaps.then(|| {
+        let mut taken: Vec<engine::refold::P> = Vec::new();
+        let label = |(i, flap): (usize, &editor_core::flaps::Flap)| {
+            if let Some(face) = figure.face_at(flap.tip) {
+                let tip = figure.map(face).apply(flap.tip);
+                // Las puntas suelen caer unas sobre otras: sus números, en columna.
+                let close = |q: &&engine::refold::P| {
+                    (q[0] - tip[0]).hypot(q[1] - tip[1]) * canvas.scale < 30.0
+                };
+                let below = taken.iter().filter(close).count();
+                canvas.badge(tip.into(), (0.0, 32.0 * below as f32), i + 1, INK);
+                taken.push(tip);
+            }
+            Label { number: i + 1, name: flap.name.clone() }
+        };
+        doc.flaps().iter().enumerate().map(label).collect()
+    });
+    let most = layers.state.stacks.iter().map(Vec::len).max();
+    canvas.finish(
+        figure.side(),
+        "the figure folded flat, in its own coordinates (area), which fold_figure uses. cream = front \
+         of the paper, blue = back of the paper, black = edge of a layer. Only what is on top shows",
+        |notes| (notes.flaps, notes.most_layers) = (flaps, most),
+    )
+}
+
 fn tree(doc: &EditorDocument) -> Result<Picture, ToolError> {
     let tree = doc.tree();
     if tree.is_empty() {
@@ -328,6 +431,23 @@ impl Canvas {
         self.stroke(path.finish(), color, width, dashed);
     }
 
+    /// Sin suavizar: entre dos zonas vecinas no debe asomar el fondo.
+    fn polygon(&mut self, points: impl Iterator<Item = (f64, f64)>, color: [u8; 3]) {
+        let mut path = PathBuilder::new();
+        for (i, p) in points.enumerate() {
+            let (x, y) = self.at(p);
+            if i == 0 {
+                path.move_to(x, y);
+            } else {
+                path.line_to(x, y);
+            }
+        }
+        path.close();
+        let Some(path) = path.finish() else { return };
+        let fill = Paint { anti_alias: false, ..paint(color) };
+        self.map.fill_path(&path, &fill, FillRule::Winding, Transform::identity(), None);
+    }
+
     fn area(&mut self, region: Region, color: [u8; 3]) {
         let (left, bottom) = self.at((region.min.x, region.min.y));
         let (right, top) = self.at((region.max.x, region.max.y));
@@ -391,6 +511,7 @@ impl Canvas {
             flaps: None,
             problems: None,
             parts: None,
+            most_layers: None,
         };
         fill(&mut notes);
         Ok(Picture { png, notes })

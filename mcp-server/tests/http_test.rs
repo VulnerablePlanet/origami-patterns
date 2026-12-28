@@ -231,6 +231,7 @@ fn el_agente_descubre_las_herramientas() {
         "draw_tree",
         "edit_document",
         "edit_tree",
+        "fold_figure",
         "generate_pattern",
         "get_document",
         "history",

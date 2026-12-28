@@ -68,6 +68,8 @@ Encogen el papel en las dos direcciones, así que sus pliegues tendrían que seg
 hoja, como en la manera 2. Además, un Miura plegado plano queda reducido a un paquete: su relieve
 solo se ve a medio abrir.
 
+> Las recetas de este estudio ya no son el camino para las texturas: ver `doblar-la-figura.md`.
+
 ## Propuesta
 
 1. **Anillos por aleta** (HECHO, ver abajo): el usuario o el agente dice en qué parte, cuántos y cuánto se esconde. El programa

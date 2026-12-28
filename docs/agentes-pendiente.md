@@ -8,14 +8,13 @@ igual para el chat integrado y para los agentes externos: usan las mismas herram
 | No puede | Hoy | Hace falta |
 |---|---|---|
 | Ver el 3D como imagen | `simulate_3d` da medidas y sitios | Capturar la vista de la ventana |
-| Saber si la figura entera pliega plana sin abrir el 3D | `validate` es local; `simulate_3d` sí lo dice, en la ventana | Exponer el cálculo de la figura con capas, con plazo |
 
 ## Diseñar
 
 | No puede | Hace falta |
 |---|---|
 | Diseñar en papel que no sea cuadrado | Investigación: el generador supone un cuadrado |
-| Escamas sobre el cuerpo ancho | Estudiado y viable: `docs/estudio-zonas-anchas.md` |
+| Quitar grosor antes de dar textura: las patas de una figura diseñada juntan decenas de capas | Investigación en el generador |
 
 ## Lo que NO debe poder, a propósito (ADR-0017)
 
@@ -24,10 +23,15 @@ capa bloqueada. Si se añade exportar, que sea pidiendo confirmación en la vent
 
 ## Orden propuesto
 
-1. Escamas sobre el cuerpo ancho.
+1. Probar `fold_figure` con un modelo real y ver qué texturas consigue.
 
 ## Hecho
 
+- `fold_figure`: el modelo dobla la figura ya plegada por la línea que quiera, tantas veces como quiera, y
+  salen los pliegues del papel. No hay texturas de catálogo: escamas, placas o segmentos los inventa él.
+  Detalles y límites en `docs/doblar-la-figura.md`.
+- `view_picture` con `what=folded`: la figura plegada con lo que queda encima, por delante y por detrás. Si
+  no pliega entera, lo dice.
 - Cuerpo ancho: `body_width` al dibujar o diseñar y `set_body_width` en `edit_tree`. El resultado dice si
   hubo que alargar la cabeza o la cola. El usuario lo tiene en el panel del árbol.
 - Anillos en cualquier parte del árbol, para que parezca segmentada: `rings` al dibujarla y `set_rings`

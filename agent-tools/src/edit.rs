@@ -779,7 +779,7 @@ fn require_editable(doc: &EditorDocument, ids: &[ElementId]) -> Result<(), ToolE
     Ok(())
 }
 
-fn document_error(e: DocumentError) -> ToolError {
+pub(crate) fn document_error(e: DocumentError) -> ToolError {
     match e {
         DocumentError::LayerLocked(layer) => ToolError::new(
             ErrorCode::Locked,

@@ -281,6 +281,7 @@ pub fn tool_label(name: &str) -> &str {
         "draw_tree" => "Dibujar el esqueleto",
         "edit_tree" => "Retocar el árbol",
         "assign_folds" => "Calcular montes y valles",
+        "fold_figure" => "Doblar la figura",
         "validate" => "Comprobar los pliegues",
         "suggest_fixes" => "Buscar qué falta",
         "accept_fixes" => "Arreglar el patrón",

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use agent_tools::compute::{self, FigureRequest, GenerateRequest, SketchRequest};
 use agent_tools::edit::{apply_edits, EditOp};
+use agent_tools::fold::{self, FoldStep};
 use agent_tools::picture::{self, PictureRequest};
 use agent_tools::repair;
 use agent_tools::tree::{self, SkeletonRequest, TreeEditRequest};
@@ -57,9 +58,24 @@ everything smaller and the folding much slower, so go above 10 only if the figur
 Example, a pangolin: [{\"name\":\"head\",\"length\":2},{\"name\":\"front leg\",\"length\":2,\"pair\":true},\
 {\"name\":\"hips\",\"length\":3},{\"name\":\"hind leg\",\"from\":\"hips\",\"length\":2,\"pair\":true},\
 {\"name\":\"tail\",\"from\":\"hips\",\"length\":5}]\n\
-- For a segmented part (armored tail, insect abdomen, ringed horn) give it rings, 2 to 4, in the \
-tree. They cost paper and thickness: use them on one or two parts, only if they identify the figure, \
-and tell the user the ring_layers of the result.\n\
+- Texture and shaping (scales, armor plates, segments, feathers, ribs, a pointed snout, bent legs) \
+are yours to invent for each figure, like a folder with the paper in hand. There are no presets, \
+and none is needed: fold_figure folds the FOLDED figure along any line, any layers, as many times \
+as you want.\n\
+  1. Plan it before design_from_tree: every pleat hides twice its depth, so lengthen the part, or \
+widen the body, by what the texture will eat.\n\
+  2. Look: view_picture with what=folded, from the front and from the back. Decide what the texture \
+must say about THIS animal: where it starts and ends, which way it overlaps, how its size changes \
+from neck to tail. Uneven spacing, depth and angle look alive; equal ones look like a machine.\n\
+  3. Fold a few, look again, correct. A pleat is a fold and then folding back what moved \
+(pieces \"last\"). Pleats that cross in two directions make scales: square if they cross at 90 \
+degrees, diamonds if they are oblique, plates if one direction is much wider. Reverse folds and \
+sinks (direction \"any\") narrow, bend or blunt a tip.\n\
+  4. If the paper would cross itself, the error says which fold and which layers. Think why, as a \
+folder would: something is trapped. Fold it earlier, choose other pieces or shape it another way.\n\
+  5. Twists, squashes and other folds that no single line makes: draw their creases on the paper \
+with edit_document, assign_folds, and look at what=folded to see if it is what you wanted.\n\
+  Thick stacks cannot be folded with real paper: tell the user the most_layers you reach.\n\
 - For an animal with a broad back (pangolin, turtle, beetle) set body_width; without it every part, \
 the trunk too, folds into a narrow strip. The head and the tail come out as wide as the body: say so, \
 and tell the user if made_longer lists a part.\n\
@@ -181,6 +197,20 @@ pub(crate) struct AssignArgs {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct FoldArgs {
+    /// One after another, all or nothing. Coordinates stay put during the call; if view_moved is true
+    /// in the result, look again before the next one.
+    folds: Vec<FoldStep>,
+    /// true = change nothing: only tell whether it folds and what it would look like in numbers.
+    #[serde(default)]
+    dry_run: bool,
+    /// Fail with a conflict unless the document still has this revision.
+    #[serde(default)]
+    expected_revision: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct FixArgs {
     /// The numbers from suggest_fixes, all or nothing.
     numbers: Vec<usize>,
@@ -263,14 +293,19 @@ impl Tools {
     }
 
     #[tool(
-        description = "Look at a picture of the crease pattern, or of the tree with what=tree. Zoom with region, highlight lines, number the flaps or circle the points that do not fold flat. The text next to the picture says what each number and color is, and in area which part of the paper it covers, to turn pixels into coordinates. It shows the open document, not the 3D view.",
+        description = "Look at a picture of the crease pattern, of the tree with what=tree, or of the figure folded flat with what=folded, which also proves that the whole figure folds.  Zoom with region, highlight lines, number the flaps or circle the points that do not fold flat. The text next to the picture says what each number and color is, and in area which part of the paper it covers, to turn pixels into coordinates.",
         annotations(title = "Look at the pattern", read_only_hint = true, open_world_hint = false)
     )]
     pub(crate) async fn view_picture(&self, Parameters(ask): Parameters<PictureRequest>) -> Answer {
         let work = async {
             let now = self.read().await?;
             let current = revision(&now.document);
-            let made = self.heavy(move |_| picture::picture(&now.document, &ask)).await?;
+            let made = self
+                .heavy(move |cancelled| {
+                    let going = || !cancelled.load(Ordering::Relaxed);
+                    picture::picture(&now.document, &ask, going)
+                })
+                .await?;
             let mut out = value(made.notes);
             out["revision"] = json!(current);
             Ok((out, base64::engine::general_purpose::STANDARD.encode(made.png)))
@@ -369,7 +404,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Retouch the current tree by naming its parts: change a length, add, remove, move or rename, or give it rings; or set the width of the body. Prefer it to sketch_figure when a tree exists: it keeps everything else, including what the user corrected. Parts are named as in tree of get_document. Both sides change together unless symmetric=false. Instant, one undo step, does not touch the creases: call design_from_tree without parts afterwards.",
+        description = "Retouch the current tree by naming its parts: change a length, add, remove, move or rename; or set the width of the body. Prefer it to sketch_figure when a tree exists: it keeps everything else, including what the user corrected. Parts are named as in tree of get_document. Both sides change together unless symmetric=false. Instant, one undo step, does not touch the creases: call design_from_tree without parts afterwards.",
         annotations(title = "Retouch tree", destructive_hint = false, open_world_hint = false)
     )]
     pub(crate) async fn edit_tree(&self, Parameters(args): Parameters<TreeEditArgs>) -> Answer {
@@ -398,6 +433,31 @@ impl Tools {
                 .await?;
             let mut out = changed(&saved);
             out["assignment"] = value(summary);
+            Ok(out)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Fold the already folded figure along any line, as with the paper in your hands, and get the creases that leaves on the pattern: pleats, scales, segments, reverse folds, sinks, narrowing, bending. Coordinates are those of view_picture with what=folded. What moves are whole pieces: all the paper beyond the line that hangs together; steps says how many there were and where they ended up. The whole figure is checked: if the paper would cross itself nothing changes, and the error says at which fold and which layers clash. One undo step.",
+        annotations(title = "Fold the figure", destructive_hint = false, open_world_hint = false)
+    )]
+    pub(crate) async fn fold_figure(&self, Parameters(args): Parameters<FoldArgs>) -> Answer {
+        let FoldArgs { folds, dry_run, expected_revision } = args;
+        let work = move |doc: EditorDocument, cancelled: &AtomicBool| {
+            fold::fold_figure(&doc, &folds, || !cancelled.load(Ordering::Relaxed))
+        };
+        answer(async {
+            if dry_run {
+                let now = self.expect(expected_revision.as_deref()).await?;
+                let current = revision(&now.document);
+                let (_, summary) = self.heavy(move |c| work(now.document, c)).await?;
+                let folded = value(summary);
+                return Ok(json!({ "applied": false, "revision": current, "folded": folded }));
+            }
+            let (saved, summary) = self.replace(expected_revision, work).await?;
+            let mut out = changed(&saved);
+            out["folded"] = value(summary);
             Ok(out)
         })
         .await
