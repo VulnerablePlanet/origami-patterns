@@ -27,6 +27,9 @@ capa bloqueada. Si se añade exportar, que sea pidiendo confirmación en la vent
 
 ## Hecho
 
+- Pausa antes del 3D: el chat para en el patrón 2D y pregunta. Si el patrón cambió en esa misma petición,
+  `simulate_3d` no se ejecuta y el modelo recibe que tiene que preguntar. Botones «Plegar en 3D» y «Ver el
+  patrón». A los agentes externos (MCP) solo se les pide en las instrucciones.
 - `fold_figure`: el modelo dobla la figura ya plegada por la línea que quiera, tantas veces como quiera, y
   salen los pliegues del papel. No hay texturas de catálogo: escamas, placas o segmentos los inventa él.
   Detalles y límites en `docs/doblar-la-figura.md`.
@@ -34,8 +37,6 @@ capa bloqueada. Si se añade exportar, que sea pidiendo confirmación en la vent
   no pliega entera, lo dice.
 - Cuerpo ancho: `body_width` al dibujar o diseñar y `set_body_width` en `edit_tree`. El resultado dice si
   hubo que alargar la cabeza o la cola. El usuario lo tiene en el panel del árbol.
-- Anillos en cualquier parte del árbol, para que parezca segmentada: `rings` al dibujarla y `set_rings`
-  en `edit_tree`. El resultado dice cuántas capas juntan. El usuario los tiene en el panel del árbol.
 - Cada fallo de `validate` y `assign_folds` trae sus líneas, sus ángulos y hacia dónde tendría que ir
   una línea para arreglarlo.
 - `edit_document` con `dry_run` enseña los fallos que tendría un cambio, sin aplicarlo.

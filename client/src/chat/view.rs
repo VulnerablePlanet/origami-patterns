@@ -138,6 +138,21 @@ impl ChatView {
         !self.busy && !failed && last == Some(true)
     }
 
+    /// ¿Hay un patrón nuevo o retocado que el usuario no ha pedido aún plegar en 3D?
+    pub fn pattern_waits(&self) -> bool {
+        let last = self.entries.iter().rev().find_map(|e| match e {
+            Entry::Tool { name, state: ToolState::Done } => match name.as_str() {
+                "design_from_tree" | "generate_pattern" | "fold_figure" | "edit_document"
+                | "assign_folds" | "accept_fixes" => Some(true),
+                "simulate_3d" | "sketch_figure" | "draw_tree" | "edit_tree" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        });
+        let failed = matches!(self.entries.last(), Some(Entry::Problem { .. }));
+        !self.busy && !failed && last == Some(true)
+    }
+
     /// Los comandos que casan con lo escrito. Vacío = no hay menú.
     pub fn slash_menu(&self) -> Vec<&'static Slash> {
         match commands::typing(&self.draft) {

@@ -33,7 +33,11 @@ pub const SKELETON: &str =
 
 /// Lo que se le dice cuando el árbol ya está como el usuario quiere.
 pub const GO_ON: &str = "El árbol está bien. Crea el patrón con el árbol tal como está ahora, \
-     comprueba que se pliega y dime cómo ha quedado.";
+     comprueba que pliega plano y dime cómo ha quedado. No lo pases a 3D: quiero revisarlo antes.";
+
+/// Lo que se le dice cuando el patrón 2D ya está como el usuario quiere.
+pub const FOLD_IT: &str = "El patrón está bien. Pliégalo en 3D tal como está ahora y dime cómo ha \
+     quedado.";
 
 pub const ALL: [Slash; 11] = [
     slash(

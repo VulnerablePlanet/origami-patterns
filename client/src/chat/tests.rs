@@ -239,7 +239,7 @@ fn con_el_arbol_dibujado_se_ofrece_seguir() {
     rig.settle();
 
     let mut asks = Vec::new();
-    go_on(&mut rig.view, &rig.providers, rig.route.as_ref(), &mut asks);
+    go_on(&mut rig.view, commands::GO_ON, &rig.providers, rig.route.as_ref(), &mut asks);
     assert_eq!(asks, [Ask::Do(send(commands::GO_ON))]);
     assert_eq!(rig.view.draft, "las patas más");
 
@@ -256,6 +256,29 @@ fn con_el_arbol_dibujado_se_ofrece_seguir() {
     tool(&mut rig, "edit_tree", true);
     rig.view.apply(Event::Ended(End::Done));
     assert!(rig.view.tree_waits(), "un árbol retocado también espera el visto bueno");
+}
+
+/// GARANTIZA que con el patrón recién hecho o retocado se ofrece plegarlo en 3D, y no antes ni después.
+#[test]
+fn con_el_patron_hecho_se_ofrece_el_3d() {
+    let mut rig = ready();
+    let turn = |rig: &mut Rig, name: &str| {
+        rig.view.sent(&send("x"));
+        rig.view.apply(Event::ToolStarted { name: name.into() });
+        rig.view.apply(Event::ToolFinished { ok: true });
+        assert!(!rig.view.pattern_waits(), "aún está contestando");
+        rig.view.apply(Event::Ended(End::Done));
+        (rig.view.tree_waits(), rig.view.pattern_waits())
+    };
+    assert_eq!(turn(&mut rig, "sketch_figure"), (true, false));
+    assert_eq!(turn(&mut rig, "design_from_tree"), (false, true));
+    assert_eq!(turn(&mut rig, "fold_figure"), (false, true));
+    assert_eq!(turn(&mut rig, "view_picture"), (false, true), "mirar no cambia nada");
+    let mut asks = Vec::new();
+    go_on(&mut rig.view, commands::FOLD_IT, &rig.providers, rig.route.as_ref(), &mut asks);
+    assert_eq!(asks, [Ask::Do(send(commands::FOLD_IT))]);
+    assert_eq!(turn(&mut rig, "simulate_3d"), (false, false));
+    assert_eq!(turn(&mut rig, "edit_document"), (false, true));
 }
 
 /// GARANTIZA que se cambia de modelo por su nombre a medias, y solo a uno que se pueda usar.

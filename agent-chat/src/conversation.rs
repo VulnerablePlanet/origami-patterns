@@ -64,7 +64,33 @@ pub(crate) struct Conversation {
     open: Option<(Reply, Vec<(Call, Outcome)>)>,
 }
 
+/// Las herramientas que cambian el patrón.
+const CHANGES: [&str; 7] = [
+    "accept_fixes",
+    "assign_folds",
+    "design_from_tree",
+    "edit_document",
+    "fold_figure",
+    "generate_pattern",
+    "history",
+];
+
+fn changes(call: &Call, outcome: &Outcome) -> bool {
+    let trial = call.input.as_ref().is_ok_and(|i| i["dry_run"] == true);
+    CHANGES.contains(&call.name.as_str()) && !outcome.is_error && !trial
+}
+
 impl Conversation {
+    /// ¿Ha cambiado el patrón desde lo último que dijo el usuario? Entonces aún no lo ha visto.
+    pub fn unseen_pattern(&self) -> bool {
+        let done = self.turns[self.last..].iter().flat_map(|t| match t {
+            Turn::Results(results) => &results[..],
+            _ => &[],
+        });
+        let now = self.open.iter().flat_map(|(_, results)| results);
+        done.chain(now).any(|(call, outcome)| changes(call, outcome))
+    }
+
     pub fn turns(&self) -> &[Turn] {
         &self.turns
     }

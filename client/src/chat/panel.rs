@@ -23,6 +23,8 @@ pub enum Ask {
     Settings,
     /// Ir a la pestaña Árbol.
     Tree,
+    /// Ir al patrón 2D.
+    Pattern,
     /// El formulario de un proveedor.
     Edit(String),
     AddProvider,
@@ -392,10 +394,16 @@ fn retry(view: &ChatView, providers: &Providers, route: Option<&Route>, asks: &m
     }
 }
 
-/// El árbol vale. Lo que se estuviera escribiendo se queda.
-fn go_on(view: &mut ChatView, providers: &Providers, route: Option<&Route>, asks: &mut Vec<Ask>) {
+/// Lo que esperaba el visto bueno vale. Lo que se estuviera escribiendo se queda.
+fn go_on(
+    view: &mut ChatView,
+    text: &str,
+    providers: &Providers,
+    route: Option<&Route>,
+    asks: &mut Vec<Ask>,
+) {
     if let Ok(route) = gate::check(view, providers, route) {
-        let text = commands::GO_ON.to_string();
+        let text = text.to_string();
         asks.push(Ask::Do(Command::Send { text, files: Vec::new(), route: route.clone() }));
     }
 }
@@ -538,13 +546,26 @@ fn messages(
         if view.tree_waits() {
             ui.horizontal_wrapped(|ui| {
                 if ui.add(icons::primary(ui, icons::PATTERN, "Crear el patrón")).clicked() {
-                    go_on(view, providers, route, asks);
+                    go_on(view, commands::GO_ON, providers, route, asks);
                 }
                 if ui.button(icons::with_text(icons::TREE, "Ver el árbol")).clicked() {
                     asks.push(Ask::Tree);
                 }
             });
             ui.weak("Corrígelo en la pestaña Árbol o pide aquí los cambios.");
+        }
+        if view.pattern_waits() {
+            ui.horizontal_wrapped(|ui| {
+                if ui.add(icons::primary(ui, icons::VIEW_3D, "Plegar en 3D")).clicked() {
+                    go_on(view, commands::FOLD_IT, providers, route, asks);
+                }
+                if ui.button(icons::with_text(icons::PATTERN, "Ver el patrón")).clicked() {
+                    asks.push(Ask::Pattern);
+                }
+            });
+            ui.weak(
+                "Antes puedes retocar el patrón 2D o pedir aquí escamas, texturas u otros cambios.",
+            );
         }
         let quiet =
             !matches!(view.entries().last(), Some(Entry::Tool { state: ToolState::Running, .. }));

@@ -41,7 +41,7 @@ fn dibuja_con_las_herramientas_y_contesta() {
     assert_eq!(first["fallbacks"], "default");
     assert_eq!(first["cache_control"]["type"], "ephemeral");
     assert_eq!(first["stream"], true);
-    assert_eq!(first["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(first["tools"].as_array().unwrap().len(), 15);
     assert!(first["tools"][0]["input_schema"]["properties"].is_object());
     // Solo se añade: lo anterior va idéntico, con su razonamiento firmado.
     for same in ["system", "tools"] {
@@ -268,6 +268,38 @@ fn un_modelo_desconocido_va_sin_extras() {
     assert!(body.get("output_config").is_none() && body.get("fallbacks").is_none());
     let Some(Event::Spent(spent)) = seen.last() else { panic!() };
     assert_eq!((spent.tokens, spent.unpriced), (110, 110), "no se inventa un precio");
+}
+
+/// GARANTIZA que un patrón recién cambiado no se pliega en 3D hasta que el usuario lo vea: se le dice
+/// al modelo que pregunte, y en la petición siguiente ya puede.
+#[test]
+fn antes_del_3d_se_pregunta() {
+    let mut rig = ready();
+    let say = |rig: &mut Rig, content, stop| {
+        rig.mock.push_message_stream(message(content, stop));
+    };
+    let fold = |id| json!([call(id, "simulate_3d", json!({}))]);
+    let ok = json!([{ "type": "text", "text": "¿Lo pliego?" }]);
+    let both =
+        json!([call("t1", "generate_pattern", miura()), call("t2", "simulate_3d", json!({}))]);
+    say(&mut rig, both, "tool_use");
+    say(&mut rig, fold("t3"), "tool_use");
+    say(&mut rig, ok.clone(), "end_turn");
+    rig.send("Haz un miura y pliégalo");
+    let (seen, end) = rig.finish();
+    assert_eq!(end, End::Done);
+    let started = Event::ToolStarted { name: "simulate_3d".into() };
+    assert!(!seen.contains(&started), "no es un fallo que enseñar");
+    let messages = rig.body(2)["messages"].clone();
+    for told in [&messages[2]["content"][1], &messages[4]["content"][0]] {
+        assert_eq!(told["is_error"], true);
+        assert!(told.to_string().contains("ask the user"), "{told}");
+    }
+
+    say(&mut rig, fold("t4"), "tool_use");
+    say(&mut rig, ok, "end_turn");
+    rig.send("Sí");
+    assert!(rig.finish().0.contains(&started));
 }
 
 /// GARANTIZA que el gasto por petición tiene techo.

@@ -27,6 +27,11 @@ const MAX_RETRIES: u32 = 3;
 /// Si el servicio pide esperar más, decide el usuario.
 const MAX_PAUSE: Duration = Duration::from_secs(30);
 
+/// Lo que se le contesta si quiere plegar en 3D un patrón que el usuario aún no ha visto.
+const NOT_YET: &str = "not yet: the pattern changed and the user has not reviewed it. Finish the \
+2D pattern, then ask the user whether to add or correct anything (texture, scales, lines) or fold \
+it in 3D, and stop. Call simulate_3d when they agree";
+
 const ROLE: &str = "\
 You are the assistant inside Origami Patterns, a desktop crease pattern editor. You work like a \
 professional origami designer: you turn what the user describes into a crease pattern that folds, \
@@ -36,8 +41,8 @@ chat does not render Markdown.\n\
 - Do the work with the tools instead of describing how to do it. Ask only when you cannot choose \
 a sensible default. The exception is a new figure: draw its tree and wait for the user to accept \
 it before making the pattern.\n\
-- After changing a pattern, check it with validate, and with simulate_3d when it should fold. \
-Report what the checks said, including failures. Never say a pattern folds if you did not check.\n\
+- After changing a pattern, check it with validate. Never go on to simulate_3d by yourself: \
+stop at the 2D pattern and ask first. Report what the checks said, including failures. Never say a pattern folds if you did not check.\n\
 - When the user attaches a picture of a figure, place its skeleton with draw_tree, each joint \
 where it is in the picture, say which tips you chose and what you could not see well, and let the \
 user correct it in the Tree tab. Make the pattern, with design_from_tree without parts, when they \
@@ -671,6 +676,11 @@ async fn turn(
         match answer.stop {
             Stop::Tools => {
                 for call in conversation.open(answer.reply) {
+                    if call.name == "simulate_3d" && conversation.unseen_pattern() {
+                        // No es un fallo que enseñar: el modelo pregunta y ya está.
+                        conversation.result(call, Outcome::error(NOT_YET));
+                        continue;
+                    }
                     out.send(Event::ToolStarted { name: call.name.clone() });
                     let outcome = run(tools, &call).await;
                     out.send(Event::ToolFinished { ok: !outcome.is_error });

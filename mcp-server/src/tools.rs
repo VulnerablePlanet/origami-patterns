@@ -44,6 +44,9 @@ their corrections. Read the names in tree of get_document. Use sketch_figure aga
 different figure.\n\
   4. When they agree, call design_from_tree WITHOUT parts, so it uses the tree with their \
 corrections. The result already has mountains and valleys and folds flat.\n\
+  5. STOP again at the 2D pattern: tell the user how it came out and ask whether they want to add \
+or correct something, such as scales or texture, or fold it in 3D. Do not call simulate_3d in the \
+same turn that changed the pattern; wait for their answer.\n\
 - The skeleton decides whether the model is recognizable, so think about the real anatomy before \
 drawing it:\n\
   1. Body: \"body\" is the shoulders. Give the trunk its own bone from \"body\" to \"hips\", then hang \
@@ -97,7 +100,7 @@ that matters. The picture shows proportions and mistakes at a glance; take exact
 ids from get_document.\n\
 - When the user says \"this\", look at session.selected in get_document.\n\
 - For tessellations use generate_pattern. For patterns you draw yourself: edit_document, then \
-assign_folds, then validate. simulate_3d folds any of them in the user's window.\n\
+assign_folds, then validate. simulate_3d folds any of them in the user's window, once the user agrees.\n\
 - An error with retryable=false will fail again with the same arguments.";
 
 /// Cálculos pesados a la vez, entre todos los agentes: el resto de la máquina es del usuario.
@@ -533,7 +536,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Fold the pattern in the 3D view of the user's window and wait for the result, in session.fold: complete, partial (the figure is right but not all the movement could be computed), unavailable (too hard to compute; not an error of the pattern) or pattern_error (it does not fold flat; places says where). motion tells how many stages are approximate, how much the paper crosses itself and how much it stretches. If fold.state is still 'computing', it goes on in the window: tell the user, and look later with get_document and elements=false.",
+        description = "Only when the user has agreed to go from the 2D pattern to 3D. Fold the pattern in the 3D view of the user's window and wait for the result, in session.fold: complete, partial (the figure is right but not all the movement could be computed), unavailable (too hard to compute; not an error of the pattern) or pattern_error (it does not fold flat; places says where). motion tells how many stages are approximate, how much the paper crosses itself and how much it stretches. If fold.state is still 'computing', it goes on in the window: tell the user, and look later with get_document and elements=false.",
         annotations(title = "Simulate in 3D", destructive_hint = false, open_world_hint = false)
     )]
     pub(crate) async fn simulate_3d(&self, Parameters(args): Parameters<RevisionArgs>) -> Answer {

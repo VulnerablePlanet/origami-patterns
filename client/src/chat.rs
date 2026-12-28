@@ -263,6 +263,9 @@ fn chat_ui(
             panel::Ask::Tree => {
                 actions.write(UiActionMsg(UiAction::StageTree));
             }
+            panel::Ask::Pattern => {
+                actions.write(UiActionMsg(UiAction::StagePattern));
+            }
             panel::Ask::Edit(id) => {
                 chat.edit(&id);
                 settings.open_at(Section::Models);
