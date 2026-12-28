@@ -41,7 +41,7 @@ fn dibuja_con_las_herramientas_y_contesta() {
     assert_eq!(first["fallbacks"], "default");
     assert_eq!(first["cache_control"]["type"], "ephemeral");
     assert_eq!(first["stream"], true);
-    assert_eq!(first["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(first["tools"].as_array().unwrap().len(), 16);
     assert!(first["tools"][0]["input_schema"]["properties"].is_object());
     // Solo se añade: lo anterior va idéntico, con su razonamiento firmado.
     for same in ["system", "tools"] {
@@ -332,4 +332,31 @@ fn claude_ve_el_dibujo() {
     assert!(content[0]["text"].as_str().unwrap().contains("legend"), "{result}");
     assert_eq!(content[1]["source"]["media_type"], "image/png");
     assert!(content[1]["source"]["data"].as_str().unwrap().starts_with("iVBORw0KGgo"));
+}
+
+/// GARANTIZA que no se gasta el dinero del usuario en repetir algo que no sale: a los seis fallos sin
+/// ningún avance se para y dice cuál fue el último, y al continuar hay otros seis.
+#[test]
+fn se_para_tras_varios_fallos_seguidos() {
+    let mut rig = ready();
+    let say = |rig: &mut Rig, calls| {
+        rig.mock.push_message_stream(message(calls, "tool_use"));
+    };
+    let fails =
+        || call("t", "edit_document", json!({ "operations": [{ "op": "delete", "ids": [999] }] }));
+    let reads = || call("r", "get_document", json!({ "elements": false }));
+    for _ in 0..2 {
+        say(&mut rig, json!([fails()]));
+    }
+    // Un cambio que sale bien empieza la cuenta de nuevo; mirar, no.
+    say(&mut rig, json!([call("g", "generate_pattern", miura())]));
+    for _ in 0..6 {
+        say(&mut rig, json!([reads(), fails()]));
+    }
+    rig.send("x");
+    let End::Failed(why) = rig.finish().1 else { panic!() };
+    assert!(why.text.contains("6 intentos"), "{why:?}");
+    assert!(why.detail.as_ref().unwrap().contains("999"), "{why:?}");
+    assert_eq!(why.fix, Fix::Retry);
+    assert!(rig.body(8).to_string().contains("999"), "llega al noveno paso");
 }

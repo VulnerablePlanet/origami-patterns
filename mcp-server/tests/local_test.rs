@@ -54,7 +54,7 @@ fn rig() -> (LocalTools, Arc<Mutex<EditorDocument>>) {
 async fn todas_las_herramientas_anunciadas_se_atienden() {
     let (tools, _) = rig();
     let all = tools.list();
-    assert_eq!(all.len(), 15);
+    assert_eq!(all.len(), 16);
     assert_eq!(all, tools.list(), "siempre en el mismo orden");
     for tool in all {
         assert!(!tool.description.is_empty(), "{}", tool.name);
@@ -127,4 +127,30 @@ async fn el_modelo_dobla_la_figura_y_la_mira() {
     let seen = tools.call("view_picture", json!({"what": "folded"})).await;
     assert_eq!(seen.images.len(), 1, "{}", seen.text);
     assert_eq!(read(&seen.text)["most_layers"], 3);
+}
+
+/// GARANTIZA que un modelo que no ve puede doblar con lo que lee: el punto de una hoja visible sirve
+/// para elegirla, y la definición de las herramientas no gasta en lo que no le dice nada.
+#[tokio::test]
+async fn sin_ver_tambien_se_dobla() {
+    let (tools, _) = rig();
+    let blank = json!({"pattern": {"type": "blank", "width": 2, "height": 2}});
+    assert!(!tools.call("generate_pattern", blank).await.is_error);
+    let read = |text: &str| serde_json::from_str::<Value>(text).unwrap();
+    let half = json!({"folds": [{"line": {"type": "bring", "point": {"x": 2, "y": 1}, "to": {"x": 0, "y": 1}}}]});
+    assert!(!tools.call("fold_figure", half).await.is_error);
+    let seen = read(&tools.call("read_figure", json!({})).await.text);
+    assert_eq!((&seen["most_layers"], &seen["visible"].as_array().unwrap().len()), (&json!(2), &1));
+    let point = seen["visible"][0]["point"].clone();
+    let line = json!({"type": "through", "a": {"x": 0.3, "y": 0}, "b": {"x": 0.3, "y": 2}, "moves": point});
+    let one = json!({"folds": [{"line": line, "pieces": {"front_at": [point]}}]});
+    let made = tools.call("fold_figure", one).await;
+    assert!(!made.is_error, "{}", made.text);
+
+    for tool in tools.list() {
+        let schema = tool.schema.to_string();
+        assert!(!schema.contains("\"format\"") && !schema.contains("$schema"), "{}", tool.name);
+        let told = schema.matches("Origin is the bottom-left").count();
+        assert!(told <= 1, "{}: {told} veces", tool.name);
+    }
 }

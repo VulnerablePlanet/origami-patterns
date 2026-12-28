@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::edit::Pt;
 use crate::error::{ErrorCode, ToolError};
+use crate::figure;
 use crate::problem::Explainer;
 pub use crate::problem::Problem;
 use crate::tree::{check_name, Bone, SkeletonSummary};
@@ -242,6 +243,11 @@ pub struct DesignSummary {
     pub made_longer: Vec<Longer>,
     /// Dónde quedó cada punta en el papel.
     pub flaps: Vec<FlapView>,
+    /// Capas de papel donde más hay, ya plegada.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub most_layers: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<&'static str>,
 }
 
 /// Tope de nodos. El plazo corta los cálculos largos; esto, los disparates.
@@ -293,6 +299,7 @@ pub fn design_from_tree(
         }
         other => other.map_err(generator_error)?,
     };
+    let most_layers = figure::thickness(&made.document);
     let summary = DesignSummary {
         tips: tips(&sketch),
         grid: made.grid,
@@ -300,6 +307,8 @@ pub fn design_from_tree(
         length_error_percent: (1000.0 * made.length_error).round() / 10.0,
         made_longer: made.longer.into_iter().map(|(part, units)| Longer { part, units }).collect(),
         flaps: flap_views(&made.document),
+        most_layers,
+        warning: most_layers.and_then(figure::warning),
     };
     let mut next = made.document;
     next.set_tree(sketch);

@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use agent_tools::compute::{self, FigureRequest, GenerateRequest, SketchRequest};
 use agent_tools::edit::{apply_edits, EditOp};
+use agent_tools::figure::{self, FigureQuery};
 use agent_tools::fold::{self, FoldStep};
 use agent_tools::picture::{self, PictureRequest};
 use agent_tools::repair;
@@ -67,7 +68,8 @@ and none is needed: fold_figure folds the FOLDED figure along any line, any laye
 as you want.\n\
   1. Plan it before design_from_tree: every pleat hides twice its depth, so lengthen the part, or \
 widen the body, by what the texture will eat.\n\
-  2. Look: view_picture with what=folded, from the front and from the back. Decide what the texture \
+  2. Look: read_figure gives the figure in numbers (tips, width and layers along it, what is on \
+top), and view_picture with what=folded, if you have it, shows it. From the front and from the back. Decide what the texture \
 must say about THIS animal: where it starts and ends, which way it overlaps, how its size changes \
 from neck to tail. Uneven spacing, depth and angle look alive; equal ones look like a machine.\n\
   3. Fold a few, look again, correct. A pleat is a fold and then folding back what moved \
@@ -77,8 +79,11 @@ sinks (direction \"any\") narrow, bend or blunt a tip.\n\
   4. If the paper would cross itself, the error says which fold and which layers. Think why, as a \
 folder would: something is trapped. Fold it earlier, choose other pieces or shape it another way.\n\
   5. Twists, squashes and other folds that no single line makes: draw their creases on the paper \
-with edit_document, assign_folds, and look at what=folded to see if it is what you wanted.\n\
-  Thick stacks cannot be folded with real paper: tell the user the most_layers you reach.\n\
+with edit_document, assign_folds, and read the figure to see if it is what you wanted.\n\
+  Thick stacks cannot be folded with real paper: tell the user the most_layers you reach. If a \
+result has a warning about thickness, tell them BEFORE folding any texture, and offer to simplify the \
+tree (fewer tips, shorter legs) or to texture only where there are few layers. If a fold does not \
+finish in time, do not insist with small variations.\n\
 - For an animal with a broad back (pangolin, turtle, beetle) set body_width; without it every part, \
 the trunk too, folds into a narrow strip. The head and the tail come out as wide as the body: say so, \
 and tell the user if made_longer lists a part.\n\
@@ -442,7 +447,29 @@ impl Tools {
     }
 
     #[tool(
-        description = "Fold the already folded figure along any line, as with the paper in your hands, and get the creases that leaves on the pattern: pleats, scales, segments, reverse folds, sinks, narrowing, bending. Coordinates are those of view_picture with what=folded. What moves are whole pieces: all the paper beyond the line that hangs together; steps says how many there were and where they ended up. The whole figure is checked: if the paper would cross itself nothing changes, and the error says at which fold and which layers clash. One undo step.",
+        description = "Read the figure folded flat, in numbers: where each tip ended up, its width and layers of paper at several slices, and the sheets on top seen from one side, each with a point on the figure and the same point on the paper. fold_figure uses these coordinates. Use it to plan texture or shaping and to check the result.",
+        annotations(
+            title = "Read the folded figure",
+            read_only_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub(crate) async fn read_figure(&self, Parameters(ask): Parameters<FigureQuery>) -> Answer {
+        answer(async {
+            let now = self.read().await?;
+            let current = revision(&now.document);
+            let read = move |cancelled: &AtomicBool| {
+                figure::read_figure(&now.document, &ask, || !cancelled.load(Ordering::Relaxed))
+            };
+            let mut out = value(self.heavy(read).await.map_err(too_thick)?);
+            out["revision"] = json!(current);
+            Ok(out)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Fold the already folded figure along any line, as with the paper in your hands, and get the creases that leaves on the pattern: pleats, scales, segments, reverse folds, sinks, narrowing, bending. Coordinates are those of read_figure. What moves are whole pieces: all the paper beyond the line that hangs together; steps says how many there were and where they ended up. The whole figure is checked: if the paper would cross itself nothing changes, and the error says at which fold and which layers clash. One undo step.",
         annotations(title = "Fold the figure", destructive_hint = false, open_world_hint = false)
     )]
     pub(crate) async fn fold_figure(&self, Parameters(args): Parameters<FoldArgs>) -> Answer {
@@ -454,11 +481,13 @@ impl Tools {
             if dry_run {
                 let now = self.expect(expected_revision.as_deref()).await?;
                 let current = revision(&now.document);
-                let (_, summary) = self.heavy(move |c| work(now.document, c)).await?;
+                let (_, summary) =
+                    self.heavy(move |c| work(now.document, c)).await.map_err(too_thick)?;
                 let folded = value(summary);
                 return Ok(json!({ "applied": false, "revision": current, "folded": folded }));
             }
-            let (saved, summary) = self.replace(expected_revision, work).await?;
+            let (saved, summary) =
+                self.replace(expected_revision, work).await.map_err(too_thick)?;
             let mut out = changed(&saved);
             out["folded"] = value(summary);
             Ok(out)
@@ -691,6 +720,23 @@ struct CancelOnDrop(Arc<AtomicBool>);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Un plazo vencido con la figura plegada casi siempre es por el grosor: repetirlo igual es tirar tiempo
+/// y dinero.
+fn too_thick(e: ToolError) -> ToolError {
+    match e.code {
+        ErrorCode::Timeout => ToolError {
+            retryable: false,
+            ..ToolError::new(
+                ErrorCode::Timeout,
+                "no dio tiempo a comprobar las capas: hay demasiado papel junto. No significa que no \
+                 quepa, y no se cambió nada. No lo repitas igual: prueba con menos dobleces y donde haya \
+                 menos capas, o explícaselo al usuario",
+            )
+        },
+        _ => e,
     }
 }
 

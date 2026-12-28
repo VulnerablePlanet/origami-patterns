@@ -235,6 +235,7 @@ fn el_agente_descubre_las_herramientas() {
         "generate_pattern",
         "get_document",
         "history",
+        "read_figure",
         "simulate_3d",
         "sketch_figure",
         "suggest_fixes",

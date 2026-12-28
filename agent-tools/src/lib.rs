@@ -19,6 +19,7 @@ pub mod compute;
 pub mod constrain;
 pub mod edit;
 pub mod error;
+pub mod figure;
 pub mod fold;
 pub mod picture;
 pub mod problem;

@@ -23,13 +23,19 @@ capa bloqueada. Si se añade exportar, que sea pidiendo confirmación en la vent
 
 ## Orden propuesto
 
-1. Probar `fold_figure` con un modelo real y ver qué texturas consigue.
+1. Quitar grosor en el generador: es lo que impide dar escamas a un animal con muchas puntas. El primer
+   intento con un modelo real (pangolín, DeepSeek, 2026-12-28) chocó con eso: 268 capas.
+2. Repetir la prueba con un modelo real, ahora que puede leer la figura sin verla.
 
 ## Hecho
 
 - Pausa antes del 3D: el chat para en el patrón 2D y pregunta. Si el patrón cambió en esa misma petición,
   `simulate_3d` no se ejecuta y el modelo recibe que tiene que preguntar. Botones «Plegar en 3D» y «Ver el
   patrón». A los agentes externos (MCP) solo se les pide en las instrucciones.
+- `read_figure`: la figura plegada en texto (puntas, ancho y capas a lo largo, qué se ve encima), para los
+  modelos que no ven. Antes doblaban a ciegas.
+- El diseño y los dobleces avisan si la figura es muy gruesa, para decírselo al usuario antes de gastar.
+- El plazo detiene de verdad el cálculo de capas, y el chat se para tras seis fallos seguidos.
 - `fold_figure`: el modelo dobla la figura ya plegada por la línea que quiera, tantas veces como quiera, y
   salen los pliegues del papel. No hay texturas de catálogo: escamas, placas o segmentos los inventa él.
   Detalles y límites en `docs/doblar-la-figura.md`.

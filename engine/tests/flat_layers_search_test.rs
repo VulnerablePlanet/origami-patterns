@@ -18,6 +18,7 @@ use engine::flat_layers::solver::{
     LayerProblem, LayerSearch, Propagator, PropagatorMemory,
 };
 use engine::flat_layers::state::{LayerState, StateError};
+use engine::flat_layers::variables::variable_index;
 use engine::flat_layers::{build_overlay, FlatInput, OverlayGraph};
 use engine::fold_state::{FoldFrame, FoldState};
 use engine::layer_order::{
@@ -1077,4 +1078,38 @@ fn el_overlay_del_job_se_trocea_en_varias_unidades_y_el_resultado_no_cambia() {
     let sliced = job.into_result().expect("terminó");
     let whole = run_to_end(job_of(&cp, marks, LayerParams::default()), u64::MAX);
     assert_eq!(format!("{sliced:?}"), format!("{whole:?}"));
+}
+
+/// GARANTIZA que la partición en componentes de un patrón grande se puede interrumpir a mitad (duraba
+/// hasta 19 s seguidos), sin que cambie el resultado ni la cuenta de unidades, de la que dependen los
+/// topes de otros cálculos.
+#[test]
+fn las_componentes_se_pueden_interrumpir() {
+    let cp = unit_grid(9);
+    let few = LayerParams { work_cap: Some(3), ..LayerParams::default() };
+    let mut job = job_of(&cp, unseeded(&cp), few);
+    while job.phase() < LayerPhase::Components {
+        assert_ne!(job.step(1), JobStatus::Done);
+    }
+    let (before, mut pauses) = (job.units_done(), 0);
+    while job.phase() == LayerPhase::Components {
+        assert_ne!(job.step(1), JobStatus::Done);
+        pauses += 1;
+    }
+    assert!(pauses > 2, "solo {pauses} pasos");
+    assert_eq!(job.units_done(), before + 1);
+    while job.step(1) != JobStatus::Done {}
+    let whole = run_to_end(job_of(&cp, unseeded(&cp), few), u64::MAX);
+    assert_eq!(format!("{:?}", job.into_result().unwrap()), format!("{whole:?}"));
+}
+
+/// GARANTIZA que la tabla de variables dice lo mismo que buscar en la lista.
+#[test]
+fn la_tabla_de_variables_es_la_lista() {
+    let p = pipeline(&unit_grid(4));
+    for a in 0..18 {
+        for b in 0..18 {
+            assert_eq!(p.problem.variable(a, b), variable_index(&p.problem.bf, a, b), "{a} {b}");
+        }
+    }
 }

@@ -54,6 +54,8 @@ pub(crate) enum Kind {
     NoImages,
     OutputLimit,
     Steps,
+    /// Muchos intentos seguidos sin conseguir nada.
+    Stuck,
     Rejected,
     Broken,
 }
@@ -136,6 +138,14 @@ impl Failure {
             ),
             Steps => (
                 format!("Me he parado tras {} pasos para no gastar de más.", crate::MAX_STEPS),
+                Fix::Retry,
+            ),
+            Stuck => (
+                format!(
+                    "Me he parado: han fallado {} intentos seguidos y seguir solo gastaría más. Puedes \
+                     continuar, o pedir algo más sencillo.",
+                    crate::MAX_FAILURES
+                ),
                 Fix::Retry,
             ),
             Rejected => (format!("{who} ha rechazado la petición."), Fix::Retry),

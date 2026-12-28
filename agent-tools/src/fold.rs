@@ -5,7 +5,7 @@ use editor_core::assign_apply::apply_assignment;
 use editor_core::document::{EditorDocument, ElementKind, FoldState};
 use engine::cp::{CreaseAssignment, CreasePattern};
 use engine::flat_layers::job::{
-    FlatLayers, JobStatus, LayerParams, SolvedLayers, Unsatisfiability,
+    FlatLayers, JobStatus, LayerParams, LayerPhase, SolvedLayers, Unsatisfiability,
 };
 use engine::mv_assign::{AssignOutcome, AssignParams, AssignStatus, MvAssignJob};
 use engine::planar::SegmentAssignment;
@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::edit::{document_error, Pt};
 use crate::error::{ErrorCode, ToolError};
+use crate::figure;
 use crate::view::{rounded, Region};
 
 /// Dobleces en una llamada: un plisado son dos.
@@ -65,7 +66,7 @@ pub enum Direction {
 #[serde(deny_unknown_fields)]
 #[schemars(inline)]
 pub struct FoldStep {
-    /// In coordinates of the FOLDED figure, as view_picture with what=folded shows them.
+    /// In coordinates of the FOLDED figure, as read_figure gives them.
     pub line: FoldLine,
     /// A piece moves whole: it is all the paper beyond the line that hangs together.
     #[serde(default)]
@@ -91,6 +92,8 @@ pub struct FoldSummary {
     pub figure: Region,
     /// Capas de papel donde más hay.
     pub most_layers: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<&'static str>,
     /// La figura se ha recolocado: las coordenadas de antes ya no valen.
     pub view_moved: bool,
     /// Las capas se pueden ordenar de más maneras; la imagen enseña una.
@@ -177,9 +180,18 @@ fn refused(e: RefoldError) -> ToolError {
     ToolError::new(code, e.to_string())
 }
 
+/// Cuánto se avanza antes de mirar si hay que parar: con muchas capas, UNA unidad de la búsqueda puede
+/// durar segundos; las demás son diminutas.
+fn units(phase: LayerPhase) -> u64 {
+    match phase {
+        LayerPhase::Search => 1,
+        _ => 64,
+    }
+}
+
 fn layers(figure: &Folded, going: &mut dyn FnMut() -> bool) -> Result<SolvedLayers, Fail> {
     let mut job = figure.layers(LayerParams::default());
-    while job.step(64) != JobStatus::Done {
+    while job.step(units(job.phase())) != JobStatus::Done {
         if !going() {
             return Err(Fail::Cancelled);
         }
@@ -255,9 +267,11 @@ pub fn fold_figure(
         steps.push(view);
     }
     let end = &stages[folds.len()];
-    let mut next = match settle(end, &mut going) {
-        Ok(next) => next,
-        Err(Fail::Impossible(_)) => return Err(first_that_fails(&stages, folds, &mut going)),
+    let (mut next, solved) = match settle(end, &mut going) {
+        Ok(settled) => settled,
+        Err(Fail::Impossible(sheets)) => {
+            return Err(first_that_fails(&stages, folds, sheets, &mut going));
+        }
         Err(other) => return Err(other.into()),
     };
     // Doblar no mueve las aletas de sitio en el papel.
@@ -265,13 +279,19 @@ pub fn fold_figure(
         next.set_flaps(doc.flaps().to_vec());
     }
 
-    let solved = solve(&next, &mut going)?;
+    // Con muchas capas es lo más caro: no se repite.
+    let solved = match solved {
+        Some(solved) => solved,
+        None => solve(&next, &mut going)?,
+    };
     let kept = Folded::new(&pattern(&next)?, end.hold).map_err(refused)?;
     let near = |(p, q): (&P, &P)| (p[0] - q[0]).hypot(p[1] - q[1]) < 1e-6 * kept.side();
+    let most_layers = solved.layers.state.stacks.iter().map(Vec::len).max().unwrap_or(1);
     let summary = FoldSummary {
         steps,
         figure: bounds(solved.figure.at.iter().copied(), kept.side()),
-        most_layers: solved.layers.state.stacks.iter().map(Vec::len).max().unwrap_or(1),
+        most_layers,
+        warning: figure::warning(most_layers),
         view_moved: !kept.at.iter().zip(&solved.figure.at).all(near),
         other_arrangements: solved.layers.solution.complete.iter().any(|c| !c)
             || solved.layers.states() > 1,
@@ -398,7 +418,7 @@ fn pick(
         }
         Pieces::FrontAt(points) | Pieces::BackAt(points) => {
             // Lo que se ve en este momento, que puede ser a mitad de la llamada.
-            let doc = settle(stage, going)?;
+            let (doc, _) = settle(stage, going)?;
             let now = Folded::new(&pattern(&doc)?, stage.hold).map_err(refused)?;
             let layers = layers(&now, going)?;
             let solved = Solved { layers, figure: now };
@@ -445,8 +465,12 @@ fn missing(p: Pt, all: &[Piece], figure: &Folded) -> ToolError {
     ))
 }
 
-/// Comprueba que las capas caben, buscando los montes y valles que se dejaron libres.
-fn settle(stage: &Stage, going: &mut dyn FnMut() -> bool) -> Result<EditorDocument, Fail> {
+/// Comprueba que las capas caben, buscando los montes y valles que se dejaron libres. Si no había, la
+/// figura ya está resuelta.
+fn settle(
+    stage: &Stage,
+    going: &mut dyn FnMut() -> bool,
+) -> Result<(EditorDocument, Option<Solved>), Fail> {
     let mut doc = stage.doc.clone();
     let cp = doc.to_crease_pattern().map_err(|_| Fail::Impossible(Vec::new()))?;
     let margin = {
@@ -464,18 +488,21 @@ fn settle(stage: &Stage, going: &mut dyn FnMut() -> bool) -> Result<EditorDocume
         .collect();
     if !free.contains(&true) {
         let figure = Folded::new(&cp, None).map_err(|_| Fail::Impossible(Vec::new()))?;
-        return layers(&figure, going).map(|_| doc);
+        let layers = layers(&figure, going)?;
+        return Ok((doc, Some(Solved { figure, layers })));
     }
     let mut job = MvAssignJob::new(&cp, &free, AssignParams::default());
-    while job.step(16) != AssignStatus::Done {
+    let mut next = 1;
+    while let AssignStatus::Running { phase, .. } = job.step(next) {
         if !going() {
             return Err(Fail::Cancelled);
         }
+        next = units(phase);
     }
     match job.into_outcome() {
         Some(AssignOutcome::Assigned(a)) => match apply_assignment(&mut doc, &cp, &a.assignment) {
             done if done.locked > 0 => Err(Fail::Impossible(Vec::new())),
-            _ => Ok(doc),
+            _ => Ok((doc, None)),
         },
         Some(AssignOutcome::TooExpensive { .. }) => Err(Fail::TooHard),
         Some(AssignOutcome::Unsatisfiable(why)) => {
@@ -486,39 +513,48 @@ fn settle(stage: &Stage, going: &mut dyn FnMut() -> bool) -> Result<EditorDocume
     }
 }
 
-/// El primer doblez con el que las capas dejan de caber, y si cabría de otra forma.
+/// Un doblez con el que las capas dejan de caber, y si cabría de otra forma. Ya se sabe que al final no
+/// caben; se busca por mitades, porque cada comprobación puede durar segundos.
 fn first_that_fails(
     stages: &[Stage],
     folds: &[FoldStep],
+    mut sheets: Vec<P>,
     going: &mut dyn FnMut() -> bool,
 ) -> ToolError {
-    for (i, stage) in stages.iter().enumerate() {
-        let sheets = match settle(stage, going) {
-            Ok(_) => continue,
-            Err(Fail::Impossible(sheets)) => sheets,
+    let (mut fine, mut bad) = (0, stages.len() - 1);
+    while bad - fine > 1 {
+        let half = (fine + bad) / 2;
+        match settle(&stages[half], going) {
+            Ok(_) => fine = half,
+            Err(Fail::Impossible(clash)) => (bad, sheets) = (half, clash),
             Err(other) => return other.into(),
-        };
-        if i == 0 {
-            return ToolError::new(
-                ErrorCode::Unsolvable,
-                "la figura ya no plegaba antes de doblarla: arregla el patrón (validate)",
-            );
         }
-        let fold = &folds[i - 1];
-        let loose = FoldStep { direction: Direction::Any, ..fold.clone() };
-        let fits = fold.direction != Direction::Any
-            && one(&stages[i - 1], &loose, going).is_ok_and(|(s, _)| settle(&s, going).is_ok());
-        let advice = match fits {
-            true => "Con direction \"any\" sí cabe",
-            false => "Prueba con otros trozos (pieces), otra línea u otro orden",
-        };
-        return ToolError::new(
-            ErrorCode::Unsolvable,
-            format!(
-                "doblez {i}: ahí el papel se atraviesa. {advice}. No se cambió nada.{}",
-                clash(&sheets)
-            ),
-        );
     }
-    Fail::Impossible(Vec::new()).into()
+    if fine == 0 {
+        match settle(&stages[0], going) {
+            Ok(_) => {}
+            Err(Fail::Impossible(_)) => {
+                return ToolError::new(
+                    ErrorCode::Unsolvable,
+                    "la figura ya no plegaba antes de doblarla: arregla el patrón (validate)",
+                );
+            }
+            Err(other) => return other.into(),
+        }
+    }
+    let fold = &folds[bad - 1];
+    let loose = FoldStep { direction: Direction::Any, ..fold.clone() };
+    let fits = fold.direction != Direction::Any
+        && one(&stages[fine], &loose, going).is_ok_and(|(s, _)| settle(&s, going).is_ok());
+    let advice = match fits {
+        true => "Con direction \"any\" sí cabe",
+        false => "Prueba con otros trozos (pieces), otra línea u otro orden",
+    };
+    ToolError::new(
+        ErrorCode::Unsolvable,
+        format!(
+            "doblez {bad}: ahí el papel se atraviesa. {advice}. No se cambió nada.{}",
+            clash(&sheets)
+        ),
+    )
 }
