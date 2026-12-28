@@ -15,7 +15,7 @@ igual para el chat integrado y para los agentes externos: usan las mismas herram
 | No puede | Hace falta |
 |---|---|
 | Diseñar en papel que no sea cuadrado | Investigación: el generador supone un cuadrado |
-| Escamas en una zona ancha | El generador lo pliega todo en una tira estrecha; hacen falta zonas anchas |
+| Un cuerpo ancho, con escamas | Estudiado y viable: `docs/estudio-zonas-anchas.md` |
 
 ## Lo que NO debe poder, a propósito (ADR-0017)
 
@@ -24,7 +24,8 @@ capa bloqueada. Si se añade exportar, que sea pidiendo confirmación en la vent
 
 ## Orden propuesto
 
-1. Estudio de zonas anchas, para escamas.
+1. Ancho del cuerpo en el árbol.
+2. Escamas sobre ese ancho.
 
 ## Hecho
 
