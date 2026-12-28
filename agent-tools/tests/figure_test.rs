@@ -73,3 +73,45 @@ fn it_stops_when_told() {
     let error = read_figure(&doc, &FigureQuery::default(), || false).unwrap_err();
     assert_eq!(error.code, ErrorCode::Timeout);
 }
+
+/// GARANTIZA que la comparación de anchos dice lo que saldría de verdad al pedir cada uno, que no cuenta el
+/// que ya se tiene, y que se puede cortar sin perder nada más.
+#[test]
+fn other_widths_are_what_you_would_get() {
+    let crocodile = |width: Value| {
+        from_value(json!({"body_width": width, "parts": [{"name": "head", "length": 3},
+            {"name": "front leg", "length": 2, "pair": true}, {"name": "hips", "length": 3},
+            {"name": "hind leg", "from": "hips", "length": 2, "pair": true},
+            {"name": "tail", "from": "hips", "length": 5}]}))
+        .unwrap()
+    };
+    let asked = crocodile(json!(null));
+    let (doc, narrow) = compute::design_from_tree(&sheet(), &asked, || true).unwrap();
+    let others = compute::compare_widths(&doc, narrow.grid, &asked, || true);
+    assert_eq!(
+        others.iter().map(|o| o.body_width).collect::<Vec<_>>(),
+        [1.0, 2.0, 3.0, 5.0].map(Some)
+    );
+    let thinnest = others.iter().min_by_key(|o| o.most_layers).unwrap();
+    assert!(thinnest.most_layers * 3 < narrow.most_layers.unwrap() * 2, "{others:?}");
+
+    let wide = crocodile(json!(thinnest.body_width));
+    let (doc, made) = compute::design_from_tree(&sheet(), &wide, || true).unwrap();
+    assert_eq!((made.grid, made.most_layers), (thinnest.grid, Some(thinnest.most_layers)));
+    let back = compute::compare_widths(&doc, made.grid, &wide, || true);
+    let widths: Vec<_> = back.iter().map(|o| o.body_width).collect();
+    assert!(widths.contains(&None) && !widths.contains(&thinnest.body_width), "{widths:?}");
+    assert!(back.iter().find(|o| o.body_width.is_none()).unwrap().size_percent >= 100);
+
+    assert!(compute::compare_widths(&doc, made.grid, &wide, || false).is_empty());
+}
+
+/// Una figura que no admite un cuerpo ancho no compara nada.
+#[test]
+fn no_widths_without_a_symmetric_trunk() {
+    let odd = json!({"parts": [{"name": "a", "length": 2}, {"name": "b", "length": 3},
+        {"name": "c", "length": 5}]});
+    let asked = from_value(odd).unwrap();
+    let (doc, made) = compute::design_from_tree(&sheet(), &asked, || true).unwrap();
+    assert!(compute::compare_widths(&doc, made.grid, &asked, || true).is_empty());
+}

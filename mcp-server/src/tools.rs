@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_tools::compute::{self, FigureRequest, GenerateRequest, SketchRequest};
 use agent_tools::edit::{apply_edits, EditOp};
@@ -88,7 +88,9 @@ tree (whole-number lengths, fewer tips, shorter legs) or to texture only where t
 finish in time, do not insist with small variations.\n\
 - For an animal with a broad back (pangolin, turtle, beetle) set body_width; without it every part, \
 the trunk too, folds into a narrow strip. The head and the tail come out as wide as the body: say so, \
-and tell the user if made_longer lists a part.\n\
+and tell the user if made_longer lists a part. The width changes the thickness more than anything \
+else: other_widths in the result gives the layers and the size of the same figure with other widths \
+(null = narrow). If one is much thinner, above all before a texture, propose it to the user.\n\
 - To copy a figure from a picture: draw_tree puts the joints where they are in the picture and \
 the user corrects them over it. Let them review it before design_from_tree without parts.\n\
 - If assign_folds fails on a pattern that is drawn or imported, call suggest_fixes: it finds the \
@@ -114,6 +116,8 @@ assign_folds, then validate. simulate_3d folds any of them in the user's window,
 const HEAVY_JOBS: usize = 2;
 /// Reintentos de una edición SIN revisión exigida cuando el usuario toca el dibujo entre medias.
 const EDIT_ATTEMPTS: usize = 5;
+/// Desde que se pide un diseño, hasta cuándo se comparan otros anchos del cuerpo.
+const COMPARE_UNTIL: Duration = Duration::from_secs(8);
 const POLL: Duration = Duration::from_millis(200);
 /// La única que contesta con una imagen: a un modelo que no las ve no se le ofrece.
 pub(crate) const SHOWS: &str = "view_picture";
@@ -372,7 +376,15 @@ impl Tools {
         answer(async {
             let (saved, summary) = self
                 .replace(args.expected_revision, move |doc, cancelled| {
-                    compute::design_from_tree(&doc, &figure, || !cancelled.load(Ordering::Relaxed))
+                    let start = Instant::now();
+                    let going = || !cancelled.load(Ordering::Relaxed);
+                    let (made, mut summary) = compute::design_from_tree(&doc, &figure, going)?;
+                    // Un diseño que ya ha tardado no se alarga más.
+                    summary.other_widths =
+                        compute::compare_widths(&made, summary.grid, &figure, || {
+                            going() && start.elapsed() < COMPARE_UNTIL
+                        });
+                    Ok((made, summary))
                 })
                 .await?;
             let mut out = changed(&saved);

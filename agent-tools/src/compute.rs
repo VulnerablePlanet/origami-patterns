@@ -5,7 +5,7 @@
 use editor_core::assign_apply::{apply_assignment, crease_elements};
 use editor_core::assign_plan::{assign_plan, Recalc};
 use editor_core::document::EditorDocument;
-use editor_core::generators::{self, GeneratorError, TreePatternJob};
+use editor_core::generators::{self, GeneratorError, TreePattern, TreePatternJob};
 use editor_core::tree_parts::{sketch_from_parts, Part};
 use editor_core::tree_sketch::TreeSketch;
 use engine::border_fold::border_defects;
@@ -248,7 +248,24 @@ pub struct DesignSummary {
     pub most_layers: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub warning: Option<&'static str>,
+    /// La misma figura con el cuerpo de otros anchos. Ver [`compare_widths`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_widths: Vec<WidthOption>,
 }
+
+/// Cómo saldría la figura con otro ancho del cuerpo.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WidthOption {
+    /// `null` = estrecho, sin ancho del cuerpo.
+    pub body_width: Option<f64>,
+    pub grid: u32,
+    pub most_layers: usize,
+    /// Tamaño de la figura respecto a la que se ha hecho.
+    pub size_percent: u32,
+}
+
+/// Los anchos que se comparan, en veces la parte más corta.
+const WIDTHS: [f64; 4] = [0.5, 1.0, 1.5, 2.5];
 
 /// Tope de nodos. El plazo corta los cálculos largos; esto, los disparates.
 pub(crate) const MAX_TREE_NODES: usize = 64;
@@ -282,23 +299,10 @@ pub fn design_from_tree(
     if min_grid > MAX_MIN_GRID {
         return Err(ToolError::invalid(format!("min_grid admite hasta {MAX_MIN_GRID}")));
     }
-    let mut job = TreePatternJob::new(&sketch, paper, req.symmetric.unwrap_or(true))
+    let job = TreePatternJob::new(&sketch, paper, req.symmetric.unwrap_or(true))
         .map_err(|e| ToolError::invalid(e.to_string()))?
         .with_min_grid(min_grid);
-    let outcome = loop {
-        if !keep_going() {
-            return Err(ToolError::new(ErrorCode::Timeout, "cálculo cancelado; no se cambió nada"));
-        }
-        if let Some(outcome) = job.step(&mut keep_going) {
-            break outcome;
-        }
-    };
-    let made = match outcome {
-        Err(_) if !keep_going() => {
-            return Err(ToolError::new(ErrorCode::Timeout, "cálculo cancelado; no se cambió nada"));
-        }
-        other => other.map_err(generator_error)?,
-    };
+    let made = run(job, &mut keep_going)?;
     let most_layers = figure::thickness(&made.document);
     let summary = DesignSummary {
         tips: tips(&sketch),
@@ -309,10 +313,77 @@ pub fn design_from_tree(
         flaps: flap_views(&made.document),
         most_layers,
         warning: most_layers.and_then(figure::warning),
+        other_widths: Vec::new(),
     };
     let mut next = made.document;
     next.set_tree(sketch);
     Ok((next, summary))
+}
+
+fn run(
+    mut job: TreePatternJob,
+    keep_going: &mut dyn FnMut() -> bool,
+) -> Result<TreePattern, ToolError> {
+    let cancelled = || ToolError::new(ErrorCode::Timeout, "cálculo cancelado; no se cambió nada");
+    let outcome = loop {
+        if !keep_going() {
+            return Err(cancelled());
+        }
+        if let Some(outcome) = job.step(keep_going) {
+            break outcome;
+        }
+    };
+    match outcome {
+        Err(_) if !keep_going() => Err(cancelled()),
+        other => other.map_err(generator_error),
+    }
+}
+
+/// La figura recién diseñada, `made`, con el cuerpo de otros anchos: el ancho cambia las capas y el tamaño
+/// más que ninguna otra cosa, y quien diseña no puede adivinarlo. Es un extra: da los que salgan mientras
+/// `keep_going`, y ninguno si la figura no admite un cuerpo ancho.
+pub fn compare_widths(
+    made: &EditorDocument,
+    grid: u32,
+    req: &FigureRequest,
+    mut keep_going: impl FnMut() -> bool,
+) -> Vec<WidthOption> {
+    if req.symmetric == Some(false) {
+        return Vec::new();
+    }
+    let tree = made.tree();
+    let lengths = (0..tree.edges().len()).filter_map(|i| tree.edge_length(i));
+    let shortest = lengths.fold(f64::INFINITY, f64::min);
+    let used = tree.body_width();
+    let same = |w: Option<f64>| match (w, used) {
+        (Some(a), Some(b)) => (a - b).abs() < 1e-6 * b,
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    let short = |w: f64| (100.0 * w).round() / 100.0;
+    let widths = WIDTHS.map(|w| Some(short(w * shortest))).into_iter().chain([None]);
+    let mut out: Vec<WidthOption> = Vec::new();
+    for body_width in widths.filter(|&w| !same(w)) {
+        if !keep_going() {
+            break;
+        }
+        let mut sketch = tree.clone();
+        if !sketch.set_body_width(body_width) {
+            continue;
+        }
+        let Ok(job) = TreePatternJob::new(&sketch, made.paper_size(), true) else { continue };
+        let job = job.with_min_grid(req.min_grid.unwrap_or(0));
+        let Ok(other) = run(job, &mut keep_going) else { continue };
+        let Some(most_layers) = figure::thickness(&other.document) else { continue };
+        // Dos anchos que en la rejilla son el mismo.
+        out.pop_if(|o| (o.grid, o.most_layers) == (other.grid, most_layers));
+        out.push(WidthOption {
+            body_width,
+            grid: other.grid,
+            most_layers,
+            size_percent: (100.0 * f64::from(grid) / f64::from(other.grid)).round() as u32,
+        });
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
