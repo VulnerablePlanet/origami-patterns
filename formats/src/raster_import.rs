@@ -763,10 +763,14 @@ fn sample_edge_n(
 
 /// Importa un PNG de patron en rejilla. Ver los limites del modulo.
 pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
-    let image = decode_png(bytes)?;
-    let paleta = Paleta::de_imagen(&image);
-    let (minx, maxx, miny, maxy) = paper_bbox(&image, &paleta).ok_or(RasterError::Empty)?;
-    let lattice = detect_lattice(&image).ok_or(RasterError::NoLattice)?;
+    parse_image(&decode_png(bytes)?)
+}
+
+/// [`parse_png`] de una imagen ya decodificada, como la que lleva dentro un PDF.
+pub fn parse_image(image: &Image) -> Result<RasterOutcome, RasterError> {
+    let paleta = Paleta::de_imagen(image);
+    let (minx, maxx, miny, maxy) = paper_bbox(image, &paleta).ok_or(RasterError::Empty)?;
+    let lattice = detect_lattice(image).ok_or(RasterError::NoLattice)?;
     let mut notes: Vec<RasterNote> = Vec::new();
 
     let ancho = (maxx - minx) as f64;
@@ -775,7 +779,7 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
     // medido arrastra el error de la deteccion (0,7 % en el patron real), y
     // acumularlo desplazaria las aristas mas lejanas al origen hasta caer fuera
     // de su linea.
-    let (px, py) = ink_peaks(&image);
+    let (px, py) = ink_peaks(image);
     let ajuste = fit_divisions(&px, &py, (minx as f64, ancho), (miny as f64, alto));
     let (divs_x, divs_y) = ajuste.unwrap_or((
         (ancho / lattice.pitch_x).round().max(1.0),
@@ -800,7 +804,7 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
         for j in 0..divs_y as usize {
             let a = (at_x(i as f64), at_y(j as f64));
             let b = (at_x(i as f64), at_y(j as f64 + 1.0));
-            if let Some(kind) = sample_edge(&image, &paleta, a, b, EDGE_AGREEMENT) {
+            if let Some(kind) = sample_edge(image, &paleta, a, b, EDGE_AGREEMENT) {
                 segments.push((a, b, kind));
             }
         }
@@ -809,7 +813,7 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
         for i in 0..divs_x as usize {
             let a = (at_x(i as f64), at_y(j as f64));
             let b = (at_x(i as f64 + 1.0), at_y(j as f64));
-            if let Some(kind) = sample_edge(&image, &paleta, a, b, EDGE_AGREEMENT) {
+            if let Some(kind) = sample_edge(image, &paleta, a, b, EDGE_AGREEMENT) {
                 segments.push((a, b, kind));
             }
         }
@@ -837,15 +841,15 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
                 // la mitad equivocada: no habria bloqueo pero si un Maekawa roto.
                 let mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
                 let half = SAMPLES_PER_EDGE / 2;
-                let k1 = sample_edge_n(&image, &paleta, a, mid, EDGE_AGREEMENT, half);
-                let k2 = sample_edge_n(&image, &paleta, mid, b, EDGE_AGREEMENT, half);
+                let k1 = sample_edge_n(image, &paleta, a, mid, EDGE_AGREEMENT, half);
+                let k2 = sample_edge_n(image, &paleta, mid, b, EDGE_AGREEMENT, half);
                 match (k1, k2) {
                     (Some(k1), Some(k2)) if k1 != k2 => {
                         segments.push((a, mid, k1));
                         segments.push((mid, b, k2));
                     }
                     _ => {
-                        if let Some(kind) = sample_edge(&image, &paleta, a, b, EDGE_AGREEMENT) {
+                        if let Some(kind) = sample_edge(image, &paleta, a, b, EDGE_AGREEMENT) {
                             segments.push((a, b, kind));
                         }
                     }
@@ -875,7 +879,7 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
                 for i in (-p).max(0)..=(nx - p).min(nx) {
                     let a = (at_x(i as f64), at_y(j as f64));
                     let b = (at_x((i + p) as f64), at_y((j + q) as f64));
-                    if let Some(kind) = sample_edge(&image, &paleta, a, b, OBLIQUE_AGREEMENT) {
+                    if let Some(kind) = sample_edge(image, &paleta, a, b, OBLIQUE_AGREEMENT) {
                         segments.push((a, b, kind));
                     }
                 }
@@ -886,8 +890,8 @@ pub fn parse_png(bytes: &[u8]) -> Result<RasterOutcome, RasterError> {
     if segments.is_empty() {
         return Err(RasterError::Empty);
     }
-    let coverage = ink_coverage(&image, &segments);
-    let precision = crease_precision(&image, &segments);
+    let coverage = ink_coverage(image, &segments);
+    let precision = crease_precision(image, &segments);
     if coverage < RECOGNIZED_MIN || precision < PRECISE_MIN {
         return Err(RasterError::NotRecognized { coverage, precision });
     }

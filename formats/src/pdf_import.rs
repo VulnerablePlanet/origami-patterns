@@ -35,6 +35,7 @@ use engine::cp::{Crease, CreaseAssignment, CreasePattern, Vertex};
 
 use crate::conventions::{self, Convention, Hue};
 
+use crate::raster_import::Image;
 use crate::svg_import::Affine;
 
 /// Resultado de [`parse_pdf`]: el patron crudo y los avisos que la UI debe
@@ -297,6 +298,57 @@ fn content_streams(bytes: &[u8]) -> Vec<String> {
     out
 }
 
+/// Lo mas grande que se lee de una imagen incrustada, en bytes: 40 millones de puntos en color.
+const MAX_IMAGE: usize = 120_000_000;
+
+/// La mayor imagen SIN PERDIDA que lleva dentro el PDF (8 bits por canal, gris o RGB, sin predictor):
+/// asi envuelven un patron las herramientas que exportan desde una captura.
+pub(crate) fn embedded_image(bytes: &[u8]) -> Option<Image> {
+    let mut best: Option<Image> = None;
+    let mut i = 0;
+    while let Some(p) = find(bytes, b"stream", i) {
+        let end = find(bytes, b"endstream", p)?;
+        // El diccionario va justo antes, desde el `obj` que abre el objeto.
+        let from = bytes[i..p].windows(4).rposition(|w| w == b" obj").map_or(i, |k| i + k);
+        let dict = String::from_utf8_lossy(&bytes[from..p]);
+        i = end + b"endstream".len();
+        let number = |key: &str| -> Option<usize> {
+            let rest = dict[dict.find(key)? + key.len()..].trim_start();
+            rest[..rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len())].parse().ok()
+        };
+        let packed: String = dict.split_whitespace().collect();
+        let plain = packed.contains("/Subtype/Image")
+            && (packed.contains("/Filter/FlateDecode") || packed.contains("/Filter[/FlateDecode]"))
+            && !packed.contains("/Predictor")
+            && number("/BitsPerComponent") == Some(8);
+        let (Some(width), Some(height)) = (number("/Width"), number("/Height")) else { continue };
+        let size = width.saturating_mul(height);
+        if !plain || size == 0 || size.saturating_mul(3) > MAX_IMAGE {
+            continue;
+        }
+        if best.as_ref().is_some_and(|b| b.width * b.height >= size) {
+            continue;
+        }
+        let start = p + b"stream".len();
+        let skip = bytes[start..end].iter().take_while(|b| matches!(b, b'\r' | b'\n')).count();
+        let mut data = Vec::new();
+        let packed = flate2::read::ZlibDecoder::new(&bytes[start + skip..end]);
+        if packed.take(3 * size as u64 + 1).read_to_end(&mut data).is_err() {
+            continue;
+        }
+        let channels = data.len() / size;
+        if data.len() != size * channels || !matches!(channels, 1 | 3) {
+            continue; // paleta, CMYK o datos a medias: no se adivina
+        }
+        let rgba = data
+            .chunks_exact(channels)
+            .flat_map(|c| [c[0], c[channels / 2], c[channels - 1], 255])
+            .collect();
+        best = Some(Image { width, height, rgba });
+    }
+    best
+}
+
 fn find(haystack: &[u8], needle: &[u8], from: usize) -> Option<usize> {
     if from >= haystack.len() {
         return None;
@@ -492,7 +544,9 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
         }
     }
 
-    if !vio_dibujo {
+    // Un escaneo trae a menudo rectangulos de fondo y de recorte: son dibujo, pero no lineas.
+    let sin_lineas = segments.is_empty() && auxiliares_segs.is_empty() && notes.is_empty();
+    if !vio_dibujo || sin_lineas {
         return Err(PdfError::NoVectorContent);
     }
 
@@ -1442,6 +1496,47 @@ mod tests {
     use super::*;
     use engine::assignment::role::CreaseRole;
     use engine::cp::CreaseAssignment;
+
+    /// GARANTIZA que un PDF que solo envuelve una captura se lee como la captura, y que uno sin lineas
+    /// ni imagen legible dice que no las tiene, aunque traiga rectangulos de fondo.
+    #[test]
+    fn un_pdf_que_envuelve_una_imagen_se_lee_como_imagen() {
+        use crate::registry::{ImportInput, ImportOutcome, Importer};
+        use std::io::Write;
+        let doc = editor_core::generators::miura(4, 3, 1.0, 1.0, 0.5).unwrap();
+        let png = crate::raster::to_png(&doc, &Default::default()).unwrap();
+        let image = crate::raster_import::decode_png(&png).unwrap();
+        let zip = |data: &[u8]| {
+            let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
+            z.write_all(data).unwrap();
+            z.finish().unwrap()
+        };
+        let object = |dict: &str, data: &[u8]| {
+            let data = zip(data);
+            let head = format!("4 0 obj\n<<{dict} /Length {}>>\nstream\n", data.len());
+            [head.as_bytes(), &data, b"\nendstream\nendobj\n"].concat()
+        };
+        let rgb: Vec<u8> = image.rgba.chunks(4).flat_map(|p| [p[0], p[1], p[2]]).collect();
+        let page = object("", b"1 1 1 rg 0 0 500 500 re f q 500 0 0 500 0 0 cm /X6 Do Q");
+        let picture = |bits: u8| {
+            let dict = format!(
+                "/Type /XObject /Subtype /Image /Width {} /Height {} /BitsPerComponent {bits} \
+                 /ColorSpace /DeviceRGB /Filter /FlateDecode",
+                image.width, image.height
+            );
+            [b"%PDF-1.7\n".as_slice(), &object(&dict, &rgb), &page].concat()
+        };
+        let read = |bytes: &[u8]| {
+            crate::importers::PdfImporter.import(&ImportInput { bytes, text: None, name: None })
+        };
+        let Ok(ImportOutcome::Pattern(got)) = read(&picture(8)) else { panic!("se lee") };
+        let want = crate::raster_import::parse_image(&image).unwrap();
+        assert_eq!(got.cp.creases.len(), want.cp.creases.len());
+        assert!(got.cp.creases.len() > 20 && !got.warnings.is_empty(), "y se avisa");
+
+        assert!(parse_pdf(&picture(8)).is_err_and(|e| e == PdfError::NoVectorContent));
+        assert!(read(&picture(16)).is_err(), "una imagen que no se sabe leer no se adivina");
+    }
 
     /// GARANTIZA que el color CMYK se lee. Es EL caso real, no un extra.
     ///
