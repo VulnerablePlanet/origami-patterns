@@ -31,6 +31,9 @@ Sigue estando, pero ya no se espera por ella:
   sustituye si termina y estira menos. Se puede cancelar, y se queda el rápido.
 - Con más de 800 caras no se intenta afinar.
 
+El movimiento rápido se guarda en disco en cuanto se ve: si se sale o se cancela mientras la física afina, al volver se
+lee de ahí, con un botón «Afinar el movimiento».
+
 En los dos casos se dice cuánto se estira y dónde se cruza el papel. Un cruce en el camino se avisa; en la figura
 final no puede haberlo.
 

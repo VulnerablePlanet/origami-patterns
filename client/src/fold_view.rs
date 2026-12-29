@@ -503,12 +503,10 @@ fn status_section(
                 .clicked()
                 .then_some(PanelAction::Cancel)
         }
-        Notice::ApproxMotion { summary } => {
+        Notice::ApproxMotion { summary, unrefined } => {
             ui.colored_label(p.warning, egui::RichText::new(title).strong());
             ui.label(summary);
-            let cancelled =
-                figure.cancelled_hash.is_some() && figure.cancelled_hash == figure.current_hash;
-            (cancelled && ui.button("Afinar el movimiento").clicked())
+            (unrefined && ui.button("Afinar el movimiento").clicked())
                 .then_some(PanelAction::Restart)
         }
         Notice::PatternError(failure) => pattern_error_ui(ui, &title, tone, failure, unassigned),

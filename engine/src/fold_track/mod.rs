@@ -273,6 +273,8 @@ pub struct TrackMetrics {
     pub approximate: Vec<ApproxSegment>,
     /// ¿Es la pista RÁPIDA ([`quick_track`]: placas rígidas) y no la del resolvedor físico?
     pub quick: bool,
+    /// ¿Es una pista rápida que la física aún no ha llegado a afinar (salió antes, se canceló)?
+    pub unrefined: bool,
 }
 
 /// Un tramo de la pista que se muestra de forma APROXIMADA: un movimiento geométrico entre dos

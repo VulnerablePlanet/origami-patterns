@@ -56,7 +56,7 @@ pub(super) fn report(figure: &FinalFigureRes, doc: &EditorDocument) -> Option<Fo
                     .to_string(),
             );
         }
-        Some(Notice::ApproxMotion { summary }) => explain(&mut out, summary, &[]),
+        Some(Notice::ApproxMotion { summary, .. }) => explain(&mut out, summary, &[]),
     }
     Some(out)
 }

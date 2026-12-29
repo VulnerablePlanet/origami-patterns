@@ -107,11 +107,14 @@ mod backend {
     /// Con `disk`, el cálculo (siempre en el hilo del pool, nunca en el de la ventana) primero
     /// busca la pista del patrón `hash` en la caché de disco: si está, solo calcula la figura (1 s)
     /// y entrega la pista guardada; si no, la calcula y, si sale COMPLETA, la guarda DESPUÉS de
-    /// entregarla (la ventana no espera al disco).
+    /// entregarla (la ventana no espera al disco). La pista rápida que la física va a afinar se
+    /// guarda ya, marcada `unrefined`, para no perderla si se sale antes; con `refine` esa marca
+    /// no basta y se vuelve a calcular.
     pub fn track_work(
         req: TrackRequest,
         disk: Option<TrackDiskCache>,
         hash: u64,
+        refine: bool,
     ) -> impl FnOnce(&Sender<WorkerMsg>, &Arc<AtomicBool>) -> Option<()> + Send + 'static {
         let job = req.figure.job;
         move |tx, cancel| {
@@ -123,7 +126,8 @@ mod backend {
                     let _ = tx.send(WorkerMsg::Progress { job, phase, units });
                 }
             };
-            if let Some(track) = disk.as_ref().and_then(|d| d.load(hash)) {
+            let saved = disk.as_ref().and_then(|d| d.load(hash));
+            if let Some(track) = saved.filter(|t| !(refine && t.metrics.unrefined)) {
                 let report = figure_protocol::run_job(
                     &req.figure,
                     |phase, units| on_figure_progress(phase, units, &mut last_figure),
@@ -151,6 +155,11 @@ mod backend {
                 |preview| {
                     for msg in preview_messages(job, preview) {
                         let _ = tx.send(msg);
+                    }
+                    if let Some(disk) = &disk {
+                        let mut saved = preview.clone();
+                        saved.metrics.unrefined = true;
+                        let _ = disk.store(hash, &saved);
                     }
                 },
                 |progress| match progress {
@@ -661,7 +670,7 @@ pub enum Notice<'a> {
     /// La barra ya recorre una pista rápida que estira el papel y la física prepara la suya.
     Refining { progress: f32, stage: Option<(u32, u32)> },
     /// La pista rápida, que estira el papel por el camino, es la definitiva.
-    ApproxMotion { summary: &'a str },
+    ApproxMotion { summary: &'a str, unrefined: bool },
 }
 
 /// El aviso del patrón de huella `doc_hash`, o `None` si todo va bien (pista completa o reposo).
@@ -681,7 +690,10 @@ pub fn notice<'a>(
         FigureState::Ready { hash, .. } if current(*hash) => match track {
             TrackState::Complete { hash, track, approx, .. } if current(*hash) => {
                 approx.as_ref().map(|why| match track.metrics.quick {
-                    true => Notice::ApproxMotion { summary: &why.summary },
+                    true => Notice::ApproxMotion {
+                        summary: &why.summary,
+                        unrefined: track.metrics.unrefined,
+                    },
                     false => Notice::ApproxStages { summary: &why.summary, items: &why.items },
                 })
             }
@@ -834,6 +846,8 @@ pub struct FinalFigureRes {
     /// Huella del patrón cuyo cálculo CANCELÓ el usuario (para no relanzarlo solo y ofrecer
     /// «Calcular de nuevo»).
     pub cancelled_hash: Option<u64>,
+    /// El patrón para el que se pidió «Afinar el movimiento»: la pista guardada sin afinar no vale.
+    refine: Option<u64>,
     /// Cuántas pistas han llegado. La física puede SUSTITUIR a la rápida sin que cambie el patrón:
     /// quien guarde algo derivado de la pista mira esto además de la huella.
     pub revision: u64,
@@ -867,6 +881,7 @@ impl Default for FinalFigureRes {
             penetrating: 0,
             mark_penetration: false,
             cancelled_hash: None,
+            refine: None,
             revision: 0,
             cache: None,
             request_cp: None,
@@ -991,7 +1006,7 @@ impl FinalFigureRes {
         self.cancelled_hash = Some(hash);
         // La pista rápida ya se recorre: solo se renuncia a afinarla.
         if let TrackState::Refining { track, .. } = &self.track {
-            self.track = finished_track(hash, Some((**track).clone()), None);
+            self.track = unrefined_track(hash, track);
             self.remember(hash);
             return;
         }
@@ -1021,9 +1036,12 @@ impl FinalFigureRes {
         }
     }
 
-    /// «Calcular de nuevo»: olvida lo cancelado y deja que el sistema vuelva a pedir el cálculo.
+    /// «Calcular de nuevo» o «Afinar el movimiento»: olvida lo cancelado y lo recordado, y deja
+    /// que el sistema vuelva a pedir el cálculo.
     pub fn restart(&mut self) {
         self.cancel();
+        self.refine = self.track.hash();
+        self.cache = None;
         self.cancelled_hash = None;
         self.state = FigureState::Idle;
         self.track = TrackState::Pending;
@@ -1050,7 +1068,10 @@ impl FinalFigureRes {
         let req =
             TrackRequest { figure, track: FoldTrackParams { quick: true, ..Default::default() } };
         #[cfg(not(target_arch = "wasm32"))]
-        self.launch(job, backend::track_work(req, disk.cache.clone(), hash));
+        {
+            let refine = self.refine.take() == Some(hash);
+            self.launch(job, backend::track_work(req, disk.cache.clone(), hash, refine));
+        }
         #[cfg(target_arch = "wasm32")]
         {
             self.handle = Some(backend::start(req, self.sender.clone()));
@@ -1176,7 +1197,7 @@ impl FinalFigureRes {
                     self.assembler = TrackAssembler::new();
                     // Con la pista rápida en la barra, la caída solo deja el movimiento sin afinar.
                     if let TrackState::Refining { hash, track, .. } = &self.track {
-                        self.track = finished_track(*hash, Some((**track).clone()), None);
+                        self.track = unrefined_track(*hash, track);
                         continue;
                     }
                     match self.state {
@@ -1220,6 +1241,13 @@ impl FinalFigureRes {
             }
         }
     }
+}
+
+/// La pista rápida que se queda sin afinar (se canceló o la física cayó).
+fn unrefined_track(hash: u64, quick: &FoldTrack) -> TrackState {
+    let mut track = quick.clone();
+    track.metrics.unrefined = true;
+    finished_track(hash, Some(track), None)
 }
 
 /// El estado final de una pista según lo que llegó (`None` = llegó rota).
@@ -2458,11 +2486,89 @@ mod tests {
         for res in [&cancelled, &crashed] {
             assert!(res.playable_track().is_some() && !res.is_busy());
             match notice(&res.state, &res.track, Some(9)) {
-                Some(Notice::ApproxMotion { summary }) => {
+                Some(Notice::ApproxMotion { summary, unrefined: true }) => {
                     assert!(summary.contains("exacta") && summary.contains("10 %"), "{summary}")
                 }
                 other => panic!("{other:?}"),
             }
+        }
+    }
+
+    /// El giro cuadrado: pliega plano, pero el papel tiene que flexionar y pasa por la física.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn flexing_cp() -> CreasePattern {
+        use engine::planar::{planarize, Segment};
+        let at = |i: usize| {
+            let angle = (105.0 + 90.0 * i as f64).to_radians();
+            (2.0 + 0.8 * angle.cos(), 2.0 + 0.8 * angle.sin())
+        };
+        let to_border = |(x, y): (f64, f64), i: usize| match i % 4 {
+            0 => (4.0, y),
+            1 => (x, 4.0),
+            2 => (0.0, y),
+            _ => (x, 0.0),
+        };
+        let mut lines = Vec::new();
+        for i in 0..4 {
+            lines.push(Segment::valley(at(i), at((i + 1) % 4)));
+            lines.push(Segment::mountain(at(i), to_border(at(i), i)));
+            lines.push(Segment::valley(at(i), to_border(at(i), i + 1)));
+        }
+        planarize(4.0, &lines).unwrap()
+    }
+
+    /// GARANTIZA (nativo): la pista rápida se guarda antes de que la física termine. Salir a
+    /// medias no obliga a recalcular: se reabre de disco, y la física solo vuelve si se pide.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn leaving_while_refining_does_not_lose_the_quick_track() {
+        use crate::track_disk_cache::TrackDiskCache;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        pool();
+        let t = tempfile::tempdir().unwrap();
+        let cache = TrackDiskCache::new(t.path().join("pistas"), 64 * 1024 * 1024);
+        let figure = FigureRequest {
+            protocol: PROTOCOL,
+            job: 1,
+            cp: flexing_cp(),
+            work_cap: None,
+            thickness: None,
+        };
+        let req =
+            TrackRequest { figure, track: FoldTrackParams { quick: true, ..Default::default() } };
+        let (tx, rx) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let work = backend::track_work(req, Some(cache.clone()), 5, false);
+        let stop = Arc::clone(&cancel);
+        let worker = std::thread::spawn(move || work(&tx, &stop));
+        // El usuario se va en cuanto ve la pista rápida.
+        for msg in rx {
+            if matches!(msg, WorkerMsg::TrackPreview { .. }) {
+                cancel.store(true, Ordering::Relaxed);
+            }
+        }
+        assert_eq!(worker.join().unwrap(), None, "la física quedó a medias");
+        let saved = cache.load(5).expect("la rápida quedó guardada");
+        assert!(saved.metrics.quick && saved.metrics.unrefined);
+
+        let disk = TrackDiskRes { cache: Some(cache.clone()) };
+        let mut again = FinalFigureRes::default();
+        again.current_hash = Some(5);
+        again.request_with(5, flexing_cp(), &disk);
+        settle(&mut again);
+        assert!(matches!(
+            notice(&again.state, &again.track, Some(5)),
+            Some(Notice::ApproxMotion { unrefined: true, .. })
+        ));
+
+        // «Afinar el movimiento»: ni la memoria ni el disco devuelven la de antes.
+        again.restart();
+        assert!(!again.reuse_cached(5));
+        again.request_with(5, flexing_cp(), &disk);
+        settle(&mut again);
+        match &again.track {
+            TrackState::Complete { track, .. } => assert!(!track.metrics.unrefined),
+            other => panic!("{other:?}"),
         }
     }
 
