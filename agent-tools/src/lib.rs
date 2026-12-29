@@ -21,6 +21,7 @@ pub mod edit;
 pub mod error;
 pub mod figure;
 pub mod fold;
+pub mod motion;
 pub mod picture;
 pub mod problem;
 pub mod repair;

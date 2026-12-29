@@ -1,13 +1,7 @@
 # Lo que un agente todavía no puede hacer
 
-Revisado el 2026-12-27 comparando las herramientas de `mcp-server` con lo que hace el editor. Vale
+Revisado el 2026-12-29 comparando las herramientas de `mcp-server` con lo que hace el editor. Vale
 igual para el chat integrado y para los agentes externos: usan las mismas herramientas (ADR-0018).
-
-## Ver
-
-| No puede | Hoy | Hace falta |
-|---|---|---|
-| Ver el 3D como imagen | `simulate_3d` da medidas y sitios | Capturar la vista de la ventana |
 
 ## Diseñar
 
@@ -15,6 +9,7 @@ igual para el chat integrado y para los agentes externos: usan las mismas herram
 |---|---|
 | Diseñar en papel que no sea cuadrado | Investigación: el generador supone un cuadrado |
 | Quitar grosor antes de dar textura: las patas de una figura diseñada juntan decenas de capas | Investigación en el generador |
+| Elegir entre varios órdenes de capas: si la figura admite más de uno, sale siempre el mismo | Restricciones al resolver las capas («esta zona, delante») |
 
 ## Lo que NO debe poder, a propósito (ADR-0017)
 
@@ -34,6 +29,9 @@ capa bloqueada. Si se añade exportar, que sea pidiendo confirmación en la vent
 
 ## Hecho
 
+- `view_picture` con `what=motion`: el papel en 3D en cualquier momento del plegado (`fold`) y desde cualquier
+  ángulo (`turn`, `tilt`), ampliando la zona del papel que se quiera. Dice cuánto se estira y dónde se
+  atraviesa. No abre nada en la ventana del usuario. Usa la pista rápida (`docs/estudio-plegado-3d-rapido.md`).
 - `design_from_tree` compara otros anchos del cuerpo (`other_widths`): capas y tamaño. El mismo cocodrilo va
   de 80 capas estrecho a 38 con ancho 1.
 - Volver a un estado anterior en una llamada (`history` con `restore`): los 30 últimos que dejaron los agentes.

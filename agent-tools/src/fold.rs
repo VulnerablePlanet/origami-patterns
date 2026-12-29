@@ -168,7 +168,7 @@ fn culprits(figure: &Folded, why: &Unsatisfiability) -> Vec<P> {
     known.take(4).map(|f| middle(&figure.face(f))).collect()
 }
 
-fn cancelled() -> ToolError {
+pub(crate) fn cancelled() -> ToolError {
     ToolError::new(ErrorCode::Timeout, "el cálculo no terminó a tiempo; no se cambió nada")
 }
 
@@ -204,7 +204,7 @@ fn layers(figure: &Folded, going: &mut dyn FnMut() -> bool) -> Result<SolvedLaye
     }
 }
 
-fn pattern(doc: &EditorDocument) -> Result<CreasePattern, ToolError> {
+pub(crate) fn pattern(doc: &EditorDocument) -> Result<CreasePattern, ToolError> {
     doc.to_crease_pattern().map_err(|e| ToolError::new(ErrorCode::Unsolvable, e.to_string()))
 }
 
@@ -219,7 +219,7 @@ pub(crate) fn solve(
     Ok(Solved { figure, layers })
 }
 
-fn decided(doc: &EditorDocument) -> Result<(), ToolError> {
+pub(crate) fn decided(doc: &EditorDocument) -> Result<(), ToolError> {
     let open = doc.elements().iter().any(|e| {
         matches!(e.kind, ElementKind::Crease { .. }) && e.info.fold == FoldState::Unassigned
     });

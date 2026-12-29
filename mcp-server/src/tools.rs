@@ -8,6 +8,7 @@ use agent_tools::compute::{self, FigureRequest, GenerateRequest, SketchRequest};
 use agent_tools::edit::{apply_edits, EditOp};
 use agent_tools::figure::{self, FigureQuery};
 use agent_tools::fold::{self, FoldStep};
+use agent_tools::motion::LastMotion;
 use agent_tools::picture::{self, PictureRequest};
 use agent_tools::repair;
 use agent_tools::tree::{self, SkeletonRequest, TreeEditRequest};
@@ -116,7 +117,8 @@ cause without touching the pattern.\n\
 as region to read only its lines. Flaps disappear once lines are moved, added or removed.\n\
 - If you have view_picture, look at the result after drawing or designing, zoomed into the part \
 that matters. The picture shows proportions and mistakes at a glance; take exact coordinates and \
-ids from get_document.\n\
+ids from get_document. what=motion shows how the paper moves and the volume it has half folded: \
+look at several moments and angles when the order of the folds or the shape in 3D matters.\n\
 - When the user says \"this\", look at session.selected in get_document.\n\
 - For tessellations use generate_pattern. For patterns you draw yourself: edit_document, then \
 assign_folds, then validate. simulate_3d folds any of them in the user's window, once the user agrees.\n\
@@ -145,6 +147,7 @@ struct Shared {
     /// Las ediciones de varios agentes van de una en una: leer, aplicar y escribir sin pisarse.
     edits: Mutex<()>,
     states: std::sync::Mutex<States>,
+    motion: Arc<LastMotion>,
     heavy: Arc<Semaphore>,
     compute_timeout: Duration,
 }
@@ -298,6 +301,7 @@ impl Tools {
                 bridge,
                 edits: Mutex::new(()),
                 states: Default::default(),
+                motion: Arc::default(),
                 heavy: Arc::new(Semaphore::new(HEAVY_JOBS)),
                 compute_timeout,
             }),
@@ -324,17 +328,18 @@ impl Tools {
     }
 
     #[tool(
-        description = "Look at a picture of the crease pattern, of the tree with what=tree, or of the figure folded flat with what=folded, which also proves that the whole figure folds.  Zoom with region, highlight lines, number the flaps or circle the points that do not fold flat. The text next to the picture says what each number and color is, and in area which part of the paper it covers, to turn pixels into coordinates.",
+        description = "Look at a picture of the crease pattern, of the tree with what=tree, of the figure folded flat with what=folded, which also proves that the whole figure folds, or of the paper in 3D with what=motion, at any moment of the folding (fold) and from any angle (turn, tilt), with how much it stretches and crosses itself. None of them opens anything in the user's window. Zoom with region, highlight lines, number the flaps or circle the points that do not fold flat. The text next to the picture says what each number and color is, and in area which part of the paper it covers, to turn pixels into coordinates.",
         annotations(title = "Look at the pattern", read_only_hint = true, open_world_hint = false)
     )]
     pub(crate) async fn view_picture(&self, Parameters(ask): Parameters<PictureRequest>) -> Answer {
         let work = async {
             let now = self.read().await?;
             let current = revision(&now.document);
+            let last = self.shared.motion.clone();
             let made = self
                 .heavy(move |cancelled| {
                     let going = || !cancelled.load(Ordering::Relaxed);
-                    picture::picture(&now.document, &ask, going)
+                    picture::picture_again(&now.document, &ask, &last, going)
                 })
                 .await?;
             let mut out = value(made.notes);

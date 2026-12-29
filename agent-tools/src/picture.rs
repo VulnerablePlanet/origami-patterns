@@ -17,6 +17,7 @@ use crate::compute;
 use crate::edit::Pt;
 use crate::error::{ErrorCode, ToolError};
 use crate::fold::{self, Solved};
+use crate::motion::{self, LastMotion, MotionNotes};
 use crate::view::{flap_views, rounded, Region};
 
 /// Lado mayor de la imagen, en píxeles: se distinguen los pliegues y cuesta poco leerla.
@@ -24,7 +25,7 @@ pub const LONG_SIDE: u32 = 1024;
 /// El menor, por estrecho que sea el papel.
 const SHORT_SIDE: f64 = 128.0;
 /// Aire alrededor de lo pedido, en píxeles.
-const MARGIN: f64 = 40.0;
+pub(crate) const MARGIN: f64 = 40.0;
 /// Lo que se puede ampliar, como parte del lado del papel.
 const CLOSEST: f64 = 0.005;
 /// Con más líneas que estas a la vista, más finas.
@@ -34,8 +35,8 @@ const INK: [u8; 3] = [0, 0, 0];
 const UNASSIGNED: [u8; 3] = [0x1f, 0x99, 0x3d];
 const GLOW: [u8; 3] = [0xff, 0xd5, 0x33];
 /// La cara del papel y su dorso.
-const FACE: [u8; 3] = [0xfb, 0xf3, 0xdc];
-const BACK: [u8; 3] = [0x9c, 0xbc, 0xe0];
+pub(crate) const FACE: [u8; 3] = [0xfb, 0xf3, 0xdc];
+pub(crate) const BACK: [u8; 3] = [0x9c, 0xbc, 0xe0];
 const TROUBLE: [u8; 3] = [0xf5, 0x7c, 0x00];
 /// Zonas vecinas, con tonos distintos.
 const TINTS: [[u8; 3]; 6] = [
@@ -58,6 +59,8 @@ pub enum Subject {
     Tree,
     /// The figure folded flat, with the layers that are really on top.
     Folded,
+    /// The paper in 3D at one moment of the folding, seen from any angle.
+    Motion,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -75,7 +78,7 @@ pub enum Seen {
 pub struct PictureRequest {
     pub what: Subject,
     /// Zoom into this area of the paper, such as the region of a flap (default: all of it). With
-    /// what=folded, an area of the folded figure.
+    /// what=folded, an area of the folded figure; with what=motion, wherever that paper is by then.
     pub region: Option<Region>,
     /// Ids of lines to highlight in yellow.
     pub highlight: Vec<ElementId>,
@@ -85,6 +88,13 @@ pub struct PictureRequest {
     pub problems: bool,
     /// Only for what=folded: the side you look from.
     pub from: Seen,
+    /// Only for what=motion: how folded, from 0 (flat paper) to 100 (finished figure). Default 50.
+    pub fold: Option<f64>,
+    /// Only for what=motion: degrees the paper is turned on the table. Default 30.
+    pub turn: Option<f64>,
+    /// Only for what=motion: 0 looks straight at the front, 90 from the side, 180 from behind.
+    /// Default 50.
+    pub tilt: Option<f64>,
 }
 
 /// Un número de la imagen y la parte de la figura que es.
@@ -117,8 +127,10 @@ pub struct Troubles {
 pub struct Notes {
     pub width: u32,
     pub height: u32,
-    /// Lo que abarca la imagen de borde a borde: `min` es la esquina de abajo a la izquierda.
-    pub area: Region,
+    /// Lo que abarca la imagen de borde a borde: `min` es la esquina de abajo a la izquierda. En 3D
+    /// no hay: un píxel no es un punto del papel.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area: Option<Region>,
     pub legend: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub flaps: Option<Vec<Label>>,
@@ -129,6 +141,24 @@ pub struct Notes {
     /// Capas de papel donde más hay, en la figura plegada.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub most_layers: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub motion: Option<MotionNotes>,
+}
+
+impl Notes {
+    pub(crate) fn of(width: u32, height: u32, legend: &'static str) -> Notes {
+        Notes {
+            width,
+            height,
+            area: None,
+            legend,
+            flaps: None,
+            problems: None,
+            parts: None,
+            most_layers: None,
+            motion: None,
+        }
+    }
 }
 
 pub struct Picture {
@@ -136,17 +166,32 @@ pub struct Picture {
     pub notes: Notes,
 }
 
-/// `going` corta el cálculo de las capas, que solo hace falta para la figura plegada.
+/// `going` corta el cálculo de las capas, que solo hace falta para el papel plegado.
 pub fn picture(
     doc: &EditorDocument,
     ask: &PictureRequest,
-    mut going: impl FnMut() -> bool,
+    going: impl Fn() -> bool + Sync,
+) -> Result<Picture, ToolError> {
+    picture_again(doc, ask, &LastMotion::default(), going)
+}
+
+/// [`picture`] aprovechando el último movimiento calculado, y dejando este para la siguiente.
+pub fn picture_again(
+    doc: &EditorDocument,
+    ask: &PictureRequest,
+    last: &LastMotion,
+    going: impl Fn() -> bool + Sync,
 ) -> Result<Picture, ToolError> {
     if ask.from != Seen::Front && ask.what != Subject::Folded {
         return Err(ToolError::invalid("from es solo de la figura plegada (what=folded)"));
     }
+    let of_motion = ask.fold.is_some() || ask.turn.is_some() || ask.tilt.is_some();
+    if of_motion && ask.what != Subject::Motion {
+        return Err(ToolError::invalid("fold, turn y tilt son solo del papel en 3D (what=motion)"));
+    }
     match ask.what {
-        Subject::Folded => folded(doc, ask, &mut going),
+        Subject::Motion => motion::motion(doc, ask, last, &going),
+        Subject::Folded => folded(doc, ask, &mut || going()),
         Subject::Pattern => pattern(doc, ask),
         Subject::Tree => {
             if *ask != (PictureRequest { what: Subject::Tree, ..Default::default() }) {
@@ -503,16 +548,9 @@ impl Canvas {
             ToolError::new(ErrorCode::Internal, format!("no se pudo crear la imagen: {e}"))
         })?;
         let corner = |p: Pt| rounded((p.x, p.y), side);
-        let mut notes = Notes {
-            width: self.map.width(),
-            height: self.map.height(),
-            area: Region { min: corner(self.area.min), max: corner(self.area.max) },
-            legend,
-            flaps: None,
-            problems: None,
-            parts: None,
-            most_layers: None,
-        };
+        let area = Region { min: corner(self.area.min), max: corner(self.area.max) };
+        let mut notes =
+            Notes { area: Some(area), ..Notes::of(self.map.width(), self.map.height(), legend) };
         fill(&mut notes);
         Ok(Picture { png, notes })
     }
