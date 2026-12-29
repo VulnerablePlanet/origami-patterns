@@ -269,7 +269,7 @@ pub fn editor_panels(
                 }
                 BarMenu::Marks => {
                     ui.checkbox(&mut panels.marks.0, "Ver marcas en el lienzo")
-                        .on_hover_text("Vértices que no se aplanan y sitios de un aviso");
+                        .on_hover_text("Los círculos de los vértices, también los verdes, y los sitios de un aviso");
                     ui.add_space(4.0);
                     color_legend(ui);
                 }

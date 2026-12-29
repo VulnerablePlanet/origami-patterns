@@ -1367,19 +1367,21 @@ const PAPER_SURFACE_COLOR: Color = Color::srgb(0.93, 0.91, 0.86);
 /// * Kawasaki es GEOMETRÍA (ángulos): se ve siempre que falle.
 /// * Maekawa / plano-plegabilidad hablan de la ASIGNACIÓN: mientras el patrón parezca no traer
 ///   montes y valles (`unassigned`) no hay nada que juzgar y el ámbar sería ruido.
-/// * Con «Ver marcas» apagado (`marks_visible`) se ocultan los vértices que FALLAN; el verde
-///   discreto de «todo bien» no es una marca de fallo.
+/// * Con «Ver marcas» apagado (`marks_visible`) no se pinta ninguno, tampoco el verde de «todo
+///   bien»: en un patrón denso tapa los cruces que se quieren editar.
 fn vertex_marker_style(
     marker: &editor_validation::VertexMarker,
     unassigned: bool,
     marks_visible: bool,
 ) -> Option<(f32, Color)> {
+    if !marks_visible {
+        return None;
+    }
     if !marker.kawasaki_ok {
-        return marks_visible.then_some((MARKER_VIOLATION_RADIUS, VERTEX_KAWASAKI_COLOR));
+        return Some((MARKER_VIOLATION_RADIUS, VERTEX_KAWASAKI_COLOR));
     }
     if !marker.maekawa_ok || !marker.flat_fold_ok {
-        return (marks_visible && !unassigned)
-            .then_some((MARKER_VIOLATION_RADIUS, VERTEX_NOT_FLAT_COLOR));
+        return (!unassigned).then_some((MARKER_VIOLATION_RADIUS, VERTEX_NOT_FLAT_COLOR));
     }
     Some((MARKER_OK_RADIUS, VERTEX_LOCAL_OK_COLOR))
 }
@@ -3858,12 +3860,12 @@ mod marker_style_tests {
         assert!(strip_r < fan_r);
     }
 
-    /// GARANTIZA (#20): «Ver marcas» apagado oculta los vértices que fallan; el verde discreto
-    /// no es un fallo y se queda.
+    /// GARANTIZA (#20): «Ver marcas» apagado deja el lienzo limpio para editar: ni los vértices que
+    /// fallan ni los que están bien.
     #[test]
-    fn hiding_marks_hides_the_failing_vertices_only() {
+    fn hiding_marks_hides_every_vertex() {
         assert!(vertex_marker_style(&marker(false, true, true), false, false).is_none());
         assert!(vertex_marker_style(&marker(true, false, true), false, false).is_none());
-        assert!(vertex_marker_style(&marker(true, true, true), false, false).is_some());
+        assert!(vertex_marker_style(&marker(true, true, true), false, false).is_none());
     }
 }
