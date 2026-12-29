@@ -309,6 +309,42 @@ fn approximate_fold(app: &mut App) {
     };
 }
 
+/// La figura de un patrón de verdad por sus dos caras. `ORIGAMI_PATRON` = otro archivo `.fold`.
+#[test]
+#[ignore = "saca capturas para mirarlas, no comprueba nada"]
+fn both_sides_screen() {
+    use client::final_figure::{FigureState, FinalFigureRes};
+    use figure_protocol::{run_job, FigureRequest, FigureVerdict, PROTOCOL};
+    let doc = match std::env::var("ORIGAMI_PATRON") {
+        Ok(path) => {
+            use editor_core::import::{document_from_crease_pattern_with, ImportOptions};
+            let text = std::fs::read_to_string(path).expect("archivo legible");
+            let cp = formats::fold::from_fold(&text).expect("patrón").cp;
+            let options = ImportOptions {
+                grid_divisions: 1,
+                paper_fallback: editor_core::import::PaperFallback::BoundingBox,
+                roles: None,
+            };
+            document_from_crease_pattern_with(&cp, &options).expect("documento").document
+        }
+        Err(_) => editor_core::generators::miura(4, 3, 1.0, 1.0, 0.5).unwrap(),
+    };
+    let cp = doc.to_crease_pattern().expect("patrón plegable");
+    let req = FigureRequest { protocol: PROTOCOL, job: 1, cp, work_cap: None, thickness: None };
+    let FigureVerdict::Figure(mesh) = run_job(&req, |_, _| {}, || true).unwrap().verdict else {
+        panic!("el patrón no pliega plano");
+    };
+    let mut app = app();
+    act(&mut app, UiAction::StagePattern);
+    app.world_mut().resource_mut::<client::editor_ui::EditorDocumentRes>().0 = doc;
+    act(&mut app, UiAction::ToggleEditor);
+    let mut figure = app.world_mut().resource_mut::<FinalFigureRes>();
+    let hash = figure.current_hash.expect("la vista 3D ya miró el patrón");
+    figure.state = FigureState::Ready { hash, mesh: mesh.into() };
+    app.world_mut().resource_mut::<FoldToolsRes>().open = Some(FoldMenu::Sides);
+    shoot(&mut app, "dos-caras");
+}
+
 #[test]
 #[ignore = "saca capturas para mirarlas, no comprueba nada"]
 fn pattern_and_fold_screens() {
@@ -342,6 +378,7 @@ fn pattern_and_fold_screens() {
         (FoldMenu::Status, "plegado-estado"),
         (FoldMenu::Paper, "plegado-papel"),
         (FoldMenu::Layers, "plegado-capas"),
+        (FoldMenu::Sides, "plegado-dos-caras"),
     ] {
         app.world_mut().resource_mut::<FoldToolsRes>().open = Some(menu);
         shoot(&mut app, name);

@@ -42,6 +42,7 @@ mod build;
 mod canon;
 mod run;
 mod serve;
+pub mod sides;
 mod track;
 mod wire;
 
@@ -207,10 +208,10 @@ pub enum WorkerMsg {
     Assigned { job: u64, report: AssignReport },
     /// El «Construir 3D» termino. Es el ultimo (y unico) mensaje de una `BuildWireRequest`.
     Built { job: u64, outcome: Box<BuildOutcome> },
-}
     /// Cierra una pista PROVISIONAL (tras su cabecera y sus trozos): ya va del papel a la figura y
     /// se puede recorrer, pero la fisica sigue y mandara la definitiva con su `TrackDone`.
     TrackPreview { job: u64, metrics: Box<engine::fold_track::TrackMetrics> },
+}
 
 /// Informe de un trabajo terminado.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

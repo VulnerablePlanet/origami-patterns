@@ -117,6 +117,7 @@ pub mod track_view;
 pub mod tree_design;
 pub mod tree_picture;
 pub mod tree_view;
+pub mod two_sides;
 pub mod ui;
 pub mod ui_panel;
 #[cfg(not(target_arch = "wasm32"))]

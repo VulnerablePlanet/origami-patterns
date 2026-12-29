@@ -502,6 +502,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<ui::ModalOpenRes>()
             .init_resource::<editor_panels::EditorMenusRes>()
             .init_resource::<FoldToolsRes>()
+            .init_resource::<crate::two_sides::TwoSidesRes>()
             .init_resource::<ui::UiFreeAreaRes>()
             .init_resource::<LeftDragRes>()
             .init_resource::<CursorStepRes>()
