@@ -22,7 +22,37 @@ motivo. Las capas, en media figura, quedan entre un 36 % menos y un 33 % más qu
 pequeño que pasa de 12 a 24. Los lados asoman hasta 5 unidades. Para repetirlo:
 `cargo test -p engine --test grid_wide_test -- --ignored --nocapture ridges`.
 
-Sigue sin medirse la barra 3D y sin probarse con papel. Lo que sigue es el estudio previo, con el prototipo.
+Sigue sin probarse con papel.
+
+### Barra 3D
+
+Cuatro figuras con 0, 2 y 4 crestas, con los ajustes de la aplicación. **La barra llega al papel plano en las
+12.** «Aprox.» son las etapas que no se pudieron calcular con la física del papel.
+
+| Figura | Crestas | Caras | Capas | Etapas | Aprox. | Estirado | Tiempo |
+|---|---|---|---|---|---|---|---|
+| Tortuga, ancho 5 | 0 | 70 | 24 | 1 | 1 | 2,7 % | 23 s |
+| | 2 | 172 | 34 | 8 | 2 | 1,8 % | 190 s |
+| | 4 | 242 | 40 | 13 | 12 | 1,5 % | 442 s |
+| Cocodrilo, ancho 3 | 0 | 138 | 42 | 3 | 1 | 5,5 % | 135 s |
+| | 2 | 217 | 42 | 7 | 1 | 2,9 % | 303 s |
+| | 4 | 354 | 48 | 3 | 1 | 6,0 % | 192 s |
+| Lagarto, ancho 3 | 0 | 153 | 40 | 5 | 4 | 3,8 % | 391 s |
+| | 2 | 238 | 40 | 3 | 1 | **31,9 %** | 373 s |
+| | 4 | 350 | 48 | 13 | 13 | **31,5 %** | 506 s |
+| Pangolín, ancho 3 | 0 | 101 | 28 | 8 | 6 | 6,6 % | 215 s |
+| | 2 | 225 | 36 | 13 | 8 | 3,1 % | 279 s |
+| | 4 | 394 | 52 | 11 | 7 | **29,4 %** | 377 s |
+
+- En tres de las ocho con crestas el papel se estira cerca de un 30 % en algún momento del movimiento; sin
+  crestas, como mucho un 6,6 %. No se ha buscado la causa. La figura final no cambia: se calcula aparte.
+- Hay traspasos en todas, también sin crestas.
+- Los tiempos son con 2 hilos por figura y cuatro a la vez, a baja prioridad; la aplicación usa todos los núcleos.
+- Las proporciones no son las del estudio previo: solo se comparan entre sí.
+
+Para repetirlo: `SECONDS=600 cargo run -p editor-core --example ridge_track_study [figura]`.
+
+Lo que sigue es el estudio previo, con el prototipo.
 
 ## Conclusión
 
@@ -75,7 +105,6 @@ desaparecer: asoma en dos tiras. Con 6 filas de una unidad se gastan 12 de papel
 - Son cuatro figuras. Antes de darlo por bueno hay que pasarlo por los bancos.
 - Una rejilla más fina, para crestas menores que la unidad, dobla las capas de los lados: el cocodrilo con 5
   crestas de media unidad da 94.
-- No se ha medido la barra 3D.
 - El prototipo confunde una cresta con la punta de la cola si miden lo mismo. En el árbol, la cresta tendría que
   ser un dato propio del hueso, no una punta más.
 
