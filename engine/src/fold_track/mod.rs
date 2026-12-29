@@ -99,8 +99,10 @@ const OPEN_ANGLE: f64 = 10.0 * std::f64::consts::PI / 180.0;
 
 /// Tope de trabajo del modo POR ETAPAS, en unidades, contando también lo que gastó el intento de
 /// una sola etapa. MEDIDO (perfil de test, motor optimizado): la grulla cuesta ~0,52 M unidades
-/// (126 s de CPU); el tope deja ~3x de margen. Una unidad ≈ 0,25–0,5 ms.
-pub const DEFAULT_STAGED_CAP: u64 = 1_500_000;
+/// (126 s de CPU). Una unidad ≈ 0,25–0,5 ms. La figura más cara de las medidas, un lagarto con 4
+/// crestas en el lomo, gasta 3,01 M: con 2,5 M su colapso se queda a medias, se interpola y estira
+/// el papel un 31 % en vez de un 4 % (`docs/estudio-escamas-lomo.md`).
+pub const DEFAULT_STAGED_CAP: u64 = 3_500_000;
 
 /// Parámetros públicos de [`FoldTrackJob`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

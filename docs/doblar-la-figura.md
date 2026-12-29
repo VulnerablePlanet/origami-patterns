@@ -6,8 +6,8 @@ y notar cuándo no cabe.
 
 ## Cómo funciona
 
-- **Ver**: `view_picture` con `what=folded` dibuja la figura plegada y lo que queda encima, por delante o por
-  detrás.
+- **Ver**: `read_figure` cuenta la figura plegada en números, y `view_picture` con `what=folded` la dibuja,
+  para los modelos que ven imágenes.
 - **Doblar**: `fold_figure` recibe hasta 80 dobleces. Cada uno es una línea, qué se mueve y hacia dónde
   (delante, detrás o como quepa).
 - **Notar**: se comprueba el orden de capas de la figura entera. Si el papel se atraviesa no cambia nada, y el
@@ -25,7 +25,15 @@ condición para que el papel no se rompa, y vale para cualquier línea (`engine/
 | Cinco plisados de inclinación, paso y fondo distintos | Pliegan; 7 capas |
 | Tres filas y tres columnas sobre un perro de cuerpo ancho | Pliega; 102 capas, 1 a 1,5 s cada tanda |
 
-No se ha probado con un modelo real, ni con papel.
+En un pangolín diseñado de verdad (1.259 líneas, 168 capas; 420 con el plisado), en desarrollo:
+
+| Prueba | Antes | Ahora |
+|---|---|---|
+| Leer o dibujar la figura | 2,7 s | 1 s |
+| Un plisado a todo lo ancho | 47 s | 10 s |
+| El mismo con `any` | Sin respuesta en 50 s | 22 s: demasiadas capas para decidirlo |
+
+No se ha probado con papel. Con un modelo real, solo un intento, anterior a estas mejoras y fallido.
 
 ## Límites
 

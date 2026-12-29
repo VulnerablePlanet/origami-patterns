@@ -296,11 +296,12 @@ pub fn tool_label(name: &str) -> &str {
         "draw_tree" => "Dibujar el esqueleto",
         "edit_tree" => "Retocar el árbol",
         "assign_folds" => "Calcular montes y valles",
+        "read_figure" => "Leer la figura plegada",
         "fold_figure" => "Doblar la figura",
         "validate" => "Comprobar los pliegues",
         "suggest_fixes" => "Buscar qué falta",
         "accept_fixes" => "Arreglar el patrón",
-        "history" => "Deshacer o rehacer",
+        "history" => "Deshacer, rehacer o volver atrás",
         "simulate_3d" => "Plegar en 3D",
         other => other,
     }

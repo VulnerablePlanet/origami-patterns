@@ -188,8 +188,20 @@ fn result_note(made: &TreePattern) -> Option<String> {
         .into_iter()
         .chain(rounding_note(made.grid, made.length_error))
         .chain(longer)
+        .chain(sides_note(made))
         .collect();
     (!notes.is_empty()).then(|| notes.join(" "))
+}
+
+/// Con crestas, los lados quedan más largos que la espalda.
+fn sides_note(made: &TreePattern) -> Option<String> {
+    (!made.ridges.is_empty() && made.sides_past > 0.0).then(|| {
+        format!(
+            "Las crestas acortan la espalda y los lados asoman {} unidades de rejilla en total: puedes \
+             dejarlos a la vista o doblarlos hacia dentro.",
+            made.sides_past.to_string().replace('.', ",")
+        )
+    })
 }
 
 /// Qué se le dice al usuario si el patrón no respeta sus longitudes al pie de la letra.
@@ -206,6 +218,7 @@ fn rounding_note(grid: u32, error: f64) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use editor_core::generators::RidgeMade;
     use editor_core::tree_templates::TreeTemplate;
 
     #[test]
@@ -223,6 +236,8 @@ mod tests {
             length_error: 0.0,
             symmetric,
             longer: Vec::new(),
+            ridges: Vec::new(),
+            sides_past: 0.0,
         };
         assert_eq!(result_note(&made(None)), None);
         assert_eq!(result_note(&made(Some(true))), None);
@@ -230,6 +245,12 @@ mod tests {
         let longer = vec![("cola".to_string(), 1)];
         let wide = TreePattern { longer, ..made(None) };
         assert!(result_note(&wide).unwrap().contains("cola sale 1 unidad de rejilla"));
+        // Que los lados asomen solo se cuenta si es por las crestas.
+        let past = TreePattern { sides_past: 2.5, ..made(None) };
+        assert_eq!(result_note(&past), None);
+        let ridge = RidgeMade { name: "ridge 1".into(), at: 0.5, height: 0.25 };
+        let note = result_note(&TreePattern { ridges: vec![ridge], ..past }).unwrap();
+        assert!(note.contains("asoman 2,5 unidades"), "{note}");
     }
 
     /// Los dos modos (hilo aparte y un paso por fotograma) dan el mismo patrón.

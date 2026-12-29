@@ -163,7 +163,11 @@ impl Editor<'_> {
     fn show(&mut self, next: EditorDocument) {
         self.view.0 =
             view_after_history(self.view.0, self.document.0.paper_extent(), next.paper_extent());
-        self.selection.0.retain_existing(|id| next.element(id).is_some());
+        // Un patrón nuevo numera sus líneas desde el principio: el mismo número puede ser otra línea.
+        let ends = |doc: &EditorDocument, id| doc.element(id).map(|e| e.kind.endpoints());
+        self.selection.0.retain_existing(|id| {
+            ends(&next, id).is_some_and(|e| ends(&self.document.0, id) == Some(e))
+        });
         // Con la pestaña Árbol delante no se verían los pliegues nuevos.
         if self.stage.0.current() == DesignStage::Tree
             && next.elements() != self.document.0.elements()
@@ -301,6 +305,29 @@ mod tests {
         assert_eq!(undone.document, start);
         let err = ask(&mut app, Request::Undo { base: Box::new(start) }).unwrap_err();
         assert_eq!(err.code, ErrorCode::InvalidInput);
+    }
+
+    /// GARANTIZA que un patrón nuevo no hereda la selección del anterior (numera sus líneas desde el
+    /// principio, y saldrían marcadas otras), y que retocar otras líneas la conserva.
+    #[test]
+    fn un_patron_nuevo_llega_sin_seleccion() {
+        let mut app = app();
+        let sheet = doc(&app);
+        let old = with_fold(with_fold(sheet.clone(), 0.25), 0.5);
+        assert_eq!(commit(&mut app, sheet.clone(), old.clone()), None);
+        let ids: Vec<_> = old.elements().iter().map(|e| e.id).collect();
+        app.world_mut().resource_mut::<EditorSelectionRes>().0.select_exact(&ids);
+        let selected =
+            |app: &App| app.world().resource::<EditorSelectionRes>().0.selected().to_vec();
+
+        let more = with_fold(old.clone(), 0.75);
+        assert_eq!(commit(&mut app, old, more.clone()), None);
+        assert_eq!(selected(&app), ids, "añadir una línea no la toca");
+
+        let new = with_fold(with_fold(sheet, 0.3), 0.6);
+        assert!(ids.iter().all(|&id| new.element(id).is_some()), "los números se repiten");
+        assert_eq!(commit(&mut app, more, new), None);
+        assert!(selected(&app).is_empty(), "nadie eligió esas líneas");
     }
 
     /// GARANTIZA que con la pestaña Árbol delante un patrón nuevo se VE, que un cambio solo del

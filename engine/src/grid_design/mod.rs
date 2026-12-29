@@ -39,6 +39,7 @@ pub use lengths::GridTree;
 pub use placement::{place, place_mirrored, Placement, Style};
 pub use symmetry::{Axis, Mirror};
 use wide::WidePlan;
+pub use wide::{PlacedRidge, Ridge};
 
 /// Colocaciones por vuelta: muchas con pocas puntas, donde cada una son milisegundos, y menos
 /// cuantas más haya. Buscar más ahorra papel; pasado este punto, medido, ya casi nada.
@@ -68,6 +69,9 @@ pub struct GridDesignOptions {
     pub symmetric: bool,
     /// No usar una rejilla menor que esta. Cero = la más pequeña que salga.
     pub min_grid: i32,
+    /// Colocaciones que se miran después de la primera que sale, para dar la que junte menos capas sin
+    /// agrandar el papel.
+    pub thinner_tries: usize,
 }
 
 impl Default for GridDesignOptions {
@@ -78,6 +82,7 @@ impl Default for GridDesignOptions {
             seed: 1,
             symmetric: true,
             min_grid: 0,
+            thinner_tries: 48,
         }
     }
 }
@@ -105,6 +110,15 @@ pub enum GridDesignError {
          añade la que falte"
     )]
     WideWithoutEnds,
+    #[error("una cresta va dentro de un hueso del tronco y tiene que sobresalir algo")]
+    InvalidRidge,
+    #[error("una cresta solo puede ir en el tronco, de la cabeza a la cola")]
+    RidgeOffTrunk,
+    #[error(
+        "no caben tantas crestas en un hueso: en este caben {room}, a una unidad unas de otras y de sus \
+         extremos; alárgalo o reparte las crestas"
+    )]
+    RidgesDontFit { room: i32 },
     /// No se llegó a comprobar la figura entera, así que no se da.
     #[error("no se pudo comprobar que la figura entera pliega")]
     Unchecked,
@@ -144,6 +158,10 @@ pub struct GridDesign {
     pub body_width: Option<i32>,
     /// Las puntas del tronco que ha habido que alargar para eso, y cuántas unidades.
     pub longer: Vec<(NodeId, i32)>,
+    /// Las crestas del tronco, en el orden en que se pidieron.
+    pub ridges: Vec<PlacedRidge>,
+    /// Con el cuerpo ancho, lo que los lados asoman más allá de la espalda, en medias unidades.
+    pub sides_past: i32,
     /// El plegado y sus capas. Con el cuerpo ancho, solo de la mitad izquierda: la otra es igual.
     pub folding: Folding,
     pub layers: Layers,
@@ -187,14 +205,23 @@ pub struct GridDesigner {
     plan: Plan,
     /// Lo que se han alargado las puntas del tronco para un cuerpo ancho.
     longer: Vec<(NodeId, i32)>,
+    ridges: Vec<PlacedRidge>,
     /// Con el cuerpo ancho: el patrón hecho, mientras se comprueba que la figura entera pliega.
     checking: Option<Box<(GridDesign, FlatLayerJob)>>,
+    /// La más fina hasta ahora, cuántas colocaciones quedan por mirar y cuánto papel cedió la primera.
+    best: Option<Best>,
     symmetric: bool,
     paper: f64,
     options: GridDesignOptions,
     tried: usize,
     conflicts: u64,
     last: LayerFailure,
+}
+
+struct Best {
+    design: Box<GridDesign>,
+    left: usize,
+    extra: usize,
 }
 
 impl GridDesigner {
@@ -215,7 +242,9 @@ impl GridDesigner {
                 None => Plan::new(tree, None),
             },
             longer: Vec::new(),
+            ridges: Vec::new(),
             checking: None,
+            best: None,
             paper,
             options,
             tried: 0,
@@ -237,15 +266,23 @@ impl GridDesigner {
     /// Con el cuerpo de `width` de ancho, en las unidades de longitud de `tree`, que es el mismo árbol
     /// con el que se creó, después de [`GridDesigner::with_twins`]. Se redondea a unidades de rejilla,
     /// al menos una. Ver [`wide`].
-    pub fn with_body_width(
+    pub fn with_body_width(self, tree: &Tree, width: f64) -> Result<GridDesigner, GridDesignError> {
+        self.with_body(tree, width, &[])
+    }
+
+    /// Como [`GridDesigner::with_body_width`], y con crestas a lo largo de la espalda.
+    pub fn with_body(
         mut self,
         tree: &Tree,
         width: f64,
+        ridges: &[Ridge],
     ) -> Result<GridDesigner, GridDesignError> {
         if !width.is_finite() || width <= 0.0 {
             return Err(GridDesignError::InvalidWidth(width));
         }
-        let mirror = self.plan.mirror.take().ok_or(GridDesignError::WideNotSymmetric)?;
+        let mut mirror = self.plan.mirror.take().ok_or(GridDesignError::WideNotSymmetric)?;
+        let scale = lengths::scale(tree);
+        self.ridges = wide::add_ridges(&mut self.plan.tree, &mut mirror, ridges, scale)?;
         let roots =
             wide::roots(&self.plan.tree, &mirror).ok_or(GridDesignError::WideWithoutEnds)?;
         let cut = wide::cut(lengths::in_units(tree, width));
@@ -270,7 +307,12 @@ impl GridDesigner {
         &mut self,
         keep_going: &mut dyn FnMut() -> bool,
     ) -> Option<Result<GridDesign, GridDesignError>> {
-        self.advance(keep_going).transpose()
+        let made = match self.advance(keep_going) {
+            // Buscar otra más fina no puede costar la que ya hay.
+            Err(GridDesignError::TooLarge { .. }) if self.best.is_some() => self.finish(),
+            made => made,
+        };
+        made.transpose()
     }
 
     fn advance(
@@ -294,7 +336,15 @@ impl GridDesigner {
         let round = round(plan.tree.leaves.len());
         // Con el cuerpo ancho, donde no sale pronto no suele salir.
         let round = if plan.wide.is_some() { round / WIDE_HASTE } else { round };
-        if k >= (self.options.extra_grid + 1) * round {
+        if let Some(best) = &mut self.best {
+            if best.left == 0 {
+                return self.finish();
+            }
+            best.left -= 1;
+        }
+        // Lo que se cede de papel. Buscando otra más fina, lo mismo que la primera.
+        let extra = self.best.as_ref().map_or(k / round, |b| b.extra);
+        if extra > self.options.extra_grid {
             if plan.mirror.is_none() || plan.wide.is_some() {
                 return Err(GridDesignError::NoLayers { tried: self.tried, last: self.last });
             }
@@ -307,7 +357,7 @@ impl GridDesigner {
         let nth = seed.wrapping_add(k as u64);
         let (placement, axis) = match (&mut plan.wide, &plan.mirror) {
             (Some(wide), Some(mirror)) => {
-                let at = (k, k / round);
+                let at = (k, extra);
                 let (root, placement) =
                     wide.place(mirror, at, self.options.min_grid, nth, keep_going)?;
                 plan.tree.clone_from(&root.tree);
@@ -329,7 +379,7 @@ impl GridDesigner {
                 } else {
                     (Style::Border, border)
                 };
-                let grid = grid.max(self.options.min_grid) + (k / round) as i32;
+                let grid = grid.max(self.options.min_grid) + extra as i32;
                 plan.place(style, grid, nth, keep_going)?
             }
         };
@@ -338,6 +388,17 @@ impl GridDesigner {
             None => Folding::new(&plan.tree, &placement),
         }
         .map_err(GridDesignError::Internal)?;
+        if let Some(Best { design, .. }) = &self.best {
+            let longer = |l: &[(NodeId, i32)]| l.iter().map(|l| l.1).sum::<i32>();
+            if placement.grid > design.grid
+                || longer(&self.longer) > longer(&design.longer)
+                || folding.thickness() >= design.folding.thickness()
+            {
+                plan.tried += 1;
+                self.tried += 1;
+                return Ok(None);
+            }
+        }
         // Con la mitad no hay reflejo que buscar: se hace al final.
         let mirrored = axis.filter(|_| cut.is_none());
         let twin = mirrored
@@ -392,10 +453,24 @@ impl GridDesigner {
             axis,
             body_width: cut.map(|c| c + 1),
             longer: self.longer.clone(),
+            ridges: self.ridges.clone(),
+            sides_past: cut.map_or(0, |_| wide::sides_past(&folding)),
             folding,
             layers,
         };
-        if cut.is_none() {
+        let (left, extra) = match &self.best {
+            Some(best) => (best.left, best.extra),
+            None => (self.options.thinner_tries, extra),
+        };
+        self.best = Some(Best { design: Box::new(design), left, extra });
+        Ok(None)
+    }
+
+    /// Da la mejor. Con el cuerpo ancho, falta comprobar la figura entera.
+    fn finish(&mut self) -> Result<Option<GridDesign>, GridDesignError> {
+        let Some(Best { design, .. }) = self.best.take() else { return Ok(None) };
+        let design = GridDesign { tried: self.tried, conflicts: self.conflicts, ..*design };
+        if design.body_width.is_none() {
             return Ok(Some(design));
         }
         let job = FlatLayerJob::new(&design.pattern, LayerParams::default())

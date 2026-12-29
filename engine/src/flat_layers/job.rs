@@ -44,9 +44,9 @@ use crate::flat_diagnosis::{
 use crate::flat_layers::constraints::{ConstraintError, TransitivityCount};
 use crate::flat_layers::overlay::OverlayError;
 use crate::flat_layers::solver::{
-    marks_of_cp, seed_assignment, ComponentSolutions, EdgeMark, GuessStatus, InitialAssignment,
-    InitialStatus, LayerProblem, LayerSearch, PrepareError, Propagator, PropagatorMemory,
-    SearchError, SolverError, Unsatisfiable,
+    marks_of_cp, seed_assignment, ComponentSolutions, EdgeMark, Grouping, GuessStatus,
+    InitialAssignment, InitialStatus, LayerProblem, LayerSearch, PrepareError, Propagator,
+    PropagatorMemory, SearchError, SolverError, Unsatisfiable,
 };
 use crate::flat_layers::state::{LayerState, StateError};
 use crate::flat_layers::{FlatInput, OverlayBuilder, OverlayGraph, OverlayStats};
@@ -60,6 +60,9 @@ use crate::flat_layers::{FlatInput, OverlayBuilder, OverlayGraph, OverlayStats};
 /// acota la búsqueda a unos 4.7 s nativos en ese peor caso medido (y a ~40 ms en el típico).
 /// Es un margen de 16x sobre el máximo observado. Determinista: cuenta unidades, nunca tiempo.
 pub const DEFAULT_WORK_CAP: u64 = 1_000;
+
+/// Variables que se agrupan entre pausa y pausa de [`LayerPhase::Components`].
+const COMPONENTS_SLICE: usize = 256;
 
 /// Parámetros de [`solve_flat_layers`].
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -232,6 +235,7 @@ pub struct FlatLayerJob {
     ia: Option<InitialAssignment>,
     assignment: Option<Vec<u8>>,
     trans: Option<TransitivityCount>,
+    grouping: Option<Grouping>,
     components: Option<usize>,
     search: Option<LayerSearch>,
     result: Option<Result<FlatLayers, LayerError>>,
@@ -297,6 +301,7 @@ impl FlatLayerJob {
             ia: None,
             assignment: None,
             trans: None,
+            grouping: None,
             components: None,
             search: None,
             result: None,
@@ -331,7 +336,16 @@ impl FlatLayerJob {
                 LayerPhase::Problem => self.do_problem(),
                 LayerPhase::Seed => self.do_seed(),
                 LayerPhase::InitialAssignment => self.do_initial(budget),
-                LayerPhase::Components => self.do_components(),
+                LayerPhase::Components => match self.do_components() {
+                    // A mitad: se devuelve el turno, sin gastar.
+                    0 => {
+                        return JobStatus::Running {
+                            phase: self.phase,
+                            units_done: self.units_done,
+                        }
+                    }
+                    used => used,
+                },
                 LayerPhase::Search => self.do_search(budget),
             };
             self.units_done += used;
@@ -428,20 +442,28 @@ impl FlatLayerJob {
         used
     }
 
+    /// Una unidad en total, la gasta al terminar: 0 = falta. En un patrón muy grueso dura segundos.
     fn do_components(&mut self) -> u64 {
         let (Some(g), Some(p), Some(mem), Some(ia)) =
-            (self.graph.as_ref(), self.problem.as_ref(), self.memory.take(), self.ia.take())
+            (self.graph.as_ref(), self.problem.as_ref(), self.memory.take(), self.ia.as_ref())
         else {
             self.finish(Err(LayerError::Solver(SolverError::BadInput)));
             return 1;
         };
+        let grouping = self.grouping.get_or_insert_with(|| Grouping::new(ia.assignment()));
         let mut pr = Propagator::resume(g, p, mem);
-        let components = pr.get_components(ia.assignment());
+        let done = grouping.step(&mut pr, ia.assignment(), COMPONENTS_SLICE);
         let trans = pr.trans();
         self.memory = Some(pr.suspend());
-        match components {
-            Ok(components) => {
-                let ba = ia.into_assignment();
+        match done {
+            Ok(false) => return 0,
+            Err(e) => self.finish(Err(LayerError::Solver(e))),
+            Ok(true) => {
+                let (Some(grouping), Some(ia)) = (self.grouping.take(), self.ia.take()) else {
+                    self.finish(Err(LayerError::Solver(SolverError::BadInput)));
+                    return 1;
+                };
+                let (components, ba) = (grouping.into_components(), ia.into_assignment());
                 self.trans = Some(trans);
                 self.components = Some(components.len());
                 let search = LayerSearch::new(
@@ -457,7 +479,6 @@ impl FlatLayerJob {
                 self.assignment = Some(ba);
                 self.phase = LayerPhase::Search;
             }
-            Err(e) => self.finish(Err(LayerError::Solver(e))),
         }
         1
     }

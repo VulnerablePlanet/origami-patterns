@@ -15,9 +15,16 @@
 //! * **Media figura tiene orden de capas**, contando con que el papel sigue por el eje. La otra media es
 //!   su reflejo y no la toca. Mirar la figura entera no sirve: las patas rodean al tronco.
 //!
+//! # Las crestas
+//!
+//! Una punta corta SOBRE el eje ([`Ridge`]) deja papel reservado en la espalda: su pliegue cruza la franja
+//! de lado a lado, como una fila de escamas. Acorta la espalda y no los lados, que asoman más
+//! ([`GridDesign::sides_past`](super::GridDesign::sides_past)). Ver `docs/estudio-escamas-lomo.md`.
+//!
 //! Que la figura terminada pliega lo comprueba después el resolvedor de capas general. Medidas y límites
 //! en `docs/estudio-zonas-anchas.md`.
 
+use super::folding::{cell_height, Folding};
 use super::placement::{place_wide, Placement, Style, MAX_GRID};
 use super::{GridDesignError, GridTree, Mirror};
 use crate::planar::{Segment, SegmentAssignment};
@@ -27,6 +34,96 @@ use crate::tree::NodeId;
 /// franja mide otro tanto en unidades, y cada mitad de la figura pone media más.
 pub(super) fn cut(width: i32) -> i32 {
     width - 1
+}
+
+/// Una cresta del tronco, en las unidades de longitud del árbol.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Ridge {
+    /// El hueso del tronco en el que está.
+    pub bone: [NodeId; 2],
+    /// Dónde: la parte del hueso recorrida desde `bone[0]`, entre 0 y 1.
+    pub at: f64,
+    /// Cuánto sobresale. Gasta el doble de espalda.
+    pub height: f64,
+}
+
+/// Una cresta ya puesta, en unidades de rejilla.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlacedRidge {
+    /// Su punta, que no está en el árbol de partida: va detrás de sus nodos.
+    pub tip: NodeId,
+    /// A qué distancia de `bone[0]`, y lo que mide el hueso.
+    pub at: i32,
+    pub of: i32,
+    pub height: i32,
+}
+
+/// Pone las crestas en el árbol y en su simetría, con `scale` unidades de rejilla por unidad de longitud.
+/// Cada una va a la unidad más cercana que quede libre: así la rejilla no se afina por ellas, que
+/// engordaría la figura entera. Salen en el orden de `ridges`.
+pub(super) fn add_ridges(
+    tree: &mut GridTree,
+    mirror: &mut Mirror,
+    ridges: &[Ridge],
+    scale: f64,
+) -> Result<Vec<PlacedRidge>, GridDesignError> {
+    let mut placed = vec![PlacedRidge { tip: 0, at: 0, of: 0, height: 0 }; ridges.len()];
+    // Por huesos, contando siempre desde el extremo que va antes en el tronco.
+    let on = |r: &Ridge| {
+        let k = |n: NodeId| mirror.spine.iter().position(|&s| s == n);
+        match (k(r.bone[0]), k(r.bone[1])) {
+            (Some(a), Some(b)) if a + 1 == b => Some((a, r.at)),
+            (Some(a), Some(b)) if b + 1 == a => Some((b, 1.0 - r.at)),
+            _ => None,
+        }
+    };
+    let mut order = Vec::new();
+    for (i, r) in ridges.iter().enumerate() {
+        if !(r.at > 0.0 && r.at < 1.0 && r.height > 0.0 && r.height.is_finite()) {
+            return Err(GridDesignError::InvalidRidge);
+        }
+        let (bone, at) = on(r).ok_or(GridDesignError::RidgeOffTrunk)?;
+        order.push((bone, at, i));
+    }
+    order.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
+    let trunk = mirror.spine.clone();
+    for group in order.chunk_by(|a, b| a.0 == b.0) {
+        let (mut from, to) = (trunk[group[0].0], trunk[group[0].0 + 1]);
+        let length = (tree.depth[from] - tree.depth[to]).abs();
+        if group.len() as i32 >= length {
+            return Err(GridDesignError::RidgesDontFit { room: length - 1 });
+        }
+        let mut last = 0;
+        for (k, &(_, at, i)) in group.iter().enumerate() {
+            let after = (group.len() - 1 - k) as i32;
+            let spot = (at * f64::from(length)).round() as i32;
+            let spot = spot.clamp(last + 1, length - 1 - after);
+            let height = (ridges[i].height * scale).round().clamp(1.0, 1e6) as i32;
+            let (joint, tip) = tree.sprout([from, to], spot - last, height);
+            mirror.twin.extend([joint, tip]);
+            let before = mirror.spine.iter().position(|&n| n == to).unwrap_or(0);
+            mirror.spine.insert(before, joint);
+            let ahead = trunk[group[0].0] == ridges[i].bone[0];
+            let at = if ahead { spot } else { length - spot };
+            placed[i] = PlacedRidge { tip, at, of: length, height };
+            (from, last) = (joint, spot);
+        }
+    }
+    Ok(placed)
+}
+
+/// Lo que los lados asoman más allá de la espalda, contando los dos extremos, en medias unidades. `half`
+/// es media figura: su última columna de papel es la que toca la espalda.
+pub(super) fn sides_past(half: &Folding) -> i32 {
+    let width = (half.columns.end - half.columns.start) as usize;
+    let span = |cells: &mut dyn Iterator<Item = u32>| {
+        let heights = cells.map(|c| cell_height(c, half.side));
+        heights.fold((i32::MAX, i32::MIN), |(a, b), h| (a.min(h), b.max(h)))
+    };
+    let all = span(&mut half.cell_of.iter().copied());
+    let back =
+        span(&mut half.cell_of.chunks(2 * width).flat_map(|row| &row[2 * width - 2..]).copied());
+    (all.1 - all.0) - (back.1 - back.0)
 }
 
 /// El árbol visto desde un nodo del tronco.
@@ -57,7 +154,8 @@ pub(super) fn roots(tree: &GridTree, mirror: &Mirror) -> Option<Vec<Rooted>> {
     let reach: Vec<(i32, i32)> = inner
         .iter()
         .map(|&n| {
-            let off = |&&l: &&NodeId| l != last && tree.meets(l, last) == n;
+            // Las crestas van en el eje, como el tronco: no son patas.
+            let off = |&&l: &&NodeId| mirror.twin[l] != l && tree.meets(l, last) == n;
             let far = tree.leaves.iter().filter(off).map(|&l| tree.depth[l] - tree.depth[n]);
             (tree.depth[n], far.max().unwrap_or(0))
         })
@@ -141,10 +239,10 @@ pub(super) struct Spine {
 }
 
 impl Spine {
-    /// `ends`: a qué altura del papel está cada extremo del tronco y su distancia a la raíz.
-    pub fn new(grid: i32, ends: [(i32, i32); 2]) -> Spine {
-        let at = |k: i32| ends.map(|(y, depth)| 4 * depth - (4 * y - (2 * k + 1)).abs());
-        let heights = (0..2 * grid).map(|k| at(k).into_iter().max().unwrap_or(0)).collect();
+    /// `tips`: a qué altura del papel está cada punta del eje y su distancia a la raíz.
+    pub fn new(grid: i32, tips: &[(i32, i32)]) -> Spine {
+        let at = |k: i32| tips.iter().map(move |t| 4 * t.1 - (4 * t.0 - (2 * k + 1)).abs()).max();
+        let heights = (0..2 * grid).map(|k| at(k).unwrap_or(0)).collect();
         Spine { grid, heights }
     }
 

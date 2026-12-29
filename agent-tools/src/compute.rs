@@ -5,9 +5,9 @@
 use editor_core::assign_apply::{apply_assignment, crease_elements};
 use editor_core::assign_plan::{assign_plan, Recalc};
 use editor_core::document::EditorDocument;
-use editor_core::generators::{self, GeneratorError, TreePatternJob};
+use editor_core::generators::{self, GeneratorError, TreePattern, TreePatternJob};
 use editor_core::tree_parts::{sketch_from_parts, Part};
-use editor_core::tree_sketch::TreeSketch;
+use editor_core::tree_sketch::{Ridge, TreeSketch};
 use engine::border_fold::border_defects;
 use engine::flat_fold::local_flat_foldability_check;
 use engine::kawasaki::kawasaki_check;
@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::edit::Pt;
 use crate::error::{ErrorCode, ToolError};
+use crate::figure;
 use crate::problem::Explainer;
 pub use crate::problem::Problem;
 use crate::tree::{check_name, Bone, SkeletonSummary};
@@ -154,6 +155,24 @@ pub struct FigureRequest {
     /// part at each end of the trunk, like a head and a tail, and it costs paper. Default: narrow, or
     /// what the drawn tree says.
     pub body_width: Option<f64>,
+    /// Up to 4 folds reserved across the back; needs body_width. You choose where and how high. They
+    /// go to whole units of the grid, one apart from each other and from the ends of the bone. Default:
+    /// none, or those of the drawn tree.
+    pub ridges: Option<Vec<RidgeSpec>>,
+}
+
+/// A fold reserved across a wide back, from side to side, like one row of scales or plates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+pub struct RidgeSpec {
+    /// The trunk bone it crosses, by the part where that bone ends, such as "hips" or "tail". Only parts
+    /// in line from the head to the tail.
+    pub part: String,
+    /// How far along that bone, from the end nearest to the body.
+    pub at: f64,
+    /// How much paper sticks out. It uses twice that length of the back.
+    pub height: f64,
 }
 
 /// A figure to draw as a stick figure only, for the user to review.
@@ -167,6 +186,9 @@ pub struct SketchRequest {
     /// on its sides (a pangolin, a turtle, a beetle). It needs a left-right symmetric figure with one
     /// part at each end of the trunk, like a head and a tail, and it costs paper. Default: narrow.
     pub body_width: Option<f64>,
+    /// Up to 4 folds reserved across the back (see ridges in design_from_tree). Needs body_width.
+    #[serde(default)]
+    pub ridges: Vec<RidgeSpec>,
 }
 
 fn sketch(parts: &[PartSpec]) -> Result<TreeSketch, ToolError> {
@@ -194,6 +216,42 @@ pub(crate) fn set_width(sketch: &mut TreeSketch, width: Option<f64>) -> Result<(
     Err(ToolError::invalid(format!("body_width va de {low} a {high}")))
 }
 
+/// Pone las crestas, que se piden por el nombre de la parte y por distancia desde el cuerpo.
+pub(crate) fn set_ridges(sketch: &mut TreeSketch, specs: &[RidgeSpec]) -> Result<(), ToolError> {
+    let ridge = |r: &RidgeSpec| {
+        let wrong = |why: &str| ToolError::invalid(format!("cresta en «{}»: {why}", r.part));
+        let end =
+            sketch.find(&r.part).ok_or_else(|| wrong("no hay ninguna parte con ese nombre"))?;
+        let start = sketch.parent(end).ok_or_else(|| {
+            wrong("el cuerpo es un punto; di la parte en la que acaba el hueso, como la cadera")
+        })?;
+        let length = (sketch.nodes()[end] - sketch.nodes()[start]).norm();
+        if !(r.at > 0.0 && r.at < length) {
+            return Err(wrong(&format!("at va entre 0 y {}, lo que mide", short(length))));
+        }
+        Ok(Ridge { bone: [start, end], at: r.at / length, height: r.height })
+    };
+    let ridges = specs.iter().map(ridge).collect::<Result<Vec<_>, _>>()?;
+    sketch.set_ridges(ridges).map_err(ToolError::invalid)
+}
+
+/// Una cresta del árbol, como se pide.
+pub(crate) fn ridge_spec(sketch: &TreeSketch, r: &Ridge) -> RidgeSpec {
+    let [a, b] = r.bone;
+    let (end, at) = if sketch.parent(a) == Some(b) { (a, 1.0 - r.at) } else { (b, r.at) };
+    let at = short(at * bone_length(sketch, r));
+    RidgeSpec { part: sketch.handle(end), at, height: short(r.height) }
+}
+
+fn bone_length(sketch: &TreeSketch, r: &Ridge) -> f64 {
+    let [a, b] = r.bone.map(|i| sketch.nodes()[i]);
+    (b - a).norm()
+}
+
+fn short(v: f64) -> f64 {
+    (1e3 * v).round() / 1e3
+}
+
 fn small_enough(sketch: &TreeSketch) -> Result<(), ToolError> {
     if sketch.nodes().len() > MAX_TREE_NODES {
         return Err(ToolError::invalid(format!("una figura admite hasta {MAX_TREE_NODES} nodos")));
@@ -212,6 +270,7 @@ pub fn sketch_figure(
 ) -> Result<(EditorDocument, SkeletonSummary), ToolError> {
     let mut sketch = sketch(&req.parts)?;
     set_width(&mut sketch, req.body_width)?;
+    set_ridges(&mut sketch, &req.ridges)?;
     let bones = req.parts.iter().map(|p| Bone { name: p.name.clone(), length: p.length }).collect();
     let summary = SkeletonSummary { tips: tips(&sketch), bones };
     let mut next = doc.clone();
@@ -223,6 +282,15 @@ pub fn sketch_figure(
 pub struct Longer {
     pub part: String,
     pub units: u32,
+}
+
+/// Una cresta ya puesta.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RidgeSummary {
+    /// Su nombre en `flaps`.
+    pub name: String,
+    #[serde(flatten)]
+    pub ridge: RidgeSpec,
 }
 
 /// Cómo salió el diseño, para que el agente se lo cuente al usuario y sepa qué ajustar.
@@ -240,9 +308,38 @@ pub struct DesignSummary {
     /// lo eran más que ellas, y cuántas unidades de rejilla. Se meten hacia dentro al plegar.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub made_longer: Vec<Longer>,
+    /// Las crestas donde han quedado, que puede no ser justo donde se pidieron. Su papel está en `flaps`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ridges: Vec<RidgeSummary>,
+    /// Con crestas: cuánto asoman los lados más allá de la espalda, contando los dos extremos, en unidades de
+    /// rejilla. Es papel que queda a la vista o hay que meter hacia dentro.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sides_past_back: Option<f64>,
     /// Dónde quedó cada punta en el papel.
     pub flaps: Vec<FlapView>,
+    /// Capas de papel donde más hay, ya plegada.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub most_layers: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warning: Option<&'static str>,
+    /// La misma figura con el cuerpo de otros anchos. Ver [`compare_widths`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub other_widths: Vec<WidthOption>,
 }
+
+/// Cómo saldría la figura con otro ancho del cuerpo.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct WidthOption {
+    /// `null` = estrecho, sin ancho del cuerpo.
+    pub body_width: Option<f64>,
+    pub grid: u32,
+    pub most_layers: usize,
+    /// Tamaño de la figura respecto a la que se ha hecho.
+    pub size_percent: u32,
+}
+
+/// Los anchos que se comparan, en veces la parte más corta.
+const WIDTHS: [f64; 4] = [0.5, 1.0, 1.5, 2.5];
 
 /// Tope de nodos. El plazo corta los cálculos largos; esto, los disparates.
 pub(crate) const MAX_TREE_NODES: usize = 64;
@@ -269,6 +366,9 @@ pub fn design_from_tree(
     if req.body_width.is_some() {
         set_width(&mut sketch, req.body_width)?;
     }
+    if let Some(ridges) = &req.ridges {
+        set_ridges(&mut sketch, ridges)?;
+    }
     small_enough(&sketch)?;
     let paper = req.paper_size.unwrap_or_else(|| doc.paper_size());
     // Un árbol a medias o un papel imposible: cosa de los argumentos, no de la geometría.
@@ -276,34 +376,106 @@ pub fn design_from_tree(
     if min_grid > MAX_MIN_GRID {
         return Err(ToolError::invalid(format!("min_grid admite hasta {MAX_MIN_GRID}")));
     }
-    let mut job = TreePatternJob::new(&sketch, paper, req.symmetric.unwrap_or(true))
+    let job = TreePatternJob::new(&sketch, paper, req.symmetric.unwrap_or(true))
         .map_err(|e| ToolError::invalid(e.to_string()))?
         .with_min_grid(min_grid);
-    let outcome = loop {
-        if !keep_going() {
-            return Err(ToolError::new(ErrorCode::Timeout, "cálculo cancelado; no se cambió nada"));
-        }
-        if let Some(outcome) = job.step(&mut keep_going) {
-            break outcome;
-        }
-    };
-    let made = match outcome {
-        Err(_) if !keep_going() => {
-            return Err(ToolError::new(ErrorCode::Timeout, "cálculo cancelado; no se cambió nada"));
-        }
-        other => other.map_err(generator_error)?,
-    };
+    let made = run(job, &mut keep_going)?;
+    let most_layers = figure::thickness(&made.document);
+    // Se cuenta lo que ha salido, no lo que se pidió.
+    let ridges: Vec<RidgeSummary> = sketch
+        .ridges()
+        .iter()
+        .zip(&made.ridges)
+        .map(|(r, m)| {
+            let height = m.height * bone_length(&sketch, r);
+            let ridge = ridge_spec(&sketch, &Ridge { at: m.at, height, ..*r });
+            RidgeSummary { name: m.name.clone(), ridge }
+        })
+        .collect();
     let summary = DesignSummary {
         tips: tips(&sketch),
         grid: made.grid,
         symmetric: made.symmetric,
         length_error_percent: (1000.0 * made.length_error).round() / 10.0,
         made_longer: made.longer.into_iter().map(|(part, units)| Longer { part, units }).collect(),
+        sides_past_back: (!ridges.is_empty()).then_some(made.sides_past),
+        ridges,
         flaps: flap_views(&made.document),
+        most_layers,
+        warning: most_layers.and_then(figure::warning),
+        other_widths: Vec::new(),
     };
     let mut next = made.document;
     next.set_tree(sketch);
     Ok((next, summary))
+}
+
+fn run(
+    mut job: TreePatternJob,
+    keep_going: &mut dyn FnMut() -> bool,
+) -> Result<TreePattern, ToolError> {
+    let cancelled = || ToolError::new(ErrorCode::Timeout, "cálculo cancelado; no se cambió nada");
+    let outcome = loop {
+        if !keep_going() {
+            return Err(cancelled());
+        }
+        if let Some(outcome) = job.step(keep_going) {
+            break outcome;
+        }
+    };
+    match outcome {
+        Err(_) if !keep_going() => Err(cancelled()),
+        other => other.map_err(generator_error),
+    }
+}
+
+/// La figura recién diseñada, `made`, con el cuerpo de otros anchos: el ancho cambia las capas y el tamaño
+/// más que ninguna otra cosa, y quien diseña no puede adivinarlo. Es un extra: da los que salgan mientras
+/// `keep_going`, y ninguno si la figura no admite un cuerpo ancho.
+pub fn compare_widths(
+    made: &EditorDocument,
+    grid: u32,
+    req: &FigureRequest,
+    mut keep_going: impl FnMut() -> bool,
+) -> Vec<WidthOption> {
+    if req.symmetric == Some(false) {
+        return Vec::new();
+    }
+    let tree = made.tree();
+    let lengths = (0..tree.edges().len()).filter_map(|i| tree.edge_length(i));
+    let shortest = lengths.fold(f64::INFINITY, f64::min);
+    let used = tree.body_width();
+    let same = |w: Option<f64>| match (w, used) {
+        (Some(a), Some(b)) => (a - b).abs() < 1e-6 * b,
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    let widths =
+        WIDTHS.map(|w| Some((100.0 * w * shortest).round() / 100.0)).into_iter().chain([None]);
+    let mut out: Vec<WidthOption> = Vec::new();
+    // Las crestas cruzan una espalda: con ellas, estrecho no puede ser.
+    let possible = |w: &Option<f64>| w.is_some() || tree.ridges().is_empty();
+    for body_width in widths.filter(|&w| !same(w)).filter(possible) {
+        if !keep_going() {
+            break;
+        }
+        let mut sketch = tree.clone();
+        if !sketch.set_body_width(body_width) {
+            continue;
+        }
+        let Ok(job) = TreePatternJob::new(&sketch, made.paper_size(), true) else { continue };
+        let job = job.with_min_grid(req.min_grid.unwrap_or(0));
+        let Ok(other) = run(job, &mut keep_going) else { continue };
+        let Some(most_layers) = figure::thickness(&other.document) else { continue };
+        // Dos anchos que en la rejilla son el mismo.
+        out.pop_if(|o| (o.grid, o.most_layers) == (other.grid, most_layers));
+        out.push(WidthOption {
+            body_width,
+            grid: other.grid,
+            most_layers,
+            size_percent: (100.0 * f64::from(grid) / f64::from(other.grid)).round() as u32,
+        });
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -361,6 +533,34 @@ pub fn compare(before: &EditorDocument, after: &EditorDocument) -> Trial {
     let new_count = new_problems.len();
     new_problems.truncate(MAX_DETAILS);
     Trial { validation: new, new_problems, new_count, fixed_count }
+}
+
+/// Un cambio que ha dejado sin plegar lo que plegaba.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Broken {
+    pub count: usize,
+    /// Como mucho 3; el resto, con `validate`.
+    pub problems: Vec<Problem>,
+    pub advice: &'static str,
+}
+
+/// `Some` si `before` pasaba las comprobaciones locales y `after` no. Quien dibuja desde cero no las pasa
+/// hasta el final, y no hay que decírselo en cada trazo.
+pub fn breaks_fold(before: &EditorDocument, after: &EditorDocument) -> Option<Broken> {
+    let old = check(before);
+    if !old.locally_flat_foldable || old.interior_vertices == 0 {
+        return None;
+    }
+    let mut problems = check(after).problems;
+    let count = problems.len();
+    problems.truncate(3);
+    (count > 0).then_some(Broken {
+        count,
+        problems,
+        advice:
+            "the pattern folded flat before this edit and now it does not: correct it, or go back \
+                 with history. To shape a folded figure use fold_figure, which checks it",
+    })
 }
 
 pub(crate) fn check(doc: &EditorDocument) -> ValidationSummary {

@@ -82,7 +82,7 @@ pub fn marks(figure: &FinalFigureRes) -> Option<(Tone, &[FailureItem])> {
     }
 }
 
-/// «Ver marcas»: si se pintan los marcadores de fallo del lienzo 2D. Es de VISTA (no viaja con
+/// «Ver marcas»: si se pintan los marcadores del lienzo 2D, los de fallo y los verdes. Es de VISTA (no viaja con
 /// el proyecto) y nace VISIBLE; se reinicia con la sesión.
 #[derive(Resource)]
 pub struct MarksVisibleRes(pub bool);

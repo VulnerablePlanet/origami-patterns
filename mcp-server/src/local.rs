@@ -1,5 +1,6 @@
 //! Las MISMAS herramientas, sin puerto ni token, para el chat de dentro de la aplicación.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -80,7 +81,7 @@ impl LocalTools {
                 shows: t.name == SHOWS,
                 name: t.name.to_string(),
                 description: t.description.unwrap_or_default().to_string(),
-                schema: Value::Object((*t.input_schema).clone()),
+                schema: slim(Value::Object((*t.input_schema).clone()), &mut HashSet::new()),
             })
             .collect();
         all.sort_by(|a, b| a.name.cmp(&b.name));
@@ -102,6 +103,7 @@ impl LocalTools {
             "validate" => with(args, |a| t.validate(a)).await,
             "suggest_fixes" => with(args, |a| t.suggest_fixes(a)).await,
             "accept_fixes" => with(args, |a| t.accept_fixes(a)).await,
+            "read_figure" => with(args, |a| t.read_figure(a)).await,
             "fold_figure" => with(args, |a| t.fold_figure(a)).await,
             "history" => with(args, |a| t.history(a)).await,
             "simulate_3d" => with(args, |a| t.simulate_3d(a)).await,
@@ -111,6 +113,29 @@ impl LocalTools {
             Ok(Ok(r)) | Ok(Err(r)) => outcome(&r),
             Err(why) => Outcome::error(format!("argumentos no válidos: {why}")),
         }
+    }
+}
+
+/// El esquema sin lo que a un modelo no le dice nada: va en CADA petición. Un texto repetido (qué es un
+/// punto) se queda solo la primera vez. Lo que se quita lo sigue comprobando la herramienta al leer.
+fn slim(schema: Value, told: &mut HashSet<String>) -> Value {
+    match schema {
+        Value::Object(fields) => {
+            // Dentro de `properties` las claves son nombres de argumentos, no palabras del esquema.
+            let keep = |(key, value): (String, Value)| {
+                let noise = match (key.as_str(), &value) {
+                    ("$schema" | "format", Value::String(_)) => true,
+                    ("additionalProperties", Value::Bool(false)) => true,
+                    ("minimum", Value::Number(n)) => n.as_f64() == Some(0.0),
+                    ("description", Value::String(text)) => !told.insert(text.clone()),
+                    _ => false,
+                };
+                (!noise).then(|| (key, slim(value, told)))
+            };
+            Value::Object(fields.into_iter().filter_map(keep).collect())
+        }
+        Value::Array(items) => items.into_iter().map(|v| slim(v, told)).collect(),
+        other => other,
     }
 }
 

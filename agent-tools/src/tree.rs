@@ -10,7 +10,7 @@ use nalgebra::Point2;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::compute::{set_width, MAX_TREE_NODES};
+use crate::compute::{set_ridges, set_width, RidgeSpec, MAX_TREE_NODES};
 use crate::error::{ErrorCode, ToolError};
 
 /// Las coordenadas de la imagen van de 0 a esto en cada lado: a los modelos se les da mejor que
@@ -182,6 +182,11 @@ pub enum TreeOp {
     SetBodyWidth {
         width: Option<f64>,
     },
+    /// Set all the folds reserved across the back (see ridges in design_from_tree). An empty list removes
+    /// them.
+    SetRidges {
+        ridges: Vec<RidgeSpec>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, JsonSchema)]
@@ -255,6 +260,7 @@ fn apply(tree: &mut TreeSketch, op: &TreeOp, symmetric: bool) -> Result<(), Tool
             tree.rehang(i, to, symmetric).map_err(|e| not_body(part, e))
         }
         TreeOp::SetBodyWidth { width } => set_width(tree, *width),
+        TreeOp::SetRidges { ridges } => set_ridges(tree, ridges),
         TreeOp::Rename { part, name } => {
             free_name(tree, name)?;
             let i = find(tree, part, symmetric)?;

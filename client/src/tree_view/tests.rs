@@ -504,3 +504,39 @@ fn the_body_width_is_set_from_the_panel() {
     bench.click_at(toggle);
     assert_eq!(bench.sketch.body_width(), None);
 }
+
+/// GARANTIZA que las crestas se añaden y se quitan en el hueso elegido, solo en el tronco de un cuerpo
+/// ancho, y que se ven en el lienzo.
+#[test]
+fn ridges_are_edited_on_the_picked_bone() {
+    fn text(out: &egui::FullOutput, wanted: &str) -> Option<egui::Pos2> {
+        out.shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.text() == wanted => {
+                Some(t.visual_bounding_rect().center())
+            }
+            _ => None,
+        })
+    }
+    let mut bench = Bench::new(TreeTemplate::Quadruped.build());
+    let trunk = (1..bench.sketch.nodes().len())
+        .find(|&i| bench.sketch.on_axis(i) && bench.sketch.parent(i) == Some(BODY))
+        .unwrap();
+    bench.state.selected = vec![trunk];
+    assert!(text(&bench.frame(vec![]), "Añadir cresta").is_none(), "estrecho no las admite");
+    assert!(bench.sketch.set_body_width(Some(3.0)));
+    let plain = bench.frame(vec![]);
+    bench.click_at(text(&plain, "Añadir cresta").expect("a la vista"));
+    assert_eq!(bench.sketch.ridges().len(), 1);
+    let r = bench.sketch.ridges()[0];
+    assert_eq!((r.bone, r.at, r.height), ([BODY, trunk], 0.5, 1.0));
+    let out = bench.frame(vec![]);
+    assert!(text(&out, "Cresta a").is_some() && out.shapes.len() > plain.shapes.len());
+
+    let leg = (1..bench.sketch.nodes().len()).find(|&i| !bench.sketch.on_axis(i)).unwrap();
+    bench.state.selected = vec![leg];
+    assert!(text(&bench.frame(vec![]), "Añadir cresta").is_none(), "una pata no es el tronco");
+
+    let mut state = std::mem::take(&mut bench.state);
+    apply_command(TreeCommand::SetRidge(0, None), &mut bench.sketch, &mut state);
+    assert!(bench.sketch.ridges().is_empty() && state.last_error.is_none());
+}

@@ -128,9 +128,40 @@ pub struct LayerProblem {
     pub bf: Vec<u64>,
     pub constraints: Constraints,
     pub cc: TacoTortillaComponents,
+    /// Caras, y por cada par de ellas el índice de su variable más uno (0 = no se solapan). Vacía si
+    /// son demasiadas: entonces se busca en `bf`.
+    faces: usize,
+    index: Vec<u32>,
+}
+
+/// Hasta aquí la tabla ocupa 36 MB como mucho.
+const MAX_INDEXED_FACES: usize = 3_000;
+
+fn index_of(bf: &[u64], faces: usize) -> Vec<u32> {
+    if faces > MAX_INDEXED_FACES {
+        return Vec::new();
+    }
+    let mut index = vec![0; faces * faces];
+    for (i, &key) in bf.iter().enumerate() {
+        let (a, b) = unpair_key(key);
+        for (x, y) in [(a, b), (b, a)] {
+            if let Some(slot) = index.get_mut(x as usize * faces + y as usize) {
+                *slot = i as u32 + 1;
+            }
+        }
+    }
+    index
 }
 
 impl LayerProblem {
+    /// Lo mismo que [`variable_index`] en `bf`, sin buscar: se pregunta cientos de millones de veces.
+    pub fn variable(&self, a: usize, b: usize) -> Option<usize> {
+        if self.index.is_empty() || a >= self.faces || b >= self.faces {
+            return variable_index(&self.bf, a, b);
+        }
+        (self.index[a * self.faces + b] as usize).checked_sub(1)
+    }
+
     pub fn build(g: &OverlayGraph) -> Result<LayerProblem, ConstraintError> {
         let bf = variables_of(g);
         let constraints = crate::flat_layers::constraints::build_constraints(g, &bf)?;
@@ -138,7 +169,9 @@ impl LayerProblem {
             &constraints,
             g.faces_cells.len(),
         );
-        Ok(LayerProblem { bf, constraints, cc })
+        let faces = g.faces_cells.len();
+        let index = index_of(&bf, faces);
+        Ok(LayerProblem { bf, constraints, cc, faces, index })
     }
 }
 
@@ -272,8 +305,7 @@ impl<'a> Propagator<'a> {
     }
 
     fn var_of(&self, x: u32, y: u32) -> Result<usize, SolverError> {
-        variable_index(&self.p.bf, x as usize, y as usize)
-            .ok_or(SolverError::MissingVariable { a: x, b: y })
+        self.p.variable(x as usize, y as usize).ok_or(SolverError::MissingVariable { a: x, b: y })
     }
 
     /// `unpack_cons`: las restricciones de tipo `ty` de la variable `var`, como caras
@@ -452,51 +484,111 @@ impl<'a> Propagator<'a> {
         Ok(out.into_iter().collect())
     }
 
-    /// `get_components`: la componente 0 es lo ya asignado (en orden creciente) y las demás
-    /// los grupos de variables sin asignar conectados por restricciones no muertas, de menor a
-    /// mayor tamaño (a igual tamaño, por orden de descubrimiento).
+    /// `get_components` de una vez: ver [`Grouping`].
     pub fn get_components(&mut self, ba: &[u8]) -> Result<Vec<Vec<usize>>, SolverError> {
-        if ba.len() != self.p.bf.len() {
+        let mut grouping = Grouping::new(ba);
+        while !grouping.step(self, ba, usize::MAX)? {}
+        Ok(grouping.into_components())
+    }
+}
+
+/// `get_components` como máquina de estados: la componente 0 es lo ya asignado (en orden creciente) y
+/// las demás los grupos de variables sin asignar conectados por restricciones no muertas, de menor a
+/// mayor tamaño (a igual tamaño, por orden de descubrimiento).
+#[derive(Debug, Clone)]
+pub struct Grouping {
+    groups: Vec<Vec<usize>>,
+    /// El grupo que se está recorriendo y por dónde va.
+    group: Vec<usize>,
+    at: usize,
+    seen: Vec<bool>,
+    /// Variables que aún no están en ningún grupo.
+    left: usize,
+    /// Por dónde seguir buscando el primero del grupo siguiente.
+    next: usize,
+    assigned: Vec<usize>,
+}
+
+impl Grouping {
+    pub fn new(ba: &[u8]) -> Grouping {
+        let seen: Vec<bool> = ba.iter().map(|&a| a != 0).collect();
+        Grouping {
+            groups: Vec::new(),
+            group: Vec::new(),
+            at: 0,
+            left: seen.iter().filter(|&&s| !s).count(),
+            assigned: (0..ba.len()).filter(|&i| ba[i] != 0).collect(),
+            seen,
+            next: 0,
+        }
+    }
+
+    /// Recorre hasta `max` variables; `true` = ya están todas. `ba` es siempre la de [`Self::new`].
+    pub fn step(
+        &mut self,
+        pr: &mut Propagator<'_>,
+        ba: &[u8],
+        max: usize,
+    ) -> Result<bool, SolverError> {
+        if ba.len() != pr.p.bf.len() || ba.len() != self.seen.len() {
             return Err(SolverError::BadInput);
         }
-        let assigned: Vec<usize> = (0..ba.len()).filter(|&i| ba[i] != 0).collect();
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        let mut seen = vec![false; ba.len()];
         let mut list: Vec<[u32; 4]> = Vec::new();
         let mut forced: Vec<(usize, u8)> = Vec::new();
-        for start in 0..ba.len() {
-            if seen[start] || ba[start] != 0 {
-                continue;
+        for _ in 0..max {
+            if self.at == self.group.len() {
+                if !self.group.is_empty() {
+                    self.groups.push(std::mem::take(&mut self.group));
+                    self.at = 0;
+                }
+                while self.seen.get(self.next) == Some(&true) {
+                    self.next += 1;
+                }
+                if self.next == self.seen.len() {
+                    return Ok(true);
+                }
+                self.seen[self.next] = true;
+                self.left -= 1;
+                self.group.push(self.next);
             }
-            let mut stack = vec![start];
-            seen[start] = true;
-            let mut si = 0;
-            while si < stack.len() {
-                let bi = stack[si];
-                for ty in CONSTRAINT_TYPES {
-                    self.constraint_list(ty, bi, true, &mut list);
-                    let n = face_count(ty);
-                    for f in &list {
-                        if self.infer(ty, &f[..n], ba, &mut forced)? == Inference::Dead {
-                            continue;
-                        }
-                        let (pairs, pn) = pairs_of(ty, &f[..n]).ok_or(SolverError::BadInput)?;
-                        for &(x, y) in &pairs[..pn] {
-                            let j = self.var_of(x, y)?;
-                            if !seen[j] && ba[j] == 0 {
-                                stack.push(j);
-                                seen[j] = true;
-                            }
+            let var = self.group[self.at];
+            self.at += 1;
+            for ty in CONSTRAINT_TYPES {
+                pr.constraint_list(ty, var, true, &mut list);
+                let n = face_count(ty);
+                for f in &list {
+                    // Sin nadie por descubrir, solo queda contar.
+                    if self.left == 0 {
+                        break;
+                    }
+                    let (pairs, pn) = pairs_of(ty, &f[..n]).ok_or(SolverError::BadInput)?;
+                    let mut vars = [0; 6];
+                    for (slot, &(x, y)) in vars.iter_mut().zip(&pairs[..pn]) {
+                        *slot = pr.var_of(x, y)?;
+                    }
+                    // Deducir es lo caro, y no cambia nada si todas son ya de algún grupo.
+                    if vars[..pn].iter().all(|&j| self.seen[j])
+                        || pr.infer(ty, &f[..n], ba, &mut forced)? == Inference::Dead
+                    {
+                        continue;
+                    }
+                    for &j in &vars[..pn] {
+                        if !self.seen[j] {
+                            self.seen[j] = true;
+                            self.left -= 1;
+                            self.group.push(j);
                         }
                     }
                 }
-                si += 1;
             }
-            groups.push(stack);
         }
-        groups.sort_by_key(|c| c.len()); // estable
-        groups.insert(0, assigned);
-        Ok(groups)
+        Ok(false)
+    }
+
+    pub fn into_components(mut self) -> Vec<Vec<usize>> {
+        self.groups.sort_by_key(|c| c.len()); // estable
+        self.groups.insert(0, self.assigned);
+        self.groups
     }
 }
 

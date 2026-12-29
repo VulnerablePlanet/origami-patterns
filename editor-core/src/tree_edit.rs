@@ -247,6 +247,7 @@ impl TreeSketch {
                 next.nodes[t] = self.reflected(next.nodes[n]);
             }
         }
+        next.renumber_ridges(Some);
         *self = next;
         Ok(())
     }
@@ -315,6 +316,50 @@ mod tests {
         let text = serde_json::to_string(&s).unwrap();
         assert_eq!(serde_json::from_str::<TreeSketch>(&text).unwrap().body_width(), Some(2.5));
         assert!(serde_json::from_str::<TreeSketch>(&text.replace("2.5", "-2.5")).is_err());
+    }
+
+    /// Las crestas siguen en su sitio del hueso cuando el árbol cambia, y se van con el hueso.
+    #[test]
+    fn ridges_follow_their_bone() {
+        use crate::tree_sketch::Ridge;
+        let mut s = dog();
+        let ridge = |a: usize, b: usize, at| Ridge { bone: [a, b], at, height: 1.0 };
+        let hips = at(&s, "hips");
+        assert!(!serde_json::to_string(&s).unwrap().contains("ridges"));
+        s.set_ridges(vec![ridge(0, hips, 0.25), ridge(hips, 0, 0.25)]).unwrap();
+        let read: TreeSketch = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert_eq!(read, s);
+        for bad in
+            [ridge(0, 0, 0.5), ridge(0, 99, 0.5), ridge(0, hips, 1.0), ridge(0, hips, f64::NAN)]
+        {
+            assert!(s.set_ridges(vec![bad]).is_err());
+        }
+        assert!(s.set_ridges(vec![Ridge { height: 0.0, ..ridge(0, hips, 0.5) }]).is_err());
+        assert!(s.set_ridges(vec![ridge(0, hips, 0.5); 5]).is_err());
+        assert_eq!(s, read, "lo que no vale no cambia nada");
+
+        let places = |s: &TreeSketch| -> Vec<Point2<f64>> {
+            s.ridges().iter().map(|r| s.ridge_point(r)).collect()
+        };
+        let same = |a: &TreeSketch, b: &TreeSketch| {
+            places(a).len() == places(b).len()
+                && places(a).iter().zip(places(b)).all(|(p, q)| (p - q).norm() < 1e-9)
+        };
+        // Otro cuerpo, un nodo menos y una articulación en medio: siguen donde estaban.
+        let mut other = s.clone();
+        other.set_body(hips).unwrap();
+        assert!(same(&other, &s));
+        let mut other = s.clone();
+        other.remove_part(at(&s, "head"), true).unwrap();
+        assert!(same(&other, &s));
+        let mut other = s.clone();
+        other.split_bone(s.bone_of(hips).unwrap(), 0.6).unwrap();
+        assert!(same(&other, &s) && other.ridges()[0].bone != other.ridges()[1].bone);
+        // Sin el hueso no hay crestas.
+        let mut other = s.clone();
+        other.remove_part(hips, true).unwrap();
+        assert!(other.ridges().is_empty());
+        assert!(s.remove_edge(s.bone_of(hips).unwrap()) && s.ridges().is_empty());
     }
 
     #[test]

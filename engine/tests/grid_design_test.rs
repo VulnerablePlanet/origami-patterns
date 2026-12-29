@@ -16,6 +16,7 @@ use engine::grid_design::{
 use engine::kawasaki::kawasaki_check;
 use engine::maekawa::maekawa_check;
 use engine::packing::{packing_search, SearchOptions, SquarePaper};
+use engine::refold::Folded;
 use engine::tree::{Tree, TreeEdge};
 use nalgebra::Point2;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -266,7 +267,83 @@ fn the_pattern_is_the_same_on_every_platform() {
             hash = (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01b3);
         }
     }
-    assert_eq!(hash, 0xa673_e416_40aa_164e, "{hash:#x}");
+    assert_eq!(hash, 0xa054_8b01_58d5_7632, "{hash:#x}");
+}
+
+/// El pangolín que diseñó un modelo, con tres dedos en cada pata: 12 puntas diminutas.
+fn toed_pangolin() -> Tree {
+    let mut edges = vec![
+        (0, 1, 2.0),
+        (0, 2, 1.6),
+        (0, 3, 1.6),
+        (0, 4, 3.0),
+        (4, 5, 1.6),
+        (4, 6, 1.6),
+        (4, 7, 6.0),
+    ];
+    let mut n = 8;
+    for leg in [2, 3, 5, 6] {
+        edges.push((leg, n, 0.4));
+        edges.extend((1..4).map(|k| (n, n + k, 0.5)));
+        n += 4;
+    }
+    let edges: Vec<_> = edges.into_iter().map(|(a, b, l)| TreeEdge::new(a, b, l)).collect();
+    Tree::new(n, &edges).unwrap()
+}
+
+/// GARANTIZA que entre las colocaciones que caben en el mismo papel se da una más fina que la primera, y
+/// que el grosor que se cuenta es el de la figura.
+#[test]
+fn the_thinner_pattern_wins_without_more_paper() {
+    let tree = toed_pangolin();
+    let run = |thinner_tries: usize| {
+        let options = GridDesignOptions { thinner_tries, ..Default::default() };
+        let mut job =
+            GridDesigner::new(&tree, 1.0, options).unwrap().with_body_width(&tree, 2.0).unwrap();
+        let made = loop {
+            if let Some(made) = job.step(&mut || true) {
+                break made.unwrap();
+            }
+        };
+        let layers = Folded::new(&made.pattern, None).unwrap().thickness().unwrap();
+        (made.grid, made.folding.thickness(), layers)
+    };
+    let (first, thin) = (run(0), run(48));
+    println!("grosor: {first:?} -> {thin:?}");
+    assert!(thin.0 <= first.0 && thin.1 < first.1, "{first:?} {thin:?}");
+    assert!(thin.2 < first.2, "{first:?} {thin:?}");
+    let d = design(&bench_a()[5]);
+    assert_eq!(Folded::new(&d.pattern, None).unwrap().thickness(), Some(d.folding.thickness()));
+}
+
+/// Cuánto adelgazan los patrones, y qué cuesta: el banco A y uno de cada cuatro del B.
+#[test]
+#[ignore = "medidor: grosor en los dos bancos"]
+fn measure_thickness() {
+    let some_b = bench_b().into_iter().step_by(4).collect();
+    for (name, cases) in [("A", bench_a()), ("B", some_b)] {
+        let sums = Mutex::new([0.0_f64; 3]);
+        measure(name, &cases, |case| {
+            let run = |thinner_tries| {
+                let start = Instant::now();
+                let options = GridDesignOptions { thinner_tries, ..Default::default() };
+                let d = design_on_grid(&case.tree(), 1.0, &options, &mut || true).unwrap();
+                (d.grid, d.folding.thickness(), start.elapsed().as_secs_f64())
+            };
+            let (a, b) = (run(0), run(GridDesignOptions::default().thinner_tries));
+            if b.0 > a.0 || b.1 > a.1 {
+                return Err(format!("{a:?} {b:?}"));
+            }
+            let mut sums = sums.lock().unwrap();
+            for (sum, v) in sums.iter_mut().zip([b.1 as f64 / a.1 as f64, a.2, b.2]) {
+                *sum += v;
+            }
+            Ok(format!("N={} capas {} -> {} en {:.2} -> {:.2}s", b.0, a.1, b.1, a.2, b.2))
+        });
+        let [ratio, before, after] = *sums.lock().unwrap();
+        let n = cases.len() as f64;
+        println!("GROSOR {name}: {:.0} %; {before:.0} s -> {after:.0} s", 100.0 * ratio / n);
+    }
 }
 
 fn percentile(sorted: &[Duration], p: usize) -> Duration {

@@ -100,7 +100,7 @@ fn dibuja_con_un_servicio_compatible() {
 
     let first = service.body(0);
     assert_eq!((&first["model"], &first["stream"]), (&json!("modelo"), &json!(true)));
-    assert_eq!(first["tools"].as_array().unwrap().len(), 15);
+    assert_eq!(first["tools"].as_array().unwrap().len(), 16);
     let second = service.body(1)["messages"].clone();
     assert_eq!(second[2]["reasoning_content"], "pienso");
     let call = &second[2]["tool_calls"][0];
@@ -289,7 +289,7 @@ fn el_dibujo_solo_va_a_quien_lo_ve() {
     rig.send_to("¿Y ahora?", blind);
     assert_eq!(rig.finish().1, End::Done);
     let last = service.body(2);
-    assert_eq!(last["tools"].as_array().unwrap().len(), 14);
+    assert_eq!(last["tools"].as_array().unwrap().len(), 15);
     let named = |t: &Value| t["function"]["name"] == "view_picture";
     assert!(!last["tools"].as_array().unwrap().iter().any(named));
     let sent = last["messages"].to_string();
