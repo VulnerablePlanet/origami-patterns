@@ -7,7 +7,7 @@ use editor_core::assign_plan::{assign_plan, Recalc};
 use editor_core::document::EditorDocument;
 use editor_core::generators::{self, GeneratorError, TreePattern, TreePatternJob};
 use editor_core::tree_parts::{sketch_from_parts, Part};
-use editor_core::tree_sketch::TreeSketch;
+use editor_core::tree_sketch::{Ridge, TreeSketch};
 use engine::border_fold::border_defects;
 use engine::flat_fold::local_flat_foldability_check;
 use engine::kawasaki::kawasaki_check;
@@ -155,6 +155,24 @@ pub struct FigureRequest {
     /// part at each end of the trunk, like a head and a tail, and it costs paper. Default: narrow, or
     /// what the drawn tree says.
     pub body_width: Option<f64>,
+    /// Up to 4 folds reserved across the back; needs body_width. You choose where and how high. They
+    /// go to whole units of the grid, one apart from each other and from the ends of the bone. Default:
+    /// none, or those of the drawn tree.
+    pub ridges: Option<Vec<RidgeSpec>>,
+}
+
+/// A fold reserved across a wide back, from side to side, like one row of scales or plates.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(inline)]
+pub struct RidgeSpec {
+    /// The trunk bone it crosses, by the part where that bone ends, such as "hips" or "tail". Only parts
+    /// in line from the head to the tail.
+    pub part: String,
+    /// How far along that bone, from the end nearest to the body.
+    pub at: f64,
+    /// How much paper sticks out. It uses twice that length of the back.
+    pub height: f64,
 }
 
 /// A figure to draw as a stick figure only, for the user to review.
@@ -168,6 +186,9 @@ pub struct SketchRequest {
     /// on its sides (a pangolin, a turtle, a beetle). It needs a left-right symmetric figure with one
     /// part at each end of the trunk, like a head and a tail, and it costs paper. Default: narrow.
     pub body_width: Option<f64>,
+    /// Up to 4 folds reserved across the back (see ridges in design_from_tree). Needs body_width.
+    #[serde(default)]
+    pub ridges: Vec<RidgeSpec>,
 }
 
 fn sketch(parts: &[PartSpec]) -> Result<TreeSketch, ToolError> {
@@ -195,6 +216,42 @@ pub(crate) fn set_width(sketch: &mut TreeSketch, width: Option<f64>) -> Result<(
     Err(ToolError::invalid(format!("body_width va de {low} a {high}")))
 }
 
+/// Pone las crestas, que se piden por el nombre de la parte y por distancia desde el cuerpo.
+pub(crate) fn set_ridges(sketch: &mut TreeSketch, specs: &[RidgeSpec]) -> Result<(), ToolError> {
+    let ridge = |r: &RidgeSpec| {
+        let wrong = |why: &str| ToolError::invalid(format!("cresta en «{}»: {why}", r.part));
+        let end =
+            sketch.find(&r.part).ok_or_else(|| wrong("no hay ninguna parte con ese nombre"))?;
+        let start = sketch.parent(end).ok_or_else(|| {
+            wrong("el cuerpo es un punto; di la parte en la que acaba el hueso, como la cadera")
+        })?;
+        let length = (sketch.nodes()[end] - sketch.nodes()[start]).norm();
+        if !(r.at > 0.0 && r.at < length) {
+            return Err(wrong(&format!("at va entre 0 y {}, lo que mide", short(length))));
+        }
+        Ok(Ridge { bone: [start, end], at: r.at / length, height: r.height })
+    };
+    let ridges = specs.iter().map(ridge).collect::<Result<Vec<_>, _>>()?;
+    sketch.set_ridges(ridges).map_err(ToolError::invalid)
+}
+
+/// Una cresta del árbol, como se pide.
+pub(crate) fn ridge_spec(sketch: &TreeSketch, r: &Ridge) -> RidgeSpec {
+    let [a, b] = r.bone;
+    let (end, at) = if sketch.parent(a) == Some(b) { (a, 1.0 - r.at) } else { (b, r.at) };
+    let at = short(at * bone_length(sketch, r));
+    RidgeSpec { part: sketch.handle(end), at, height: short(r.height) }
+}
+
+fn bone_length(sketch: &TreeSketch, r: &Ridge) -> f64 {
+    let [a, b] = r.bone.map(|i| sketch.nodes()[i]);
+    (b - a).norm()
+}
+
+fn short(v: f64) -> f64 {
+    (1e3 * v).round() / 1e3
+}
+
 fn small_enough(sketch: &TreeSketch) -> Result<(), ToolError> {
     if sketch.nodes().len() > MAX_TREE_NODES {
         return Err(ToolError::invalid(format!("una figura admite hasta {MAX_TREE_NODES} nodos")));
@@ -213,6 +270,7 @@ pub fn sketch_figure(
 ) -> Result<(EditorDocument, SkeletonSummary), ToolError> {
     let mut sketch = sketch(&req.parts)?;
     set_width(&mut sketch, req.body_width)?;
+    set_ridges(&mut sketch, &req.ridges)?;
     let bones = req.parts.iter().map(|p| Bone { name: p.name.clone(), length: p.length }).collect();
     let summary = SkeletonSummary { tips: tips(&sketch), bones };
     let mut next = doc.clone();
@@ -224,6 +282,15 @@ pub fn sketch_figure(
 pub struct Longer {
     pub part: String,
     pub units: u32,
+}
+
+/// Una cresta ya puesta.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RidgeSummary {
+    /// Su nombre en `flaps`.
+    pub name: String,
+    #[serde(flatten)]
+    pub ridge: RidgeSpec,
 }
 
 /// Cómo salió el diseño, para que el agente se lo cuente al usuario y sepa qué ajustar.
@@ -241,6 +308,13 @@ pub struct DesignSummary {
     /// lo eran más que ellas, y cuántas unidades de rejilla. Se meten hacia dentro al plegar.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub made_longer: Vec<Longer>,
+    /// Las crestas donde han quedado, que puede no ser justo donde se pidieron. Su papel está en `flaps`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ridges: Vec<RidgeSummary>,
+    /// Con crestas: cuánto asoman los lados más allá de la espalda, contando los dos extremos, en unidades de
+    /// rejilla. Es papel que queda a la vista o hay que meter hacia dentro.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sides_past_back: Option<f64>,
     /// Dónde quedó cada punta en el papel.
     pub flaps: Vec<FlapView>,
     /// Capas de papel donde más hay, ya plegada.
@@ -292,6 +366,9 @@ pub fn design_from_tree(
     if req.body_width.is_some() {
         set_width(&mut sketch, req.body_width)?;
     }
+    if let Some(ridges) = &req.ridges {
+        set_ridges(&mut sketch, ridges)?;
+    }
     small_enough(&sketch)?;
     let paper = req.paper_size.unwrap_or_else(|| doc.paper_size());
     // Un árbol a medias o un papel imposible: cosa de los argumentos, no de la geometría.
@@ -304,12 +381,25 @@ pub fn design_from_tree(
         .with_min_grid(min_grid);
     let made = run(job, &mut keep_going)?;
     let most_layers = figure::thickness(&made.document);
+    // Se cuenta lo que ha salido, no lo que se pidió.
+    let ridges: Vec<RidgeSummary> = sketch
+        .ridges()
+        .iter()
+        .zip(&made.ridges)
+        .map(|(r, m)| {
+            let height = m.height * bone_length(&sketch, r);
+            let ridge = ridge_spec(&sketch, &Ridge { at: m.at, height, ..*r });
+            RidgeSummary { name: m.name.clone(), ridge }
+        })
+        .collect();
     let summary = DesignSummary {
         tips: tips(&sketch),
         grid: made.grid,
         symmetric: made.symmetric,
         length_error_percent: (1000.0 * made.length_error).round() / 10.0,
         made_longer: made.longer.into_iter().map(|(part, units)| Longer { part, units }).collect(),
+        sides_past_back: (!ridges.is_empty()).then_some(made.sides_past),
+        ridges,
         flaps: flap_views(&made.document),
         most_layers,
         warning: most_layers.and_then(figure::warning),
@@ -359,10 +449,12 @@ pub fn compare_widths(
         (Some(a), Some(b)) => (a - b).abs() < 1e-6 * b,
         (a, b) => a.is_none() && b.is_none(),
     };
-    let short = |w: f64| (100.0 * w).round() / 100.0;
-    let widths = WIDTHS.map(|w| Some(short(w * shortest))).into_iter().chain([None]);
+    let widths =
+        WIDTHS.map(|w| Some((100.0 * w * shortest).round() / 100.0)).into_iter().chain([None]);
     let mut out: Vec<WidthOption> = Vec::new();
-    for body_width in widths.filter(|&w| !same(w)) {
+    // Las crestas cruzan una espalda: con ellas, estrecho no puede ser.
+    let possible = |w: &Option<f64>| w.is_some() || tree.ridges().is_empty();
+    for body_width in widths.filter(|&w| !same(w)).filter(possible) {
         if !keep_going() {
             break;
         }

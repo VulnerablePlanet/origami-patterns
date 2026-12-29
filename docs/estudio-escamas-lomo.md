@@ -3,6 +3,27 @@
 Fecha: 2026-12-28. Continúa `docs/estudio-zonas-anchas.md`. Prototipo en la rama `estudio/escamas-lomo`
 (`cargo run -p agent-tools --example ridge_study <carpeta>`), que no es para fusionar.
 
+## Lo que se ha hecho
+
+El usuario eligió la opción 1 el 2026-12-28. **Hasta 4 crestas por figura**, en huesos del tronco de un cuerpo
+ancho:
+
+- **En el árbol** (`tree_sketch::Ridge`): un dato del hueso, no una punta. Guarda la parte del hueso recorrida, así
+  aguanta que cambie de longitud. Se guarda con el proyecto.
+- **En el motor** (`GridDesigner::with_body`): cada una va a la unidad de rejilla libre más cercana, a una de los
+  extremos y de las demás. Así la rejilla no se afina por ellas. Si no caben, lo dice.
+- **Para los agentes**: `ridges` en `design_from_tree` y `sketch_figure`, y `set_ridges` en `edit_tree`. El resultado
+  dice dónde han quedado y cuánto asoman los lados (`sides_past_back`). El sitio y el alto los decide el modelo.
+- **Para el usuario**: se ven sobre el tronco, y se añaden, mueven y quitan al elegir un hueso del tronco.
+
+Medido en los 34 árboles simétricos de los bancos que admiten cuerpo ancho, con ancho 3 y pidiendo 2 y 4 (se ponen
+menos donde el tronco es corto): **pliegan 33**, ninguno en más de 5 s. En el que falta no caben, y sale el
+motivo. Las capas, en media figura, quedan entre un 36 % menos y un 33 % más que sin crestas, salvo en uno
+pequeño que pasa de 12 a 24. Los lados asoman hasta 5 unidades. Para repetirlo:
+`cargo test -p engine --test grid_wide_test -- --ignored --nocapture ridges`.
+
+Sigue sin medirse la barra 3D y sin probarse con papel. Lo que sigue es el estudio previo, con el prototipo.
+
 ## Conclusión
 
 **Es viable, y con pocas filas compensa claramente.** Con muchas filas sobra papel a los lados, y recogerlo

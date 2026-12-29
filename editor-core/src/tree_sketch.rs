@@ -142,6 +142,21 @@ pub struct TreeSketch {
     pub(crate) names: Vec<String>,
     /// Ver [`TreeSketch::set_body_width`].
     body_width: Option<f64>,
+    /// Siempre en huesos que existen. Ver [`Ridge`].
+    ridges: Vec<Ridge>,
+}
+
+/// Una CRESTA del tronco: papel reservado para un pliegue que cruza la espalda de lado a lado, como una
+/// fila de escamas. Va en un hueso y no es una punta: no cuenta para la forma ni para la simetría.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Ridge {
+    /// Los nodos del hueso.
+    pub bone: [usize; 2],
+    /// Dónde: la parte del hueso recorrida desde `bone[0]`, entre 0 y 1. Así aguanta que el hueso cambie de
+    /// longitud.
+    pub at: f64,
+    /// Cuánto sobresale, en las unidades de las longitudes.
+    pub height: f64,
 }
 
 /// El boceto tal como va en el archivo: posiciones y pares de nodos.
@@ -154,12 +169,15 @@ struct TreeSketchFile {
     names: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     body_width: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ridges: Vec<Ridge>,
 }
 
 impl From<TreeSketch> for TreeSketchFile {
     fn from(s: TreeSketch) -> Self {
         TreeSketchFile {
             body_width: s.body_width,
+            ridges: s.ridges,
             nodes: s.nodes.iter().map(|p| [p.x, p.y]).collect(),
             bones: s.edges.iter().map(|e| [e.a, e.b]).collect(),
             names: if s.names.iter().all(String::is_empty) { Vec::new() } else { s.names },
@@ -187,6 +205,7 @@ impl TryFrom<TreeSketchFile> for TreeSketch {
         if !sketch.set_body_width(file.body_width) {
             return Err("ancho del cuerpo fuera de rango".to_string());
         }
+        sketch.set_ridges(file.ridges).map_err(|e| format!("árbol inválido: {e}"))?;
         Ok(sketch)
     }
 }
@@ -212,6 +231,76 @@ impl TreeSketch {
 
     pub fn body_width(&self) -> Option<f64> {
         self.body_width
+    }
+
+    /// Crestas por figura. Cada una acorta la espalda y no los lados, que asoman más: con más de estas ya no
+    /// compensa (`docs/estudio-escamas-lomo.md`).
+    pub const MAX_RIDGES: usize = 4;
+    /// Lo que puede sobresalir una cresta.
+    pub const RIDGE_HEIGHTS: std::ops::RangeInclusive<f64> = 0.1..=1000.0;
+
+    pub fn ridges(&self) -> &[Ridge] {
+        &self.ridges
+    }
+
+    /// Cambia todas las crestas. Si alguna no vale, no cambia nada.
+    pub fn set_ridges(&mut self, ridges: Vec<Ridge>) -> Result<(), String> {
+        if ridges.len() > Self::MAX_RIDGES {
+            return Err(format!("una figura admite hasta {} crestas", Self::MAX_RIDGES));
+        }
+        for r in &ridges {
+            if self.edge_between(r.bone[0], r.bone[1]).is_none() {
+                return Err("una cresta está en un hueso que no existe".to_string());
+            }
+            if !(r.at > 0.0 && r.at < 1.0) {
+                return Err("una cresta va dentro de su hueso, sin tocar los extremos".to_string());
+            }
+            if !Self::RIDGE_HEIGHTS.contains(&r.height) {
+                let (low, high) = (Self::RIDGE_HEIGHTS.start(), Self::RIDGE_HEIGHTS.end());
+                return Err(format!("lo que sobresale una cresta va de {low} a {high}"));
+            }
+        }
+        self.ridges = ridges;
+        Ok(())
+    }
+
+    /// Dónde está una cresta en el dibujo.
+    pub fn ridge_point(&self, r: &Ridge) -> Point2<f64> {
+        let [a, b] = r.bone.map(|i| self.nodes[i]);
+        a + (b - a) * r.at
+    }
+
+    /// Los nodos han cambiado de número (`None` = ya no está): las crestas siguen en su hueso, y las de uno
+    /// que ya no existe se van con él.
+    pub(crate) fn renumber_ridges(&mut self, new: impl Fn(usize) -> Option<usize>) {
+        let mut ridges = std::mem::take(&mut self.ridges);
+        ridges.retain_mut(|r| match r.bone.map(&new) {
+            [Some(a), Some(b)] => {
+                r.bone = [a, b];
+                self.edge_between(a, b).is_some()
+            }
+            _ => false,
+        });
+        self.ridges = ridges;
+    }
+
+    /// Se ha metido el nodo `new` en el hueso `[a, b]`, a la fracción `t` desde `a`.
+    pub(crate) fn split_ridges(&mut self, [a, b]: [usize; 2], new: usize, t: f64) {
+        self.ridges.retain_mut(|r| {
+            if r.bone == [b, a] {
+                *r = Ridge { bone: [a, b], at: 1.0 - r.at, ..*r };
+            }
+            if r.bone != [a, b] {
+                return true;
+            }
+            *r = if r.at < t {
+                Ridge { bone: [a, new], at: r.at / t, ..*r }
+            } else {
+                Ridge { bone: [new, b], at: (r.at - t) / (1.0 - t), ..*r }
+            };
+            // Justo en la articulación nueva no cabe.
+            r.at > 0.0 && r.at < 1.0
+        });
     }
 
     pub fn nodes(&self) -> &[Point2<f64>] {
@@ -314,6 +403,7 @@ impl TreeSketch {
                 e.b -= 1;
             }
         }
+        self.renumber_ridges(|n| (n != i).then_some(if n > i { n - 1 } else { n }));
         Ok(())
     }
 
@@ -322,6 +412,7 @@ impl TreeSketch {
     pub fn remove_edge(&mut self, i: usize) -> bool {
         if i < self.edges.len() {
             self.edges.remove(i);
+            self.renumber_ridges(Some);
             true
         } else {
             false

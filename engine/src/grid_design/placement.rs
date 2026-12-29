@@ -131,24 +131,22 @@ fn beside_the_spine(
     random: &mut Random,
 ) -> Option<Vec<[i32; 2]>> {
     let mut ends: Vec<usize> = (0..twin.len()).filter(|&i| i == twin[i]).collect();
+    if ends.len() > 2 {
+        // De la cabeza a la cola; una cresta, donde esté el nodo del que sale.
+        let along = |n: usize| mirror.spine.iter().position(|&s| s == n);
+        ends.sort_by_key(|&i| along(tree.leaves[i]).or(along(tree.parent[tree.leaves[i]])));
+    }
     if random.below(2) == 0 {
         ends.reverse();
     }
-    let &[a, b] = &ends[..] else { return None };
-    // Las puntas del tronco, a lo justo o con papel de sobra en medio, y pegadas al borde o no.
-    let apart = tree.between[a][b];
-    let mut upto = |most: i32| random.below(most as usize + 1) as i32;
-    let (y, z) = match upto(3) {
-        0 => (0, grid),
-        1 => (0, apart),
-        _ => {
-            let y = upto(grid - apart);
-            (y, y + apart + upto(grid - apart - y))
-        }
+    let mut placed = match ends[..] {
+        [_, _] => ends_of_the_trunk(tree, &ends, grid, random),
+        [_, _, _, ..] => trunk_with_ridges(tree, &ends, grid, random)?,
+        _ => return None,
     };
     let depth = |i: usize| tree.depth[tree.leaves[i]];
-    let spine = Spine::new(grid, [(y, depth(a)), (z, depth(b))]);
-    let mut placed = vec![(a, [grid / 2, y]), (b, [grid / 2, z])];
+    let on: Vec<(i32, i32)> = placed.iter().map(|&(i, p)| (p[1], depth(i))).collect();
+    let spine = Spine::new(grid, &on);
 
     let margin = (cut + 1) / 2;
     let ok = |i: usize, p: [i32; 2], placed: &[(usize, [i32; 2])]| {
@@ -156,7 +154,7 @@ fn beside_the_spine(
     };
     if style == Style::Border {
         let mut order = half_contour(tree, mirror, &mut |n| random.below(n));
-        if tree.leaves[a] != mirror.spine[0] {
+        if tree.leaves[ends[0]] != mirror.spine[0] {
             order.reverse();
         }
         let mut path: Vec<[i32; 2]> = (margin..grid / 2).rev().map(|x| [x, 0]).collect();
@@ -213,6 +211,58 @@ fn beside_the_spine(
         put(&mut placed, (i, twin[i]), best[random.below(best.len())], Axis::Middle, grid);
     }
     Some(in_order(placed))
+}
+
+/// Las dos puntas del tronco, a lo justo o con papel de sobra en medio, y pegadas al borde o no.
+fn ends_of_the_trunk(
+    tree: &GridTree,
+    ends: &[usize],
+    grid: i32,
+    random: &mut Random,
+) -> Vec<(usize, [i32; 2])> {
+    let (a, b) = (ends[0], ends[1]);
+    let apart = tree.between[a][b];
+    let mut upto = |most: i32| random.below(most as usize + 1) as i32;
+    let (y, z) = match upto(3) {
+        0 => (0, grid),
+        1 => (0, apart),
+        _ => {
+            let y = upto(grid - apart);
+            (y, y + apart + upto(grid - apart - y))
+        }
+    };
+    vec![(a, [grid / 2, y]), (b, [grid / 2, z])]
+}
+
+/// Las puntas del tronco y sus crestas, en su orden. Van a lo justo salvo en un hueco, que se lleva el papel
+/// de sobra: todo, nada o una parte. `None` si no caben.
+fn trunk_with_ridges(
+    tree: &GridTree,
+    tips: &[usize],
+    grid: i32,
+    random: &mut Random,
+) -> Option<Vec<(usize, [i32; 2])>> {
+    let gaps: Vec<i32> = tips.windows(2).map(|w| tree.between[w[0]][w[1]]).collect();
+    let spare = grid - gaps.iter().sum::<i32>();
+    if spare < 0 {
+        return None;
+    }
+    let mut upto = |most: i32| random.below(most as usize + 1) as i32;
+    let (mut y, more) = match upto(3) {
+        0 => (0, spare),
+        1 => (0, 0),
+        _ => {
+            let y = upto(spare);
+            (y, upto(spare - y))
+        }
+    };
+    let loose = random.below(gaps.len());
+    let mut placed = vec![(tips[0], [grid / 2, y])];
+    for (k, gap) in gaps.iter().enumerate() {
+        y += gap + if k == loose { more } else { 0 };
+        placed.push((tips[k + 1], [grid / 2, y]));
+    }
+    Some(placed)
 }
 
 /// Prueba repartos en rejillas cada vez mayores hasta que uno cabe.

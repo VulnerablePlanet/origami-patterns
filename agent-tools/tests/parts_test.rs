@@ -6,7 +6,7 @@ use agent_tools::tree::{edit_tree, TreeEditRequest};
 use agent_tools::view::{document_view, DocumentQuery, DocumentView, ElementView, LineKind};
 use agent_tools::ErrorCode;
 use editor_core::document::EditorDocument;
-use serde_json::{json, Value};
+use serde_json::{from_value, json, Value};
 
 fn sheet() -> EditorDocument {
     EditorDocument::new(2.0, 8).unwrap()
@@ -306,4 +306,51 @@ fn el_cuerpo_puede_ser_ancho() {
     let error = compute::design_from_tree(&odd, &FigureRequest::default(), || true).unwrap_err();
     assert_eq!(error.code, ErrorCode::InvalidInput);
     assert!(error.message.contains("cola"), "{}", error.message);
+}
+
+/// GARANTIZA que las crestas se piden por parte y distancia al dibujar, al retocar o al diseñar, que se ven
+/// en el árbol, y que el diseño dice dónde han quedado, su aleta y cuánto asoman los lados.
+#[test]
+fn las_crestas_se_piden_por_partes() {
+    let parts = json!([{"name": "head", "length": 3}, {"name": "front leg", "length": 2, "pair": true},
+        {"name": "hips", "length": 4}, {"name": "hind leg", "from": "hips", "length": 2, "pair": true},
+        {"name": "tail", "from": "hips", "length": 6}]);
+    let rows =
+        json!([{"part": "hips", "at": 1.2, "height": 1}, {"part": "tail", "at": 2, "height": 1}]);
+    let asked: FigureRequest =
+        from_value(json!({"parts": parts, "body_width": 3, "ridges": rows})).unwrap();
+    let (made, summary) = compute::design_from_tree(&sheet(), &asked, || true).unwrap();
+    assert!(compute::validate(&made).locally_flat_foldable);
+    let seen = view(&made).tree.unwrap().ridges;
+    assert_eq!(
+        serde_json::to_value(&seen).unwrap(),
+        json!([
+        {"part": "hips", "at": 1.2, "height": 1.0}, {"part": "tail", "at": 2.0, "height": 1.0}])
+    );
+    assert_eq!(
+        serde_json::to_value(&summary.ridges).unwrap(),
+        json!([
+        {"name": "ridge 1", "part": "hips", "at": 1.0, "height": 1.0},
+        {"name": "ridge 2", "part": "tail", "at": 2.0, "height": 1.0}])
+    );
+    assert!(summary.sides_past_back.unwrap() > 0.0);
+    assert_eq!(summary.flaps.iter().filter(|f| f.name.starts_with("ridge")).count(), 2);
+    let widths = compute::compare_widths(&made, summary.grid, &asked, || true);
+    assert!(!widths.is_empty() && widths.iter().all(|w| w.body_width.is_some()), "{widths:?}");
+
+    // Una figura sin crestas no habla de ellas.
+    let bare = retouch(&made, json!([{"op": "set_ridges", "ridges": []}])).unwrap();
+    let (_, plain) = compute::design_from_tree(&bare, &FigureRequest::default(), || true).unwrap();
+    assert!(plain.ridges.is_empty() && plain.sides_past_back.is_none());
+
+    let wrong = |ridge: Value| {
+        retouch(&made, json!([{"op": "set_ridges", "ridges": [ridge]}])).unwrap_err().message
+    };
+    assert!(wrong(json!({"part": "neck", "at": 1, "height": 1})).contains("neck"));
+    assert!(wrong(json!({"part": "body", "at": 1, "height": 1})).contains("cuerpo"));
+    assert!(wrong(json!({"part": "tail", "at": 6, "height": 1})).contains("entre 0 y 6"));
+    let leg = json!([{"part": "hind leg (left)", "at": 1, "height": 1}]);
+    let off = from_value(json!({"ridges": leg})).unwrap();
+    let error = compute::design_from_tree(&made, &off, || true).unwrap_err();
+    assert!(error.code == ErrorCode::InvalidInput && error.message.contains("tronco"), "{error:?}");
 }

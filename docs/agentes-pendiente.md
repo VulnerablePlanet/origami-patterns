@@ -28,8 +28,8 @@ capa bloqueada. Si se añade exportar, que sea pidiendo confirmación en la vent
    la más fina de las colocaciones que caben en el mismo papel (un pangolín con dedos, de 168 a 114 capas;
    en los bancos, un 6 % menos de media). Bajar más exige otra construcción: la figura cae en una tira de
    media unidad.
-2. Escamas solo en el lomo: estudiado en `docs/estudio-escamas-lomo.md`. Reservar el papel con crestas sobre el eje
-   funciona con pocas filas; con muchas sobra papel a los lados. Falta decidir si se hace.
+2. Escamas solo en el lomo: hechas hasta 4 crestas por figura (`docs/estudio-escamas-lomo.md`). Falta aprovechar el
+   papel que asoma a los lados, que es lo que impide tener muchas.
 3. Repetir la prueba con un modelo real, ahora que puede leer la figura sin verla.
 
 ## Hecho

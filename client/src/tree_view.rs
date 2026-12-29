@@ -13,7 +13,7 @@ use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 use editor_core::stage::DesignStage;
 use editor_core::tree_ops::{snap_grid, snap_polar, BranchClip, Mirror, OpError, BODY};
-use editor_core::tree_sketch::{SketchStatus, TreeSketch};
+use editor_core::tree_sketch::{Ridge, SketchStatus, TreeSketch};
 use editor_core::tree_templates::TreeTemplate;
 use nalgebra::{Point2, Vector2};
 
@@ -236,6 +236,8 @@ pub enum TreeCommand {
     SetBody,
     SetLength(f64),
     SetBodyWidth(Option<f64>),
+    /// Cambia la cresta con ese número, o la quita; con el siguiente al último, añade una.
+    SetRidge(usize, Option<Ridge>),
     CompleteSymmetry,
     Picture(PictureAsk),
 }
@@ -354,6 +356,13 @@ fn run(
             if !sketch.set_body_width(width) {
                 return Err("ese ancho no vale".to_string());
             }
+            state.selected.clone()
+        }
+        TreeCommand::SetRidge(k, ridge) => {
+            let mut all = sketch.ridges().to_vec();
+            let k = k.min(all.len());
+            all.splice(k..(k + 1).min(all.len()), ridge);
+            sketch.set_ridges(all)?;
             state.selected.clone()
         }
         TreeCommand::CompleteSymmetry => {
@@ -915,6 +924,9 @@ fn selection_section(
             }
         });
     }
+    if let [i] = bones[..] {
+        ridge_rows(ui, sketch, i, commands);
+    }
     if branch_root(sketch, state).is_ok_and(|i| i != BODY) {
         ui.horizontal_wrapped(|ui| {
             let mut button = |icon: &str, label: &str, c: TreeCommand| {
@@ -1006,6 +1018,59 @@ fn width_row(ui: &mut egui::Ui, width: Option<f64>, commands: &mut Vec<TreeComma
             commands.push(TreeCommand::SetBodyWidth(Some(value)));
         }
     });
+}
+
+/// Las crestas del hueso que acaba en `child`, si es del tronco de un cuerpo ancho. Las posiciones se
+/// enseñan desde el extremo que está más cerca del cuerpo.
+fn ridge_rows(
+    ui: &mut egui::Ui,
+    sketch: &TreeSketch,
+    child: usize,
+    commands: &mut Vec<TreeCommand>,
+) {
+    let Some(start) = sketch.parent(child) else { return };
+    let on_trunk = [start, child].iter().all(|&i| sketch.on_axis(i));
+    if sketch.body_width().is_none() || !on_trunk {
+        return;
+    }
+    let length = (sketch.nodes()[child] - sketch.nodes()[start]).norm();
+    let inside = 0.01 * length..=0.99 * length;
+    let mut here = 0;
+    for (k, r) in sketch.ridges().iter().enumerate() {
+        let forward = r.bone == [start, child];
+        if !forward && r.bone != [child, start] {
+            continue;
+        }
+        here += 1;
+        ui.horizontal(|ui| {
+            ui.label("Cresta a");
+            let mut at = length * if forward { r.at } else { 1.0 - r.at };
+            let mut height = r.height;
+            let drag = |v| egui::DragValue::new(v).speed(0.05).max_decimals(2);
+            let moved = ui.add(drag(&mut at).range(inside.clone()));
+            ui.label("alto");
+            let raised = ui.add(drag(&mut height).range(TreeSketch::RIDGE_HEIGHTS));
+            if moved.changed() || raised.changed() {
+                let r = Ridge { bone: [start, child], at: at / length, height };
+                commands.push(TreeCommand::SetRidge(k, Some(r)));
+            }
+            if icons::button(ui, icons::DELETE, "Quitar la cresta", false).clicked() {
+                commands.push(TreeCommand::SetRidge(k, None));
+            }
+        });
+    }
+    let room = sketch.ridges().len() < TreeSketch::MAX_RIDGES;
+    let add = ui.add_enabled(room, egui::Button::new("Añadir cresta")).on_hover_text(
+        "Reserva papel para un pliegue que cruza la espalda, como una fila de escamas. Acorta la espalda \
+         el doble de su alto; los lados no se acortan y asoman más",
+    );
+    let add = add.on_disabled_hover_text(format!("Hasta {} por figura", TreeSketch::MAX_RIDGES));
+    if add.clicked() {
+        // Cada una en el hueco mayor: en medio, y luego en medio de lo que queda.
+        let at = [0.5, 0.25, 0.75, 0.125][here.min(3)];
+        let ridge = Ridge { bone: [start, child], at, height: 1.0 };
+        commands.push(TreeCommand::SetRidge(sketch.ridges().len(), Some(ridge)));
+    }
 }
 
 /// Si el árbol está listo, y el paso al patrón.
@@ -1395,6 +1460,19 @@ fn paint(
         paint_bones(&painter, sketch, rect, camera, 8.0, p.canvas);
     }
     paint_bones(&painter, sketch, rect, camera, 4.0, p.bone);
+    // Las crestas cruzan la banda de lado a lado; sin cuerpo ancho no se pliegan y se ven apagadas.
+    for r in sketch.ridges() {
+        let bone = r.bone.map(|i| at(sketch.nodes()[i]));
+        let across = (bone[1] - bone[0]).normalized().rot90();
+        let unit = (at(Point2::new(1.0, 0.0)).x - at(Point2::origin()).x).abs();
+        let half = (sketch.body_width().unwrap_or(1.0) as f32 * unit / 2.0).max(9.0);
+        let c = at(sketch.ridge_point(r));
+        let color = if sketch.body_width().is_some() { p.axis } else { p.axis.gamma_multiply(0.4) };
+        painter.line_segment(
+            [c - half * across, c + half * across],
+            egui::Stroke::new(3.0_f32, color),
+        );
+    }
     for (k, e) in sketch.edges().iter().enumerate() {
         if sketch.bone_child(k).is_some_and(|i| state.selected.contains(&i)) {
             let ends = [e.a, e.b].map(|i| at(sketch.nodes()[i]));

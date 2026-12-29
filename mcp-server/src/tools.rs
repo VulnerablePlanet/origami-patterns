@@ -92,6 +92,13 @@ the trunk too, folds into a narrow strip. The head and the tail come out as wide
 and tell the user if made_longer lists a part. The width changes the thickness more than anything \
 else: other_widths in the result gives the layers and the size of the same figure with other widths \
 (null = narrow). If one is much thinner, above all before a texture, propose it to the user.\n\
+- Rows across a wide back (scales, plates, segments) can be planned before folding: each of the ridges in \
+design_from_tree, 4 at most, reserves paper for one, so the back gets few extra layers, while pleating the \
+finished figure crosses every layer. You decide which bones, where and how high: heights and gaps that \
+change along the body look alive. Lengthen the trunk by twice their heights. The sides keep their \
+length, so they stick out past the back by sides_past_back: tell the user. It is thicker again if they \
+are folded in. Cross the rows with lengthwise pleats (fold_figure) to break them into scales. For many \
+small rows, pleat the figure instead.\n\
 - To copy a figure from a picture: draw_tree puts the joints where they are in the picture and \
 the user corrects them over it. Let them review it before design_from_tree without parts.\n\
 - If assign_folds fails on a pattern that is drawn or imported, call suggest_fixes: it finds the \

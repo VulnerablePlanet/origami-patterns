@@ -36,13 +36,39 @@ impl GridTree {
             next[e.a].push((e.b, l));
             next[e.b].push((e.a, l));
         }
-        let leaves = tree.leaves().to_vec();
-        let to_all: Vec<Vec<i32>> = leaves.iter().map(|&l| walk(&next, l).0).collect();
-        let between = to_all.iter().map(|d| leaves.iter().map(|&l| d[l]).collect()).collect();
-        let (depth, parent) = walk(&next, 0);
-        let tree = GridTree { leaves, depth, parent, between, length_error };
+        let tree = GridTree::from(&next, tree.leaves().to_vec(), length_error, 0);
         let center = tree.center();
         tree.rooted_at(center)
+    }
+
+    fn from(
+        next: &[Vec<(NodeId, i32)>],
+        leaves: Vec<NodeId>,
+        length_error: f64,
+        root: NodeId,
+    ) -> GridTree {
+        let to_all: Vec<Vec<i32>> = leaves.iter().map(|&l| walk(next, l).0).collect();
+        let between = to_all.iter().map(|d| leaves.iter().map(|&l| d[l]).collect()).collect();
+        let (depth, parent) = walk(next, root);
+        GridTree { leaves, depth, parent, between, length_error }
+    }
+
+    /// El mismo árbol con un nodo nuevo a `at` unidades de `a` en el hueso `[a, b]`, y una punta de
+    /// `height` colgada de él. Devuelve el nodo y la punta. `at` tiene que caer dentro del hueso.
+    pub(super) fn sprout(&mut self, [a, b]: [NodeId; 2], at: i32, height: i32) -> (NodeId, NodeId) {
+        let mut next = self.neighbours();
+        let length = (self.depth[a] - self.depth[b]).abs();
+        let (joint, tip) = (next.len(), next.len() + 1);
+        for (from, to, l) in [(a, b, at), (b, a, length - at)] {
+            next[from].retain(|n| n.0 != to);
+            next[from].push((joint, l));
+        }
+        next.push(vec![(a, at), (b, length - at), (tip, height)]);
+        next.push(vec![(joint, height)]);
+        let mut leaves = std::mem::take(&mut self.leaves);
+        leaves.push(tip);
+        *self = GridTree::from(&next, leaves, self.length_error, self.root());
+        (joint, tip)
     }
 
     /// El nodo cuya punta más lejana está más cerca: la raíz de partida.
@@ -116,9 +142,14 @@ impl GridTree {
     }
 }
 
+/// Unidades de rejilla por unidad de longitud del árbol.
+pub(super) fn scale(tree: &Tree) -> f64 {
+    whole_lengths(tree).2
+}
+
 /// `length` del árbol en unidades enteras, con la misma escala que sus huesos. Al menos una.
 pub(super) fn in_units(tree: &Tree, length: f64) -> i32 {
-    (length * whole_lengths(tree).2).round().clamp(1.0, 1e6) as i32
+    (length * scale(tree)).round().clamp(1.0, 1e6) as i32
 }
 
 /// La distancia de cada nodo a `root` y su padre, visto desde ahí.

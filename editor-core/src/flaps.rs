@@ -136,6 +136,32 @@ mod tests {
         assert!(tree_pattern(&tree, 1.0).unwrap_err().to_string().contains("cola"));
     }
 
+    /// Las crestas se piden en el árbol y salen como aletas con nombre, en el centro del papel.
+    #[test]
+    fn ridges_are_flaps_too() {
+        use crate::tree_sketch::Ridge;
+        let mut tree = dog();
+        let hips = tree.find("hips").unwrap();
+        let ridge = |at| Ridge { bone: [0, hips], at, height: 1.0 };
+        tree.set_ridges(vec![ridge(0.3), ridge(0.6)]).unwrap();
+        let narrow = tree_pattern(&tree, 1.0).unwrap_err().to_string();
+        assert!(narrow.contains("cuerpo ancho"), "{narrow}");
+        assert!(tree.set_body_width(Some(3.0)));
+        let made = tree_pattern(&tree, 1.0).unwrap();
+        let near = |a: f64, b: f64| (a - b).abs() < 1e-9;
+        assert!(near(made.ridges[0].at, 1.0 / 3.0) && near(made.ridges[1].at, 2.0 / 3.0));
+        assert!(made.sides_past > 0.0);
+        let flaps = made.document.flaps();
+        assert_eq!(flaps.len(), 8);
+        for r in &made.ridges {
+            let flap = flaps.iter().find(|f| f.name == r.name).unwrap();
+            assert!(near(flap.tip[0], 0.5) && near(flap.length, 1.0 / f64::from(made.grid)));
+        }
+        tree.set_ridges([0.2, 0.5, 0.8].map(ridge).to_vec()).unwrap();
+        let full = tree_pattern(&tree, 1.0).unwrap_err().to_string();
+        assert!(full.contains("caben 2"), "{full}");
+    }
+
     /// El cuadrado ES la aleta: el plegado de verdad da cada celda de dentro a esa punta, y a la
     /// altura que le toca.
     #[test]
