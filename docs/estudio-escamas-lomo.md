@@ -45,12 +45,30 @@ Cuatro figuras con 0, 2 y 4 crestas, con los ajustes de la aplicación. **La bar
 | | 4 | 394 | 52 | 11 | 7 | **29,4 %** | 377 s |
 
 - En tres de las ocho con crestas el papel se estira cerca de un 30 % en algún momento del movimiento; sin
-  crestas, como mucho un 6,6 %. No se ha buscado la causa. La figura final no cambia: se calcula aparte.
+  crestas, como mucho un 6,6 %. La figura final no cambia: se calcula aparte. La causa, abajo.
 - Hay traspasos en todas, también sin crestas.
 - Los tiempos son con 2 hilos por figura y cuatro a la vez, a baja prioridad; la aplicación usa todos los núcleos.
 - Las proporciones no son las del estudio previo: solo se comparan entre sí.
 
 Para repetirlo: `SECONDS=600 cargo run -p editor-core --example ridge_track_study [figura]`.
+
+#### Por qué se estira un 30 %
+
+Pasa siempre en la PRIMERA etapa, la que pliega de golpe lo que no se pudo separar en pasos: 425 pliegues en el
+lagarto con 2 crestas. El cálculo con la física agota su tope de trabajo y el tramo se interpola entre el papel y el
+hito, y esa interpolación es la que estira. No son las crestas en sí: con más pliegues, el cálculo no cabe en el tope.
+
+Con los topes subidos (barra, de 1,5 a 8 millones de unidades; rescate, de 400.000 a 3 millones):
+
+| Figura | Estirado hoy | Con más tope | Aprox. hoy | Con más tope | Tope que se agota |
+|---|---|---|---|---|---|
+| Lagarto, 2 crestas | 31,9 % | 3,7 % | 1 de 3 | 1 de 3 | El del rescate (`RESCUE_UNITS_CAP`) |
+| Lagarto, 4 crestas | 31,5 % | 4,4 % | 13 de 13 | 4 de 13 | El de la barra (`DEFAULT_STAGED_CAP`) |
+| Pangolín, 4 crestas | 29,4 % | 3,8 % | 7 de 11 | 5 de 11 | El de la barra, por el gasto; no se separaron |
+
+En el lagarto con 4 basta el de la barra: con el del rescate como hoy sale igual. No tardaron más en estas tres
+(81, 202 y 173 s, frente a 137, 207 y 224 s), pero una figura que no llegue nunca sí gastaría todo el tope nuevo. No
+se ha probado con los patrones del banco 3D, ni cuál es el menor tope que basta.
 
 Lo que sigue es el estudio previo, con el prototipo.
 
