@@ -67,8 +67,22 @@ Con los topes subidos (barra, de 1,5 a 8 millones de unidades; rescate, de 400.0
 | Pangolín, 4 crestas | 29,4 % | 3,8 % | 7 de 11 | 5 de 11 | El de la barra, por el gasto; no se separaron |
 
 En el lagarto con 4 basta el de la barra: con el del rescate como hoy sale igual. No tardaron más en estas tres
-(81, 202 y 173 s, frente a 137, 207 y 224 s), pero una figura que no llegue nunca sí gastaría todo el tope nuevo. No
-se ha probado con los patrones del banco 3D, ni cuál es el menor tope que basta.
+(81, 202 y 173 s, frente a 137, 207 y 224 s), pero una figura que no llegue nunca sí gastaría todo el tope nuevo.
+
+#### El menor tope que basta
+
+| Tope | Hoy | No basta | Basta | Propuesto |
+|---|---|---|---|---|
+| Barra (`DEFAULT_STAGED_CAP`) | 1.500.000 | 2.500.000 (lagarto con 4: 31,5 %) | 3.011.023 gastadas | 3.500.000 |
+| Rescate (`RESCUE_UNITS_CAP`) | 400.000 | 400.000 (lagarto con 2) | 500.000 | 600.000 |
+
+Con margen de sobra, ninguna de las 12 figuras gasta más de 3.011.023 en total. Con los propuestos:
+
+- Las 16 figuras corrientes de rejilla (`measure_the_track_of_grid_designs`) salen igual en todas las medidas.
+- Bookman (573.933), la grulla (267.058) y GenericMan16 (142.813) no llegan a los topes de hoy: no cambian.
+- El dragón y Hu Tao del banco no pliegan planos con esos archivos: no dicen nada de los topes. El dragón asignado, el
+  del rescate más caro que se conocía, no está en este equipo.
+- Lo que cuesta: el lagarto con 4 hace el doble de trabajo que hoy, y una figura que no llegue nunca, hasta 2,3 veces.
 
 Lo que sigue es el estudio previo, con el prototipo.
 

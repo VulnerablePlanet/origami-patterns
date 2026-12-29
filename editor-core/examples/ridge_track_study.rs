@@ -138,7 +138,8 @@ fn bar(design: &GridDesign, limit: Duration) -> String {
     let detail = if std::env::var_os("DETAIL").is_some() { stages(&track) } else { String::new() };
     format!(
         "{faces} caras, {stack} capas; {:?}, llega a t={:.2}; figura {flat:.1} s, todo {:.0} s; {} etapas, \
-         {} aproximadas; estirado {:.2} %; traspaso en {} de {} fotogramas{detail}",
+         {} aproximadas; estirado {:.2} %; traspaso en {} de {} fotogramas; \
+         {} unidades{detail}",
         track.status,
         m.t_reached,
         start.elapsed().as_secs_f64(),
@@ -146,7 +147,8 @@ fn bar(design: &GridDesign, limit: Duration) -> String {
         m.approximate.len(),
         100.0 * m.strain_p99_max,
         m.pen_frames,
-        m.frames
+        m.frames,
+        m.work_units
     )
 }
 
