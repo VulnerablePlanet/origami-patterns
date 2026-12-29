@@ -71,18 +71,18 @@ En el lagarto con 4 basta el de la barra: con el del rescate como hoy sale igual
 
 #### El menor tope que basta
 
-| Tope | Hoy | No basta | Basta | Propuesto |
+| Tope | Antes | No basta | Basta | Aplicado |
 |---|---|---|---|---|
 | Barra (`DEFAULT_STAGED_CAP`) | 1.500.000 | 2.500.000 (lagarto con 4: 31,5 %) | 3.011.023 gastadas | 3.500.000 |
 | Rescate (`RESCUE_UNITS_CAP`) | 400.000 | 400.000 (lagarto con 2) | 500.000 | 600.000 |
 
-Con margen de sobra, ninguna de las 12 figuras gasta más de 3.011.023 en total. Con los propuestos:
+Aplicados el 2026-12-28; las tablas de arriba son de antes. Con margen de sobra, ninguna de las 12 figuras gasta más de 3.011.023 en total. Con los aplicados:
 
 - Las 16 figuras corrientes de rejilla (`measure_the_track_of_grid_designs`) salen igual en todas las medidas.
-- Bookman (573.933), la grulla (267.058) y GenericMan16 (142.813) no llegan a los topes de hoy: no cambian.
+- Bookman (573.933), la grulla (267.058) y GenericMan16 (142.813) no llegaban a los topes de antes: no cambian.
 - El dragón y Hu Tao del banco no pliegan planos con esos archivos: no dicen nada de los topes. El dragón asignado, el
   del rescate más caro que se conocía, no está en este equipo.
-- Lo que cuesta: el lagarto con 4 hace el doble de trabajo que hoy, y una figura que no llegue nunca, hasta 2,3 veces.
+- Lo que cuesta: el lagarto con 4 hace el doble de trabajo que antes, y una figura que no llegue nunca, hasta 2,3 veces.
 
 Lo que sigue es el estudio previo, con el prototipo.
 

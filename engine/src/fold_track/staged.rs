@@ -90,9 +90,10 @@ const RESCUE_KF_SCALE: f64 = 100.0;
 const RESCUE_COARSE_NODES: usize = 2_000;
 /// Tope de unidades de UN rescate (desde que empieza): agotado, la etapa vuelve a la
 /// interpolación. MEDIDO: un rescate cuesta de 2.000 (3x3_FC) a 158.000 (6x6) unidades y 303.000
-/// en el dragón; el tope deja un 30 % sobre este. Sin él, un rescate patológico se comería el tope
+/// en el dragón; el colapso de 425 pliegues de un lagarto con 2 crestas no acaba con 400.000 y sí
+/// con 500.000 (`docs/estudio-escamas-lomo.md`). Sin él, un rescate patológico se comería el tope
 /// de toda la pista ([`DEFAULT_STAGED_CAP`]), que el rescate también respeta.
-const RESCUE_UNITS_CAP: u64 = 400_000;
+const RESCUE_UNITS_CAP: u64 = 600_000;
 /// Unidades que cada etapa en curso avanza por RONDA (la unidad de reparto entre hilos y de
 /// cancelación: ~5 pasos de Gauss-Newton de la grulla, ~0,1 s).
 pub(super) const ROUND_UNITS: u64 = 256;
