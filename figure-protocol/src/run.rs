@@ -16,7 +16,10 @@ use engine::flat_figure::{
 };
 use engine::flat_fold::FlatFoldViolationKind;
 use engine::flat_layers::job::{LayerParams, LayerPhase, Unsatisfiability};
-use engine::fold_track::{FoldTrack, FoldTrackJob, KeepGoing, TrackPhase, TrackStep};
+use engine::fold_track::{
+    default_threads, quick_track, FoldTrack, FoldTrackJob, KeepGoing, TrackPhase, TrackStatus,
+    TrackStep, QUICK_GOOD_STRAIN,
+};
 use std::sync::Arc;
 
 /// Unidades de trabajo por paso del job. Fijo y en UNIDADES (nunca tiempo): asi el resultado y
@@ -142,7 +145,7 @@ pub fn run_job_and_track_staged(
     on_stage: impl FnMut(u32, u32),
     keep_going: impl FnMut() -> bool,
 ) -> Option<TrackOutcome> {
-    track_loop(req, on_figure, progress, on_stage, keep_going, None)
+    track_loop(req, on_figure, |_| {}, progress, on_stage, keep_going, None)
 }
 
 /// Como [`run_job_and_track_staged`], con una consulta de cancelación que la pista mira también
@@ -159,13 +162,44 @@ pub fn run_job_and_track_cancellable(
     on_stage: impl FnMut(u32, u32),
     keep_going: KeepGoing,
 ) -> Option<TrackOutcome> {
+    run_job_and_fold(req, on_figure, |_| {}, progress, on_stage, keep_going)
+}
+
+/// Caras hasta las que una pista rapida que estira el papel se afina con la fisica.
+///
+/// El coste de la fisica crece mucho mas deprisa que el patron: MEDIDO, 14 s con las 59 caras de
+/// la grulla y mas de 80 s, sin acabar, con 425. Por encima de esto serian muchos minutos de
+/// procesador por un movimiento que ya se ve, asi que se queda la rapida, con su aviso.
+pub const REFINE_MAX_FACES: usize = 800;
+
+/// La figura y su plegado, lo antes posible. Es el camino de la ventana.
+///
+/// Con `req.track.quick` la pista rapida se calcula primero. Si no estira el papel, es la
+/// definitiva y no hay mas trabajo. Si lo estira y el patron no pasa de [`REFINE_MAX_FACES`],
+/// `on_preview` la entrega para que la barra ya se mueva y la fisica calcula la suya; al final
+/// queda la que menos estire. Sin `quick`, igual que [`run_job_and_track_cancellable`].
+pub fn run_job_and_fold(
+    req: &TrackRequest,
+    on_figure: impl FnMut(&FigureReport),
+    on_preview: impl FnMut(&FoldTrack),
+    progress: impl FnMut(RunProgress),
+    on_stage: impl FnMut(u32, u32),
+    keep_going: KeepGoing,
+) -> Option<TrackOutcome> {
     let outer = Arc::clone(&keep_going);
-    track_loop(req, on_figure, progress, on_stage, move || outer(), Some(keep_going))
+    track_loop(req, on_figure, on_preview, progress, on_stage, move || outer(), Some(keep_going))
+}
+
+/// ¿Sustituye la pista fisica a la rapida que ya se esta viendo?
+fn improves(physical: &FoldTrack, quick: &FoldTrack) -> bool {
+    physical.status == TrackStatus::Complete
+        && physical.metrics.strain_p99_max <= quick.metrics.strain_p99_max
 }
 
 fn track_loop(
     req: &TrackRequest,
     mut on_figure: impl FnMut(&FigureReport),
+    mut on_preview: impl FnMut(&FoldTrack),
     mut progress: impl FnMut(RunProgress),
     mut on_stage: impl FnMut(u32, u32),
     mut keep_going: impl FnMut() -> bool,
@@ -180,6 +214,26 @@ fn track_loop(
     let Some((convex, figure, canon)) = certified else {
         return Some(TrackOutcome { report, track: None });
     };
+    let translate = |track: &mut FoldTrack| {
+        if let Some(c) = canon.as_ref() {
+            c.track(track);
+        }
+    };
+    let mut quick = None;
+    if req.track.quick {
+        let go = || inner.as_ref().is_none_or(|go| go());
+        let mut track = quick_track(&convex, &figure, default_threads(), &go)?;
+        if track.status == TrackStatus::Complete {
+            translate(&mut track);
+            if track.metrics.strain_motion_p99_max <= QUICK_GOOD_STRAIN
+                || convex.faces.len() > REFINE_MAX_FACES
+            {
+                return Some(TrackOutcome { report, track: Some(track) });
+            }
+            on_preview(&track);
+            quick = Some(track);
+        }
+    }
     let mut job = FoldTrackJob::with_layers(&convex, &figure, req.track);
     if let Some(inner) = inner {
         job = job.with_keep_going(inner);
@@ -208,8 +262,11 @@ fn track_loop(
         return None;
     }
     let mut track = job.into_outcome();
-    if let (Some(t), Some(c)) = (track.as_mut(), canon.as_ref()) {
-        c.track(t);
+    if let Some(t) = track.as_mut() {
+        translate(t);
+    }
+    if let Some(quick) = quick {
+        track = track.filter(|t| improves(t, &quick)).or(Some(quick));
     }
     Some(TrackOutcome { report, track })
 }

@@ -61,7 +61,8 @@ use figure_protocol::{decode, encode, track_messages, TrackAssembler, WorkerMsg,
 ///   estirado (Bookman, dragón, checkerboards).
 /// * 15: más tope de trabajo para la barra y para el rescate: colapsos que se interpolaban y
 ///   estiraban el papel un 30 % llegan con un 4 % (figuras con crestas en el lomo).
-pub const GENERATOR_VERSION: u32 = 15;
+/// * 16: pista rápida; los patrones que pliegan sin estirar el papel ya no pasan por la física.
+pub const GENERATOR_VERSION: u32 = 16;
 
 /// Límite por defecto del tamaño total de la caché (bytes).
 pub const DEFAULT_LIMIT_BYTES: u64 = 256 * 1024 * 1024;

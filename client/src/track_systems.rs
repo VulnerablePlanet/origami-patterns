@@ -159,6 +159,8 @@ pub fn adopt_track_bar(
 pub struct TrackCache {
     /// Huella del patrón al que pertenece (`None` = vacío).
     pub hash: Option<u64>,
+    /// La pista de ese patrón de la que sale ([`FinalFigureRes::revision`]).
+    pub revision: u64,
     pub triangles: Vec<[usize; 3]>,
     pub creases: Vec<track_view::CreaseEdge>,
     /// Un triángulo de la malla por cada tramo de `creases` (su hoja: de él sale el lado del
@@ -224,6 +226,7 @@ impl TrackCache {
         };
         TrackCache {
             hash: Some(hash),
+            revision: 0,
             uvs: crate::paper_grain::grain_uvs(track, &triangles),
             edge_tris: crate::pattern_lines::edge_triangles(&triangles, &creases),
             line_lift: crate::pattern_lines::lift_distance(thickness),
@@ -277,7 +280,7 @@ pub fn build_track_cache(
 ) {
     let Some((track, _)) = figure.playable_track() else { return };
     let Some(hash) = figure.current_hash else { return };
-    if cache.hash == Some(hash) {
+    if cache.hash == Some(hash) && cache.revision == figure.revision {
         return;
     }
     let cp = document.0.to_crease_pattern().ok();
@@ -288,6 +291,7 @@ pub fn build_track_cache(
         _ => None,
     };
     *cache = TrackCache::build(hash, track, cp.as_ref(), mesh.map(|m| &**m));
+    cache.revision = figure.revision;
 }
 
 /// Sistema: los pliegues (montaña continua, valle discontinuo) sobre el papel del fotograma que
@@ -314,6 +318,7 @@ pub fn draw_track_creases(
 #[derive(Default, PartialEq)]
 pub struct PaintKey {
     hash: u64,
+    revision: u64,
     bar: u64,
     /// La casilla «Resaltar los cruces»: al cambiarla se vuelve a decidir qué se marca.
     mark: bool,
@@ -400,14 +405,16 @@ pub fn sync_track_view(
     };
     let (track, pose, bar) = (track.clone(), *pose, figure.bar);
     let hash = figure.current_hash.unwrap_or_default();
-    let key = PaintKey { hash, bar: bar.to_bits(), mark: figure.mark_penetration };
+    let revision = figure.revision;
+    let key = PaintKey { hash, revision, bar: bar.to_bits(), mark: figure.mark_penetration };
     if painted.as_ref() != Some(&key) {
         // Otro patrón con igual número de vértices tendría UV de la misma longitud pero ajenas.
-        let new_pattern = painted.as_ref().map(|k| k.hash) != Some(hash);
+        let new_pattern = painted.as_ref().map(|k| (k.hash, k.revision)) != Some((hash, revision));
         *painted = Some(key);
         // Los triángulos no cambian con la barra: se calculan una vez por pista (`build_track_cache`).
-        if cache.hash != Some(hash) {
+        if cache.hash != Some(hash) || cache.revision != revision {
             *cache = TrackCache::build(hash, &track, None, None);
+            cache.revision = revision;
         }
         let cache = &mut *cache;
         if !track_view::frame_positions_into(&track, &pose, bar, &mut cache.positions) {

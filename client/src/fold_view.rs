@@ -242,7 +242,9 @@ pub fn fold_view_ui(
             _ => None,
         };
         let progress = match current {
-            Some(Notice::Computing { progress, .. }) => Some(progress),
+            Some(Notice::Computing { progress, .. } | Notice::Refining { progress, .. }) => {
+                Some(progress)
+            }
             _ => None,
         };
         // Un cálculo en marcha se ve siempre; lo demás se puede quitar.
@@ -488,6 +490,27 @@ fn status_section(
             ui.colored_label(
                 p.warning,
                 egui::RichText::new(approx_headline(stages.len())).strong(),
+        Notice::Refining { progress, .. } => {
+            ui.strong(title);
+            ui.add(egui::ProgressBar::new(progress).show_percentage());
+            ui.label(
+                "La barra ya va del papel a la figura. Este patrón obliga al papel a flexionar, y \
+                 la física calcula ahora un movimiento que lo estire menos.",
+            );
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            ui.button("Cancelar")
+                .on_hover_text("Deja el movimiento que ya se ve")
+                .clicked()
+                .then_some(PanelAction::Cancel)
+        }
+        Notice::ApproxMotion { summary } => {
+            ui.colored_label(p.warning, egui::RichText::new(title).strong());
+            ui.label(summary);
+            let cancelled =
+                figure.cancelled_hash.is_some() && figure.cancelled_hash == figure.current_hash;
+            (cancelled && ui.button("Afinar el movimiento").clicked())
+                .then_some(PanelAction::Restart)
+        }
             );
             ui.label(
                 "La figura final es exacta. Solo el movimiento de estas etapas es aproximado: ahí \

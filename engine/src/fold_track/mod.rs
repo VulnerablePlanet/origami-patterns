@@ -62,11 +62,13 @@ mod math;
 mod measure;
 mod mesh;
 mod model;
+mod quick;
 mod stage;
 mod staged;
 
 pub(crate) use mesh::paper_diagonal as paper_diagonal_of;
 pub use mesh::MeshProblem;
+pub use quick::{quick_track, QUICK_GOOD_STRAIN};
 
 use crate::cp::CreasePattern;
 use crate::flat_figure::{FinalFigure, FlatFigure};
@@ -114,6 +116,10 @@ pub struct FoldTrackParams {
     pub staged: StageMode,
     /// Tope de unidades del modo por etapas. `None` = [`DEFAULT_STAGED_CAP`].
     pub staged_cap: Option<u64>,
+    /// Empezar por la pista rápida ([`quick_track`]) y dejar la física solo para los patrones que
+    /// la necesitan. Lo atiende quien lleva el cálculo (`figure-protocol`); [`FoldTrackJob`], que
+    /// ES la física, no lo mira.
+    pub quick: bool,
 }
 
 /// Política del modo por etapas.
@@ -131,7 +137,7 @@ pub enum StageMode {
 
 impl Default for FoldTrackParams {
     fn default() -> Self {
-        FoldTrackParams { work_cap: None, staged: StageMode::Auto, staged_cap: None }
+        FoldTrackParams { work_cap: None, staged: StageMode::Auto, staged_cap: None, quick: false }
     }
 }
 
@@ -265,6 +271,8 @@ pub struct TrackMetrics {
     /// sustituyeron por un movimiento geométrico entre sus dos hitos), en el orden de la barra.
     /// Vacío en toda pista cuyos tramos son físicos.
     pub approximate: Vec<ApproxSegment>,
+    /// ¿Es la pista RÁPIDA ([`quick_track`]: placas rígidas) y no la del resolvedor físico?
+    pub quick: bool,
 }
 
 /// Un tramo de la pista que se muestra de forma APROXIMADA: un movimiento geométrico entre dos
@@ -481,6 +489,11 @@ pub fn strict_penetrating(track: &FoldTrack, k: usize) -> Vec<u32> {
     let tris: Vec<[usize; 3]> =
         track.triangles.iter().map(|t| [t[0] as usize, t[1] as usize, t[2] as usize]).collect();
     measure::penetrating_triangles(&tris, &x)
+}
+
+/// Hilos que conviene repartir en este equipo (1 en la web).
+pub fn default_threads() -> usize {
+    staged::default_threads()
 }
 
 struct Frame {

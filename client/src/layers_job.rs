@@ -59,6 +59,8 @@ pub struct LayersJob {
     requested: Option<u64>,
     running: Option<Running>,
     building: Option<Building>,
+    /// La pista a la que pertenece lo que hay en curso ([`FinalFigureRes::revision`]).
+    revision: u64,
     /// Tareas lanzadas hasta ahora (la cuenta final y una por hito que se calcula).
     spawned: u32,
 }
@@ -142,6 +144,12 @@ pub fn compute_track_layers(
         drop_all(&mut job);
         return;
     };
+    // La física sustituyó a la pista rápida: lo que se calculaba era para otra malla.
+    if job.revision != figure.revision {
+        job.revision = figure.revision;
+        job.running = None;
+        job.building = None;
+    }
     // Una tarea o escalones de otro patrón se sueltan (soltar la tarea la cancela en el pool).
     if job.running.as_ref().is_some_and(|r| r.hash != hash) {
         job.running = None;

@@ -63,6 +63,11 @@ pub fn notice_title(notice: &Notice) -> (String, Tone) {
         Notice::Approximate { .. } => ("Plegado aproximado".to_string(), Tone::Warning),
         Notice::StageFailed { .. } => ("Plegado parcial".to_string(), Tone::Warning),
         Notice::ApproxStages { .. } => ("Etapas aproximadas".to_string(), Tone::Warning),
+        Notice::Refining { stage: Some((k, n)), .. } => {
+            (format!("Afinando el movimiento: etapa {k} de {n}"), Tone::Info)
+        }
+        Notice::Refining { .. } => ("Afinando el movimiento…".to_string(), Tone::Info),
+        Notice::ApproxMotion { .. } => ("Movimiento aproximado".to_string(), Tone::Warning),
     }
 }
 

@@ -43,7 +43,7 @@ mod backend {
     use super::*;
     use crate::track_disk_cache::TrackDiskCache;
     use bevy::tasks::AsyncComputeTaskPool;
-    use figure_protocol::{track_messages, RunProgress, TrackOutcome};
+    use figure_protocol::{preview_messages, track_messages, RunProgress, TrackOutcome};
     use std::panic::{catch_unwind, AssertUnwindSafe};
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -143,10 +143,15 @@ mod backend {
             let inner = Arc::clone(cancel);
             let go: engine::fold_track::KeepGoing =
                 Arc::new(move || !inner.load(Ordering::Relaxed));
-            let outcome = figure_protocol::run_job_and_track_cancellable(
+            let outcome = figure_protocol::run_job_and_fold(
                 &req,
                 |report| {
                     let _ = tx.send(WorkerMsg::Done { job, report: report.clone() });
+                },
+                |preview| {
+                    for msg in preview_messages(job, preview) {
+                        let _ = tx.send(msg);
+                    }
                 },
                 |progress| match progress {
                     RunProgress::Figure { phase, units } => {
@@ -607,6 +612,16 @@ pub enum TrackState {
         /// movimiento es físico), con sus pliegues para marcarlos en el patrón.
         approx: Option<Approximation>,
     },
+    /// La pista rápida ya se recorre de t = 0 a t = 1, pero estira el papel por el camino: la
+    /// física calcula la suya y la sustituirá. `fold_t` y `stage`, como en `Computing`.
+    Refining {
+        job: u64,
+        hash: u64,
+        track: Arc<FoldTrack>,
+        pose: TrackPose,
+        fold_t: f32,
+        stage: Option<(u32, u32)>,
+    },
     /// Una etapa no salió: la pista cubre solo del final de esa etapa a la figura (la barra
     /// recorre ese tramo y lo dice). `why` es el aviso de la etapa, con sus pliegues.
     Partial { hash: u64, track: Arc<FoldTrack>, pose: TrackPose, why: Approximation },
@@ -620,6 +635,7 @@ impl TrackState {
         match self {
             TrackState::Pending => None,
             TrackState::Computing { hash, .. }
+            | TrackState::Refining { hash, .. }
             | TrackState::Complete { hash, .. }
             | TrackState::Partial { hash, .. }
             | TrackState::Approximate { hash, .. } => Some(*hash),
@@ -642,6 +658,10 @@ pub enum Notice<'a> {
     /// La pista llega al 100 % pero algunas etapas se muestran de forma APROXIMADA (el movimiento
     /// real no pudo calcularse; el estado final es exacto). Sus pliegues se marcan en el patrón.
     ApproxStages { summary: &'a str, items: &'a [FailureItem] },
+    /// La barra ya recorre una pista rápida que estira el papel y la física prepara la suya.
+    Refining { progress: f32, stage: Option<(u32, u32)> },
+    /// La pista rápida, que estira el papel por el camino, es la definitiva.
+    ApproxMotion { summary: &'a str },
 }
 
 /// El aviso del patrón de huella `doc_hash`, o `None` si todo va bien (pista completa o reposo).
@@ -659,9 +679,16 @@ pub fn notice<'a>(
             }
         }),
         FigureState::Ready { hash, .. } if current(*hash) => match track {
-            TrackState::Complete { hash, approx, .. } if current(*hash) => approx
-                .as_ref()
-                .map(|why| Notice::ApproxStages { summary: &why.summary, items: &why.items }),
+            TrackState::Complete { hash, track, approx, .. } if current(*hash) => {
+                approx.as_ref().map(|why| match track.metrics.quick {
+                    true => Notice::ApproxMotion { summary: &why.summary },
+                    false => Notice::ApproxStages { summary: &why.summary, items: &why.items },
+                })
+            }
+            TrackState::Refining { hash, fold_t, stage, .. } if current(*hash) => {
+                let progress = (1.0 - fold_t).clamp(0.0, 0.99);
+                Some(Notice::Refining { progress, stage: *stage })
+            }
             TrackState::Approximate { hash, why } if current(*hash) => {
                 Some(Notice::Approximate { summary: &why.summary, items: &why.items })
             }
@@ -707,7 +734,8 @@ pub fn computing_progress(state: &FigureState, track: &TrackState) -> f32 {
 
 /// ¿Hay un cálculo en vuelo (la figura o su pista)?
 fn busy(state: &FigureState, track: &TrackState) -> bool {
-    matches!(state, FigureState::Computing { .. }) || matches!(track, TrackState::Computing { .. })
+    matches!(state, FigureState::Computing { .. })
+        || matches!(track, TrackState::Computing { .. } | TrackState::Refining { .. })
 }
 
 /// Qué hacer ante el patrón actual.
@@ -806,6 +834,9 @@ pub struct FinalFigureRes {
     /// Huella del patrón cuyo cálculo CANCELÓ el usuario (para no relanzarlo solo y ofrecer
     /// «Calcular de nuevo»).
     pub cancelled_hash: Option<u64>,
+    /// Cuántas pistas han llegado. La física puede SUSTITUIR a la rápida sin que cambie el patrón:
+    /// quien guarde algo derivado de la pista mira esto además de la huella.
+    pub revision: u64,
     /// Lo último calculado completo.
     cache: Option<Cached>,
     /// El patrón que se pidió (para resolver a geometría los pliegues que no abren).
@@ -836,6 +867,7 @@ impl Default for FinalFigureRes {
             penetrating: 0,
             mark_penetration: false,
             cancelled_hash: None,
+            revision: 0,
             cache: None,
             request_cp: None,
             assembler: TrackAssembler::new(),
@@ -873,7 +905,7 @@ impl FinalFigureRes {
     fn current_job(&self) -> Option<u64> {
         match (&self.state, &self.track) {
             (FigureState::Computing { job, .. }, _) => Some(*job),
-            (_, TrackState::Computing { job, .. }) => Some(*job),
+            (_, TrackState::Computing { job, .. } | TrackState::Refining { job, .. }) => Some(*job),
             _ => None,
         }
     }
@@ -895,9 +927,11 @@ impl FinalFigureRes {
     /// La pista completa del patrón de ahora, con su pose, si la hay.
     pub fn complete_track(&self) -> Option<(&Arc<FoldTrack>, &TrackPose)> {
         match (&self.track, self.current_hash) {
-            (TrackState::Complete { hash, track, pose, .. }, Some(now)) if *hash == now => {
-                Some((track, pose))
-            }
+            (
+                TrackState::Complete { hash, track, pose, .. }
+                | TrackState::Refining { hash, track, pose, .. },
+                Some(now),
+            ) if *hash == now => Some((track, pose)),
             _ => None,
         }
     }
@@ -955,6 +989,12 @@ impl FinalFigureRes {
         }
         self.assembler = TrackAssembler::new();
         self.cancelled_hash = Some(hash);
+        // La pista rápida ya se recorre: solo se renuncia a afinarla.
+        if let TrackState::Refining { track, .. } = &self.track {
+            self.track = finished_track(hash, Some((**track).clone()), None);
+            self.remember(hash);
+            return;
+        }
         let why = format!(
             "{APPROXIMATE_HEAD} Cancelaste el cálculo del plegado completo; la barra usa el \
              plegado de siempre."
@@ -1007,7 +1047,8 @@ impl FinalFigureRes {
         self.assembler = TrackAssembler::new();
         self.request_cp = Some(Arc::new(cp.clone()));
         let figure = FigureRequest { protocol: PROTOCOL, job, cp, work_cap: None, thickness: None };
-        let req = TrackRequest { figure, track: FoldTrackParams::default() };
+        let req =
+            TrackRequest { figure, track: FoldTrackParams { quick: true, ..Default::default() } };
         #[cfg(not(target_arch = "wasm32"))]
         self.launch(job, backend::track_work(req, disk.cache.clone(), hash));
         #[cfg(target_arch = "wasm32")]
@@ -1065,7 +1106,19 @@ impl FinalFigureRes {
         self.assembler = TrackAssembler::new();
         let cp = self.request_cp.clone();
         self.track = finished_track(hash, track, cp.as_deref());
+        self.revision += 1;
         self.remember(hash);
+    }
+
+    /// Llegó la pista rápida y la física sigue: la barra ya la recorre.
+    fn preview_track(&mut self, job: u64, track: Option<FoldTrack>) {
+        let TrackState::Computing { hash, .. } = self.track else { return };
+        let Some(track) = track else { return };
+        if let Some(pose) = TrackPose::of(&track) {
+            let track = Arc::new(track);
+            self.track = TrackState::Refining { job, hash, track, pose, fold_t: 1.0, stage: None };
+            self.revision += 1;
+        }
     }
 
     /// Drena el canal SIN bloquear. Descarta los eventos de otro `job`.
@@ -1089,20 +1142,23 @@ impl FinalFigureRes {
                 WorkerMsg::Done { job, report } if job == current => {
                     self.finish_figure(job, report)
                 }
-                WorkerMsg::TrackProgress { job, fold_t, .. } if job == current => {
-                    if let TrackState::Computing { hash, stage, .. } = self.track {
-                        self.track = TrackState::Computing { job, hash, fold_t, stage };
+                WorkerMsg::TrackProgress { job, fold_t: now, .. } if job == current => {
+                    if let TrackState::Computing { fold_t, .. }
+                    | TrackState::Refining { fold_t, .. } = &mut self.track
+                    {
+                        *fold_t = now;
                     }
                 }
-                WorkerMsg::TrackStage { job, stage, stages } if job == current => {
-                    if let TrackState::Computing { hash, fold_t, .. } = self.track {
-                        self.track = TrackState::Computing {
-                            job,
-                            hash,
-                            fold_t,
-                            stage: Some((stage, stages)),
-                        };
+                WorkerMsg::TrackStage { job, stage: now, stages } if job == current => {
+                    if let TrackState::Computing { stage, .. }
+                    | TrackState::Refining { stage, .. } = &mut self.track
+                    {
+                        *stage = Some((now, stages));
                     }
+                }
+                WorkerMsg::TrackPreview { job, .. } if job == current => {
+                    let track = self.assembler.push(&event);
+                    self.preview_track(job, track);
                 }
                 WorkerMsg::TrackDone { job, .. } if job == current => {
                     let hash = self.track.hash().unwrap_or_default();
@@ -1118,6 +1174,11 @@ impl FinalFigureRes {
                 WorkerMsg::Crashed { job, message } if job.is_none_or(|j| j == current) => {
                     self.handle = None;
                     self.assembler = TrackAssembler::new();
+                    // Con la pista rápida en la barra, la caída solo deja el movimiento sin afinar.
+                    if let TrackState::Refining { hash, track, .. } = &self.track {
+                        self.track = finished_track(*hash, Some((**track).clone()), None);
+                        continue;
+                    }
                     match self.state {
                         FigureState::Computing { hash, .. } => {
                             self.state =
@@ -2335,6 +2396,81 @@ mod tests {
         }
         res.poll();
         assert!(matches!(res.track, TrackState::Pending), "el resultado tardio no entra");
+    }
+
+    fn quick_track(strain: f64) -> FoldTrack {
+        let mut track = one_frame_track();
+        track.metrics.quick = true;
+        track.metrics.strain_motion_p99_max = strain;
+        track
+    }
+
+    /// Un recurso con la pista rápida ya en la barra y la física en marcha.
+    fn refining(strain: f64) -> FinalFigureRes {
+        let mut res = computing_res(3, 9);
+        res.current_hash = Some(9);
+        let tx = res.event_sender();
+        tx.send(WorkerMsg::Done { job: 3, report: wb3_report(3) }).unwrap();
+        for msg in figure_protocol::preview_messages(3, &quick_track(strain)) {
+            tx.send(msg).unwrap();
+        }
+        res.poll();
+        res
+    }
+
+    /// GARANTIZA: la pista rápida se puede recorrer mientras la física sigue, se avisa del avance,
+    /// y la definitiva la sustituye (otra revisión, para que nadie use lo derivado de la primera).
+    #[test]
+    fn the_quick_track_plays_while_the_physical_one_is_computed() {
+        let mut res = refining(0.1);
+        assert!(res.playable_track().is_some() && res.is_busy());
+        let first = res.revision;
+        let tx = res.event_sender();
+        tx.send(WorkerMsg::TrackStage { job: 3, stage: 2, stages: 5 }).unwrap();
+        let phase = engine::fold_track::TrackPhase::Unfold;
+        tx.send(WorkerMsg::TrackProgress { job: 3, phase, units: 99, fold_t: 0.25 }).unwrap();
+        res.poll();
+        assert_eq!(
+            notice(&res.state, &res.track, Some(9)),
+            Some(Notice::Refining { progress: 0.75, stage: Some((2, 5)) })
+        );
+        assert_eq!(decide(&res.state, &res.track, 9), Step::Nothing);
+        assert_eq!(decide(&res.state, &res.track, 8), Step::Start { cancel_first: true });
+        for msg in figure_protocol::track_messages(3, &one_frame_track()) {
+            tx.send(msg).unwrap();
+        }
+        res.poll();
+        assert!(matches!(res.track, TrackState::Complete { hash: 9, approx: None, .. }));
+        assert!(!res.is_busy() && res.revision != first);
+        assert_eq!(notice(&res.state, &res.track, Some(9)), None);
+    }
+
+    /// GARANTIZA: cancelar el afinado, o que el cálculo caiga, deja la pista rápida en la barra y
+    /// dice cuánto estira el papel.
+    #[test]
+    fn without_the_physical_track_the_quick_one_stays() {
+        let mut cancelled = refining(0.1);
+        cancelled.cancel_by_user();
+        let mut crashed = refining(0.1);
+        let message = "boom".to_string();
+        crashed.event_sender().send(WorkerMsg::Crashed { job: Some(3), message }).unwrap();
+        crashed.poll();
+        for res in [&cancelled, &crashed] {
+            assert!(res.playable_track().is_some() && !res.is_busy());
+            match notice(&res.state, &res.track, Some(9)) {
+                Some(Notice::ApproxMotion { summary }) => {
+                    assert!(summary.contains("exacta") && summary.contains("10 %"), "{summary}")
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    /// GARANTIZA: una pista rápida que no estira el papel no lleva ningún aviso.
+    #[test]
+    fn a_quick_track_that_keeps_the_paper_has_no_notice() {
+        let track = finished_track(9, Some(quick_track(0.002)), None);
+        assert!(matches!(track, TrackState::Complete { approx: None, .. }), "{track:?}");
     }
 
     /// GARANTIZA, por el hilo REAL: pedir un Miura deja la figura y la pista COMPLETA (con pose),

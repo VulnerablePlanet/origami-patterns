@@ -124,6 +124,7 @@ fn state(app: &App) -> String {
     let t = match &fig.track {
         TrackState::Pending => "pista -".to_string(),
         TrackState::Computing { .. } => "pista calc".to_string(),
+        TrackState::Refining { .. } => "pista afinando".to_string(),
         TrackState::Complete { .. } => "pista ok".to_string(),
         _ => "pista ?".to_string(),
     };
