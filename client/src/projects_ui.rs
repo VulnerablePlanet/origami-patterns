@@ -935,6 +935,27 @@ impl ProjectsScreenRes {
         self.import_finished_if_done(batch_id);
     }
 
+    /// Un patrón ya convertido (una imagen reconstruida): crea su proyecto, como cualquier
+    /// importación, destacado en la lista.
+    pub(crate) fn import_pattern(
+        &mut self,
+        name: String,
+        pattern: Result<crate::file_io::PatternImport, String>,
+        client: &mut StoreClientRes,
+    ) {
+        let batch = self.next_batch;
+        self.next_batch += 1;
+        self.batches.insert(batch, ImportBatch { pending: 1, files: 1, ..Default::default() });
+        match pattern {
+            Ok(pattern) => {
+                let req = client.submit(StoreRequest::Create { name: file_stem(&name) });
+                self.track(req, Tag::ImportCreate { batch, name, pattern: Box::new(pattern) });
+            }
+            Err(why) => self.import_failed(batch, name, why),
+        }
+        self.import_finished_if_done(batch);
+    }
+
     /// Abre el proyecto que dejó listo una importación del arranque, en cuanto la
     /// pantalla puede (no hay otro «crear / abrir» en marcha).
     pub fn open_after_import_if_ready(&mut self, client: &mut StoreClientRes) {
@@ -966,7 +987,11 @@ impl ProjectsScreenRes {
                 let req = client.submit(StoreRequest::Import { bytes, suggested });
                 self.track(req, Tag::ImportProject { batch, name });
             }
-            Ok((IncomingPlan::Pattern(pattern), _)) => {
+            Ok((IncomingPlan::Pattern(mut pattern), _)) => {
+                if let (Some(offer), Some(b)) = (pattern.offer.take(), self.batches.get_mut(&batch))
+                {
+                    b.alerts.push(*offer);
+                }
                 let req = client.submit(StoreRequest::Create { name: file_stem(&name) });
                 self.track(req, Tag::ImportCreate { batch, name, pattern });
             }
@@ -1216,7 +1241,7 @@ impl ProjectsScreenRes {
                 self.import_finished_if_done(batch);
             }
             (Tag::ImportCreate { batch, name, pattern }, Ok(StoreReply::Created(meta))) => {
-                let crate::file_io::PatternImport { document, view, note } = *pattern;
+                let crate::file_io::PatternImport { document, view, note, offer: _ } = *pattern;
                 let id = meta.id;
                 let req = client.submit(StoreRequest::Save {
                     id,
@@ -2734,6 +2759,24 @@ mod tests {
     }
 
     /// El PDF y el PNG pasan por sus importadores (la firma binaria manda).
+    #[test]
+    fn un_patron_reconstruido_crea_su_proyecto_con_el_aviso() {
+        let (mut state, mut c) = (ProjectsScreenRes::default(), client());
+        let png = crate::reconstruct_ui::cruz_palida_para_tests();
+        let image = formats::reconstruct::image_from_file(&png).unwrap();
+        let out = formats::reconstruct::reconstruct(image, Default::default()).unwrap();
+        let pattern = crate::file_io::reconstructed_pattern(&out).map(|(p, _)| p);
+        state.import_pattern("cruz.png".to_string(), pattern, &mut c);
+        pump(&mut state, &mut c);
+        listed(&mut state, &mut c);
+        assert_eq!(nombres(&state), ["cruz"]);
+        assert!(
+            state.notices().iter().any(|n| n.text.contains("borrador")),
+            "{:?}",
+            state.notices()
+        );
+    }
+
     #[test]
     fn un_pdf_propio_crea_un_proyecto_y_un_png_roto_falla_por_su_importador() {
         let (mut state, mut c) = (ProjectsScreenRes::default(), client());

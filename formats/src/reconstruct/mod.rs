@@ -95,6 +95,11 @@ impl ReconstructJob {
         Ok(ReconstructJob { ink, grid, evidence, coarse: None, refine, solve: None })
     }
 
+    /// Celdas a lo ancho y a lo alto, y cuántos tramos hay que mirar.
+    pub fn size(&self) -> ((u32, u32), usize) {
+        ((self.grid.nx, self.grid.ny), self.evidence.progress().1)
+    }
+
     /// Avanza como mucho `max_units` (tramos leídos o unidades del motor).
     pub fn step(&mut self, max_units: u64) -> ReconstructStatus {
         match &mut self.solve {
@@ -140,6 +145,15 @@ impl ReconstructJob {
     /// El resultado (`None` si no ha terminado).
     pub fn into_outcome(self) -> Option<Reconstruction> {
         self.solve?.into_outcome(&self.grid)
+    }
+}
+
+/// La imagen de un archivo que se puede reconstruir: un PNG, o la mayor imagen de un PDF.
+pub fn image_from_file(bytes: &[u8]) -> Option<Image> {
+    if bytes.starts_with(b"%PDF") {
+        crate::pdf_import::embedded_image(bytes)
+    } else {
+        crate::raster_import::decode_png(bytes).ok()
     }
 }
 

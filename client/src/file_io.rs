@@ -668,6 +668,9 @@ pub fn handle_file_actions(
             match platform::open_bytes(filter_name, exts, todos, &pick.sender) {
                 Ok(Some(file)) => match import_picked(&file, kind) {
                     Ok((doc, prefs, note, faltan)) => {
+                        if let Some(offer) = offer_for_partial(&file.name, &file.bytes, &doc) {
+                            alerts.show(vec![replacing(offer)]);
+                        }
                         // El dialogo de violaciones lista los vertices con su
                         // posicion; un import SIN problema limpia el del
                         // anterior para no dejar avisos de otro patron.
@@ -686,7 +689,7 @@ pub fn handle_file_actions(
                         enter_pattern_editor(&mut stage, &mut transition);
                         done(&mut status, &loaded_message(note));
                     }
-                    Err(e) => route_failure(e, &mut status, &mut alerts),
+                    Err(e) => route_failure(replacing_failure(e), &mut status, &mut alerts),
                 },
                 // Cancelado (nativo) o selector ya abierto (navegador, cuyos
                 // bytes llegaran por el canal a `poll_picked_file`): en ninguno
@@ -1288,6 +1291,8 @@ pub(crate) struct PatternImport {
     pub document: EditorDocument,
     pub view: Option<formats::project::ViewPrefs>,
     pub note: Option<String>,
+    /// Si la imagen entró a medias, la oferta de reconstruirla.
+    pub offer: Option<Box<ImportAlert>>,
 }
 
 /// Decide qué es un archivo entrante y, si es un patrón, lo convierte. Reutiliza el
@@ -1310,7 +1315,8 @@ pub(crate) fn plan_incoming(name: &str, bytes: &[u8]) -> Result<IncomingPlan, Im
     let (document, view, note, _faltan) =
         import_bytes_con_nombre(bytes, IncomingKind::Pattern, Some(name))
             .map_err(|f| f.with_file(name))?;
-    Ok(IncomingPlan::Pattern(Box::new(PatternImport { document, view, note })))
+    let offer = offer_for_partial(name, bytes, &document).map(Box::new);
+    Ok(IncomingPlan::Pattern(Box::new(PatternImport { document, view, note, offer })))
 }
 
 /// El camino de las pruebas: sin nombre, sin los vertices localizables y con el error
@@ -1341,6 +1347,147 @@ fn failure(e: formats::registry::ImportError, bytes: &[u8]) -> ImportFailure {
     }
 }
 
+/// Si lo que no entró es una imagen con rejilla, la alerta ofrece reconstruirla. Un fallo que
+/// solo iba a la barra de estado pasa a ser alerta, para que la oferta se vea.
+fn offer_rebuild(why: ImportFailure, bytes: &[u8]) -> ImportFailure {
+    let Some(offer) = crate::reconstruct_ui::Rebuild::probe(bytes) else { return why };
+    let mut alert = match why {
+        ImportFailure::Alert(alert) => *alert,
+        ImportFailure::Error(reason) => ImportAlert {
+            file: None,
+            kind: "Imagen de un patrón".to_string(),
+            reason,
+            advice: String::new(),
+            recognized: false,
+            force_cp: None,
+            rebuild: None,
+            opened: false,
+        },
+    };
+    alert.advice = "Se puede reconstruir como borrador; habrá que revisarlo.".to_string();
+    alert.rebuild = Some(offer);
+    ImportFailure::Alert(Box::new(alert))
+}
+
+/// Un PNG que abrió pero cuyo patrón no pliega puede estar leído a medias: se ofrece
+/// reconstruirlo. Lo que ya se importó no se toca.
+fn offer_for_partial(name: &str, bytes: &[u8], document: &EditorDocument) -> Option<ImportAlert> {
+    if !bytes.starts_with(b"\x89PNG") {
+        return None;
+    }
+    let pliega = document
+        .to_crease_pattern()
+        .is_ok_and(|cp| engine::flat_fold::local_flat_foldability_check(&cp, 1e-6).is_ok());
+    if pliega {
+        return None;
+    }
+    let offer = crate::reconstruct_ui::Rebuild::probe(bytes)?;
+    let alert = ImportAlert {
+        file: None,
+        kind: "Imagen de un patrón".to_string(),
+        reason: "se abrió, pero tal como se leyó no pliega".to_string(),
+        advice: "Se puede reconstruir como borrador; habrá que revisarlo.".to_string(),
+        recognized: true,
+        force_cp: None,
+        rebuild: Some(offer),
+        opened: true,
+    };
+    Some(alert.with_file(name))
+}
+
+/// La oferta de un import hecho desde el editor: su borrador sustituye al documento, como él.
+fn replacing(mut alert: ImportAlert) -> ImportAlert {
+    if let Some(rebuild) = &mut alert.rebuild {
+        rebuild.replaces = true;
+    }
+    alert
+}
+
+fn replacing_failure(failure: ImportFailure) -> ImportFailure {
+    match failure {
+        ImportFailure::Alert(a) => ImportFailure::Alert(Box::new(replacing(*a))),
+        e => e,
+    }
+}
+
+/// Lo reconstruido, como documento y con el aviso de que es un borrador.
+pub(crate) fn reconstructed_pattern(
+    out: &formats::reconstruct::Reconstruction,
+) -> Result<(PatternImport, Option<RejectionInfo>), String> {
+    let (nx, ny) = out.cells;
+    let mut avisos =
+        vec![format!("borrador reconstruido desde la imagen (rejilla {nx} × {ny}): revísalo")];
+    if out.computed > 0 {
+        avisos.push(format!(
+            "{} montes/valles los puso el cálculo y pueden no ser los del autor",
+            out.computed
+        ));
+    }
+    avisos.push(match out.folds {
+        Some(true) => "pliega plano".to_string(),
+        Some(false) => "todavía no pliega plano".to_string(),
+        None => "no se llegó a comprobar que pliegue".to_string(),
+    });
+    let (document, view, note, blocking) =
+        document_from_pattern_localizando(&out.cp, None, avisos, true)?;
+    Ok((PatternImport { document, view, note, offer: None }, blocking))
+}
+
+/// El cálculo que terminó, abierto en el editor (mismo camino que un import).
+#[allow(clippy::too_many_arguments)]
+pub fn open_reconstruction(
+    mut rebuilding: ResMut<crate::reconstruct_ui::ReconstructRes>,
+    mut document: ResMut<EditorDocumentRes>,
+    mut history: ResMut<EditorHistoryRes>,
+    mut selection: ResMut<EditorSelectionRes>,
+    mut view: ResMut<EditorViewRes>,
+    mut feedback: ResMut<EditorFeedbackRes>,
+    mut status: ResMut<FileStatusRes>,
+    mut rejection: ResMut<EditorRejectionRes>,
+    mut stage: ResMut<EditorStageRes>,
+    mut transition: ResMut<ViewTransitionRes>,
+) {
+    let Some((_, out)) = rebuilding.take_finished(true) else { return };
+    match reconstructed_pattern(&out) {
+        Ok((pattern, blocking)) => {
+            rejection.0 = blocking;
+            adopt_document(
+                pattern.document,
+                pattern.view,
+                &mut document,
+                &mut history,
+                &mut selection,
+                &mut view,
+                &mut feedback,
+            );
+            enter_pattern_editor(&mut stage, &mut transition);
+            status.0 = Some(loaded_message(pattern.note));
+        }
+        Err(e) => status.0 = Some(e),
+    }
+}
+
+/// El nombre del proyecto del borrador: que no se confunda con lo que ya se importó de la
+/// misma imagen. Conserva la extensión, que la lista quita.
+fn draft_name(file: Option<&str>) -> String {
+    let (stem, ext) = file.unwrap_or("patrón.png").rsplit_once('.').unwrap_or(("patrón", "png"));
+    format!("{stem} (reconstruido).{ext}")
+}
+
+/// El cálculo de lo que entró por la lista o arrastrando: un proyecto nuevo, en cualquier
+/// pantalla; no se toca el documento abierto.
+pub fn save_reconstruction(
+    mut rebuilding: ResMut<crate::reconstruct_ui::ReconstructRes>,
+    mut state: ResMut<crate::projects_ui::ProjectsScreenRes>,
+    client: Option<NonSendMut<crate::project_store::StoreClientRes>>,
+) {
+    let Some(mut client) = client else { return };
+    let Some((offer, out)) = rebuilding.take_finished(false) else { return };
+    let name = draft_name(offer.name.as_deref());
+    let pattern = reconstructed_pattern(&out).map(|(pattern, _)| pattern);
+    state.import_pattern(name, pattern, &mut client);
+}
+
 /// El import de un archivo: UNA llamada al registro para el diálogo, el selector del
 /// navegador, el pegado y (por `plan_incoming`) la lista y el arrastre. `detect` decide por
 /// el CONTENIDO —el nombre solo refina—; un tipo no soportado, vetado o no reconocido sale
@@ -1357,7 +1504,15 @@ fn import_bytes_con_nombre(
 ) -> Result<Importado, ImportFailure> {
     use formats::registry::{ImportOutcome, Scope};
     let scope = if kind == IncomingKind::Project { Scope::Project } else { Scope::Pattern };
-    match registry().import(bytes, name, scope).map_err(|e| failure(e, bytes))? {
+    let importado = registry().import(bytes, name, scope).map_err(|e| {
+        let why = failure(e, bytes);
+        if kind == IncomingKind::Pattern {
+            offer_rebuild(why, bytes)
+        } else {
+            why
+        }
+    })?;
+    match importado {
         ImportOutcome::Pattern(p) => Ok(document_from_pattern_localizando(
             &p.cp,
             p.roles.as_deref(),
@@ -1445,6 +1600,9 @@ pub fn poll_picked_file(
         // que bloquean no saldria justo donde mas se usa.
         Ok(file) => match import_picked(&file, pick.kind) {
             Ok((doc, prefs, note, faltan)) => {
+                if let Some(offer) = offer_for_partial(&file.name, &file.bytes, &doc) {
+                    alerts.show(vec![replacing(offer)]);
+                }
                 rejection.0 = faltan;
                 adopt_document(
                     doc,
@@ -1458,7 +1616,7 @@ pub fn poll_picked_file(
                 enter_pattern_editor(&mut stage, &mut transition);
                 status.0 = Some(loaded_message(note));
             }
-            Err(e) => route_failure(e, &mut status, &mut alerts),
+            Err(e) => route_failure(replacing_failure(e), &mut status, &mut alerts),
         },
         Err(e) => status.0 = Some(format!("no se pudo leer el archivo: {e}")),
     }
@@ -1692,6 +1850,48 @@ mod tests {
     use super::*;
 
     /// GARANTIZA: la copia que se adjunta a un reporte se abre como proyecto pese a ser `.json`.
+    #[test]
+    fn el_borrador_no_se_llama_como_lo_importado() {
+        assert_eq!(draft_name(Some("hoja.v2.png")), "hoja.v2 (reconstruido).png");
+        assert_eq!(draft_name(None), "patrón (reconstruido).png");
+    }
+
+    /// Una imagen que entra A MEDIAS (el patrón no pliega) se abre como siempre y además ofrece
+    /// reconstruirla.
+    #[test]
+    fn una_imagen_leida_a_medias_abre_y_ofrece_reconstruir() {
+        let png = crate::reconstruct_ui::patron_colgante_para_tests();
+        let Ok(IncomingPlan::Pattern(patron)) = plan_incoming("medias.png", &png) else {
+            panic!("abre, como hasta ahora");
+        };
+        let alerta = patron.offer.expect("con oferta");
+        assert!(alerta.opened);
+        assert_eq!(alerta.rebuild.and_then(|r| r.name).as_deref(), Some("medias.png"));
+        let bien = plan_incoming("bien.fold", FOLD_CUADRADO.as_bytes()).unwrap();
+        assert!(matches!(bien, IncomingPlan::Pattern(p) if p.offer.is_none()));
+    }
+
+    /// Una imagen que el importador no entiende pero tiene rejilla ofrece reconstruirla; lo
+    /// reconstruido abre como documento, y dice que es un borrador.
+    #[test]
+    fn una_imagen_no_leida_ofrece_reconstruir_y_abre_el_borrador() {
+        let png = crate::reconstruct_ui::cruz_palida_para_tests();
+        let Err(ImportFailure::Alert(alerta)) = plan_incoming("cruz.png", &png).map(|_| ()) else {
+            panic!("debe salir una alerta");
+        };
+        let oferta = alerta.rebuild.expect("con oferta de reconstruir");
+        assert_eq!(oferta.name.as_deref(), Some("cruz.png"));
+        let out = formats::reconstruct::reconstruct(
+            formats::reconstruct::image_from_file(&oferta.bytes).unwrap(),
+            Default::default(),
+        )
+        .unwrap();
+        let (pattern, _) = reconstructed_pattern(&out).expect("abre como documento");
+        assert!(pattern.document.len() >= 3);
+        let nota = pattern.note.expect("con aviso");
+        assert!(nota.contains("borrador") && nota.contains("2 × 2"), "{nota}");
+    }
+
     #[test]
     fn la_copia_del_reporte_se_vuelve_a_abrir() {
         let json = project_json(&EditorDocumentRes::default(), &EditorViewRes::default());

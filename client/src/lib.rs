@@ -98,6 +98,7 @@ pub mod projects_startup;
 pub mod projects_ui;
 pub mod projects_view;
 pub mod read_only;
+pub mod reconstruct_ui;
 pub mod refinement_policy;
 pub mod rename;
 pub mod report;

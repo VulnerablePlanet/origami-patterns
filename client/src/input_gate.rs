@@ -34,11 +34,13 @@ pub fn gate_keyboard_for_egui(
     alert: Option<Res<crate::import_alert::ImportAlertRes>>,
     settings: Option<Res<crate::settings::SettingsRes>>,
     open: Option<Res<crate::ui::ModalOpenRes>>,
+    rebuilding: Option<Res<crate::reconstruct_ui::ReconstructRes>>,
 ) {
     let (Some(wants), Some(mut keys)) = (wants, keys) else { return };
     // El diálogo de alerta de un import y los ajustes son MODALES: mientras están abiertos el teclado es
     // suyo, aunque el botón con el foco no sea un campo de texto.
     let modal = alert.is_some_and(|a| a.is_open())
+        || rebuilding.is_some_and(|r| r.is_open())
         || settings.is_some_and(|s| s.is_open())
         || open.is_some_and(|m| m.0);
     // Sin teclas pulsadas no hay nada que vaciar (y no se marca el recurso cambiado).
@@ -86,6 +88,8 @@ mod tests {
             advice: "z".into(),
             recognized: true,
             force_cp: None,
+            rebuild: None,
+            opened: false,
         };
         app.world_mut().resource_mut::<ImportAlertRes>().show(vec![alerta]);
         app.update();

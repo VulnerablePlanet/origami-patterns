@@ -13,6 +13,7 @@
 //! `projects_ui::paint`). Una lista de proyectos con varios archivos fallidos enseña UN
 //! solo diálogo con todos.
 
+use crate::reconstruct_ui::Rebuild;
 use bevy::prelude::*;
 use bevy_egui::{egui, EguiContexts};
 use formats::detect::{Unknown, UnknownKind, Unsupported};
@@ -21,10 +22,14 @@ use formats::detect::{Unknown, UnknownKind, Unsupported};
 pub const TITLE: &str = "Este archivo no se puede abrir";
 /// Título del diálogo con varios archivos fallidos (lista de proyectos).
 pub const TITLE_MANY: &str = "Estos archivos no se pueden abrir";
+/// Título cuando el archivo SÍ abrió, pero a medias.
+pub const TITLE_PARTIAL: &str = "Este patrón puede estar incompleto";
 /// El botón que cierra el diálogo (lleva el foco: Intro lo pulsa).
 pub const OK_LABEL: &str = "Entendido";
 /// El botón del texto no reconocido.
 pub const FORCE_LABEL: &str = "Abrir igualmente como .cp";
+/// El botón de la imagen que se puede reconstruir.
+pub const REBUILD_LABEL: &str = "Reconstruir";
 /// Ancho máximo del contenido del diálogo: legible a 800 px de ventana y sin
 /// líneas kilométricas en una grande.
 pub const MAX_WIDTH: f32 = 460.0;
@@ -42,6 +47,10 @@ pub struct ImportAlert {
     pub recognized: bool,
     /// Los bytes para «Abrir igualmente como .cp»: solo un texto no reconocible.
     pub force_cp: Option<Vec<u8>>,
+    /// La imagen se puede reconstruir como borrador.
+    pub rebuild: Option<Rebuild>,
+    /// El archivo sí se abrió; la alerta solo ofrece algo mejor.
+    pub opened: bool,
 }
 
 impl ImportAlert {
@@ -54,6 +63,8 @@ impl ImportAlert {
             advice: u.suggestion.clone(),
             recognized: true,
             force_cp: None,
+            rebuild: None,
+            opened: false,
         }
     }
 
@@ -66,12 +77,17 @@ impl ImportAlert {
             advice: u.suggestion.clone(),
             recognized: false,
             force_cp: (u.kind == UnknownKind::Text).then(|| bytes.to_vec()),
+            rebuild: None,
+            opened: false,
         }
     }
 
     pub fn with_file(mut self, name: &str) -> Self {
         if !name.is_empty() {
             self.file = Some(name.to_string());
+            if let Some(rebuild) = &mut self.rebuild {
+                rebuild.name = self.file.clone();
+            }
         }
         self
     }
@@ -147,6 +163,8 @@ pub struct ImportAlertRes {
     fresh: bool,
     /// Los bytes que el usuario pidió abrir como `.cp`, para quien los adopte.
     forced: Option<Vec<u8>>,
+    /// La imagen que el usuario pidió reconstruir.
+    rebuild: Option<Rebuild>,
 }
 
 impl ImportAlertRes {
@@ -189,6 +207,23 @@ impl ImportAlertRes {
         }
     }
 
+    /// «Reconstruir» sobre la alerta `index`: deja la oferta y la quita del diálogo.
+    pub fn rebuild(&mut self, index: usize) {
+        if index >= self.alerts.len() {
+            return;
+        }
+        if let Some(offer) = self.alerts.remove(index).rebuild {
+            self.rebuild = Some(offer);
+        }
+        if self.alerts.is_empty() {
+            self.fresh = false;
+        }
+    }
+
+    pub fn take_rebuild(&mut self) -> Option<Rebuild> {
+        self.rebuild.take()
+    }
+
     pub fn take_forced(&mut self) -> Option<Vec<u8>> {
         self.forced.take()
     }
@@ -201,8 +236,15 @@ pub fn paint_alert(ctx: &egui::Context, res: &mut ImportAlertRes) {
         return;
     }
     let fresh = std::mem::take(&mut res.fresh);
-    let title = if res.alerts().len() > 1 { TITLE_MANY } else { TITLE };
+    let title = if res.alerts().iter().all(|a| a.opened) {
+        TITLE_PARTIAL
+    } else if res.alerts().len() > 1 {
+        TITLE_MANY
+    } else {
+        TITLE
+    };
     let mut open_anyway = None;
+    let mut rebuild = None;
     let mut dismiss = false;
     let modal = egui::Modal::new(egui::Id::new("import_alert")).show(ctx, |ui| {
         ui.set_max_width(MAX_WIDTH);
@@ -225,6 +267,12 @@ pub fn paint_alert(ctx: &egui::Context, res: &mut ImportAlertRes) {
             if alert.force_cp.is_some() && ui.button(FORCE_LABEL).clicked() {
                 open_anyway = Some(i);
             }
+            if let Some(offer) = &alert.rebuild {
+                ui.add(egui::Label::new(offer.summary()).wrap());
+                if ui.button(REBUILD_LABEL).clicked() {
+                    rebuild = Some(i);
+                }
+            }
         }
         ui.add_space(8.0);
         let ok = ui.button(OK_LABEL);
@@ -237,6 +285,8 @@ pub fn paint_alert(ctx: &egui::Context, res: &mut ImportAlertRes) {
     });
     if let Some(i) = open_anyway {
         res.open_anyway(i);
+    } else if let Some(i) = rebuild {
+        res.rebuild(i);
     } else if dismiss || modal.should_close() {
         res.dismiss();
     }
@@ -343,6 +393,46 @@ mod tests {
         assert!(alerta_de(&JPEG).force_cp.is_none(), "un tipo conocido no se fuerza");
         assert!(alerta_de(b"  \n").force_cp.is_none(), "un archivo vacío no se fuerza");
         assert!(alerta_de(&[0x80, 0x81, 0x82, 0x83]).force_cp.is_none(), "un binario no se fuerza");
+    }
+
+    #[test]
+    fn reconstruir_entrega_la_oferta_y_cierra_su_alerta() {
+        let oferta = crate::reconstruct_ui::Rebuild {
+            bytes: vec![1],
+            cells: (2, 2),
+            candidates: 9,
+            name: None,
+            replaces: false,
+        };
+        let mut alerta = alerta_de(&JPEG);
+        alerta.rebuild = Some(oferta.clone());
+        let mut res = ImportAlertRes::default();
+        res.show(vec![alerta.for_list()]);
+        let ctx = egui::Context::default();
+        let mut t = Vec::new();
+        for _ in 0..3 {
+            t = frame(&ctx, &mut res, vec![]);
+        }
+        assert!(t.iter().any(|x| x.contains(REBUILD_LABEL)), "{t:?}");
+        res.rebuild(0);
+        assert!(!res.is_open());
+        assert_eq!(res.take_rebuild(), Some(oferta));
+        assert_eq!(res.take_rebuild(), None, "se entrega una sola vez");
+    }
+
+    #[test]
+    fn lo_que_si_abrio_no_dice_que_no_se_puede_abrir() {
+        let mut alerta = alerta_de(&JPEG);
+        alerta.opened = true;
+        let mut res = ImportAlertRes::default();
+        res.show(vec![alerta]);
+        let ctx = egui::Context::default();
+        let mut t = Vec::new();
+        for _ in 0..3 {
+            t = frame(&ctx, &mut res, vec![]);
+        }
+        assert!(t.iter().any(|x| x.contains(TITLE_PARTIAL)), "{t:?}");
+        assert!(!t.iter().any(|x| x.contains(TITLE)), "{t:?}");
     }
 
     #[test]

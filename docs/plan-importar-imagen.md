@@ -1,6 +1,6 @@
 # Plan: reconstruir patrones desde una imagen en el importador
 
-Fecha: 2026-12-30. **Hechas en parte las fases 1 (banco) y 2 (lector)**; la app no usa todavía el lector. El porqué y las medidas están en
+Fecha: 2026-12-30. **Hechas en parte las fases 1 (banco), 2 (lector) y 3 (la app)**. El porqué y las medidas están en
 [`estudio-importar-imagen.md`](estudio-importar-imagen.md).
 
 ## Qué se entrega
@@ -124,6 +124,20 @@ pliegue. Medido sobre 20 patrones que no se usaron para ajustarlo
   real como el Weta o el grillo **no está probado**, y hoy no recorta el papel.
 - Montes y valles calculados pliegan, pero pueden no ser los del autor (`Reconstruction::computed`
   dice cuántos).
+
+### Fase 3: estado (2026-12-30)
+
+La alerta ofrece **Reconstruir** cuando una imagen (PNG o PDF con imagen) no entra y se reconoce
+una rejilla. También cuando un PNG **entra pero no pliega**: con trazo fino el importador actual lo
+abre a medias sin avisar. El cálculo corre en una ventana modal, con progreso y **Cancelar**.
+
+- Desde **Archivo → Importar** el borrador sustituye al documento, como ese import. Desde la lista o
+  arrastrando crea un proyecto nuevo, «… (reconstruido)».
+- Probado en la app de escritorio (Linux, pantalla virtual) con un patrón sintético de trazo fino:
+  oferta, cálculo y borrador que pliega. **Sin probar a mano** en la web (solo compila), en Windows
+  ni con una imagen real.
+- El aviso no dice «unos M pliegues» y solo estima tiempo hasta 60 cuadros («menos de un minuto»).
+- Un PDF con imagen que entra a medias no recibe la oferta.
 
 ### Aviso y estimación
 

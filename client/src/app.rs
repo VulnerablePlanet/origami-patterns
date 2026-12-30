@@ -497,6 +497,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<InferenceChannelRes>()
             .init_resource::<file_io::FilePickRes>()
             .init_resource::<crate::import_alert::ImportAlertRes>()
+            .init_resource::<crate::reconstruct_ui::ReconstructRes>()
             .init_resource::<ui::HelpOverlayRes>()
             .init_resource::<ui::UiHoverRes>()
             .init_resource::<ui::ModalOpenRes>()
@@ -591,6 +592,7 @@ impl Plugin for ClientPlugin {
                     // El diálogo de alerta va ANTES de publicar el hover: su fondo
                     // modal cubre la ventana y el lienzo no debe recibir el clic.
                     crate::import_alert::import_alert_ui,
+                    crate::reconstruct_ui::reconstruct_window,
                     // Barra y ventanitas de la vista 3D: antes del hover, que va al final.
                     crate::fold_view::fold_view_ui,
                     ui::publish_hover,
@@ -775,6 +777,17 @@ impl Plugin for ClientPlugin {
         // El diálogo de alerta de un import fallido, en las DOS pantallas: lo que la
         // lista (o un arrastre) no pudo importar pasa a él, y «Abrir igualmente como
         // .cp» lo adopta el editor.
+        // «Reconstruir» una imagen: el cálculo corre en cualquier pantalla y lo recoge la que
+        // esté a la vista.
+        app.add_systems(Update, crate::reconstruct_ui::drive_reconstruct)
+            .add_systems(Update, file_io::open_reconstruction.in_set(ScreenSet::Editor))
+            .add_systems(Update, file_io::save_reconstruction)
+            .add_systems(
+                bevy_egui::EguiPrimaryContextPass,
+                crate::reconstruct_ui::reconstruct_window
+                    .in_set(ScreenSet::Projects)
+                    .after(crate::projects_ui::projects_ui),
+            );
         app.add_systems(Update, crate::import_alert::deliver_import_alerts)
             .add_systems(Update, file_io::apply_forced_cp.in_set(ScreenSet::Editor))
             .add_systems(
