@@ -32,6 +32,8 @@
 //! - [`raster_import`] — patrones RASTERIZADOS EN REJILLA (PNG): la rejilla
 //!   se detecta y cada arista se clasifica por el color de sus pixeles. NO es
 //!   un importador de imagenes cualquiera — ver sus limites.
+//! - [`reconstruct`] — reconstrucción por pasos de un patrón en rejilla desde su imagen,
+//!   tolerante a trazo fino y color apagado. Todavía no la usa la app.
 //! - [`svg_import`] — la vuelta: SVG → patrón, por color de trazo. Cierra el
 //!   círculo de [`svg`] y abre la puerta a lo dibujado en Inkscape.
 //! - [`raster`] — export a PNG para compartir y pegar (foro, mensaje,
@@ -55,6 +57,7 @@ pub mod pdf_import;
 pub mod project;
 pub mod raster;
 pub mod raster_import;
+pub mod reconstruct;
 pub mod registry;
 pub mod style;
 pub mod svg;

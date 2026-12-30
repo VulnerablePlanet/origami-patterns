@@ -1,6 +1,6 @@
 # Plan: reconstruir patrones desde una imagen en el importador
 
-Fecha: 2026-12-30. **De las fases, solo está empezada la 1** (el banco); la app no ha cambiado. El porqué y las medidas están en
+Fecha: 2026-12-30. **Hechas en parte las fases 1 (banco) y 2 (lector)**; la app no usa todavía el lector. El porqué y las medidas están en
 [`estudio-importar-imagen.md`](estudio-importar-imagen.md).
 
 ## Qué se entrega
@@ -100,6 +100,30 @@ Lo que enseña:
 Límites: el dibujo es sintético (dos grosores, dos paletas, una calidad de JPEG) y el trazo de 1 px
 puede ser más duro que el de una imagen real. Las imágenes de terceros van en `ORIGAMI_IMG_DIR` como
 `nombre@celdas.png` + `nombre@celdas.cp`; esa medida no se ha ejecutado.
+
+### Fase 2: estado (2026-12-30)
+
+El lector está en `formats/src/reconstruct/` (rejilla, tramos, montes y valles; trabajo por pasos)
+y compila a WASM con la app. Sin el prototipo, la meta fue: todas las líneas, ninguna de más y que
+pliegue. Medido sobre 20 patrones que no se usaron para ajustarlo
+(`-- --ignored --nocapture patrones_no_vistos`):
+
+| Dibujo | Todas las líneas | Pliega | Más lento |
+|---|---|---|---|
+| Nítido, 24,3 px | 20/20 | 20/20 | 0,5 s |
+| Nítido, 9,7 px | 20/20 | 20/20 | 0,5 s |
+| Fino apagado, 24,3 px | 20/20 | 20/20 | 0,5 s |
+| Fino apagado, 12,9 px | 20/20 | 20/20 | 0,4 s |
+| Fino apagado, 9,7 px, JPEG 80 | 20/20 | 17/20 | 4,8 s |
+| Fino apagado, 6,4 px, JPEG 80 | 19/20 | 10/20 | 1,2 s |
+
+- Lo que queda con JPEG son colores: la compresión los borra y el motor no siempre los recupera.
+- Esos 20 patrones dejaron ver dos fallos al deducir la rejilla, ya corregidos; desde entonces
+  no son del todo independientes.
+- **Son dibujos sintéticos**: sin márgenes, título, foto, giro ni líneas inclinadas. Con una imagen
+  real como el Weta o el grillo **no está probado**, y hoy no recorta el papel.
+- Montes y valles calculados pliegan, pero pueden no ser los del autor (`Reconstruction::computed`
+  dice cuántos).
 
 ### Aviso y estimación
 

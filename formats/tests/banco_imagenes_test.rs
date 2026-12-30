@@ -13,7 +13,12 @@ mod banco;
 use banco::dibujo::{dibujar, Estilo};
 use banco::medida::medir;
 use banco::patrones::{plegar_hoja, Patron, Pliegue};
+use engine::cp::CreasePattern;
 use formats::raster_import::{decode_png, parse_image, Image, RasterNote};
+use formats::reconstruct::{
+    reconstruct, ReconstructError, ReconstructJob, ReconstructOptions, ReconstructStatus,
+    Reconstruction,
+};
 use std::time::Instant;
 
 fn cruz() -> Patron {
@@ -107,7 +112,80 @@ fn un_dibujo_nitido_devuelve_la_referencia() {
     assert_eq!(m.pliega, Some(true), "{m:?}");
 }
 
-const CABECERA: &str = "| Patrón | Dibujo | Importador | Hallados | Sobran | Color bien | \
+fn reconstruir(imagen: Image) -> Reconstruction {
+    reconstruct(imagen, ReconstructOptions::default()).expect("se reconstruye")
+}
+
+/// La meta de la fase 2: todas las líneas, ninguna de más, y que pliegue.
+fn exige_la_referencia(estilo: &Estilo) {
+    for lado in [32, 40, 44, 52] {
+        let p = plegar_hoja(lado, 12, u64::from(lado));
+        let out = reconstruir(dibujar(&p, estilo));
+        let m = medir(&p, &Patron::de_importado(&out.cp, p.lado));
+        assert!(m.hallados > 0.999 && m.sobrantes < 0.001, "rejilla {lado}: {m:?}");
+        assert_eq!((m.pliega, out.folds), (Some(true), Some(true)), "rejilla {lado}: {m:?}");
+    }
+}
+
+#[test]
+fn reconstruye_un_dibujo_nitido() {
+    exige_la_referencia(&Estilo::nitido(24.3));
+    exige_la_referencia(&Estilo::nitido(9.7));
+}
+
+#[test]
+fn reconstruye_trazo_fino_y_colores_apagados() {
+    exige_la_referencia(&Estilo::apagado(24.3));
+    exige_la_referencia(&Estilo::apagado(12.9));
+}
+
+#[test]
+fn reconstruye_una_imagen_fina_y_comprimida() {
+    exige_la_referencia(&Estilo { jpeg: Some(80), ..Estilo::apagado(9.7) });
+}
+
+/// Patrones que engañaron a la detección: casi todo diagonales (112) o pocas líneas en las
+/// posiciones impares (113 y 118), que solas no pesan en los perfiles.
+#[test]
+fn deduce_bien_las_celdas() {
+    for (semilla, lado) in [(112, 24), (113, 28), (118, 48)] {
+        let p = plegar_hoja(lado, 12, semilla);
+        let out = reconstruir(dibujar(&p, &Estilo::nitido(9.7)));
+        assert_eq!(out.cells, (lado, lado), "semilla {semilla}");
+    }
+}
+
+#[test]
+fn calcula_montes_y_valles_si_todo_es_negro() {
+    let p = plegar_hoja(16, 10, 1);
+    let negro = Estilo { monte: (0, 0, 0), valle: (0, 0, 0), ..Estilo::nitido(20.3) };
+    let out = reconstruir(dibujar(&p, &negro));
+    assert_eq!(out.computed, out.cp.creases.iter().filter(|c| c.assignment.is_fold()).count());
+    let m = medir(&p, &Patron::de_importado(&out.cp, p.lado));
+    assert!(m.hallados > 0.999 && m.sobrantes < 0.001, "{m:?}");
+    assert_eq!(m.pliega, Some(true), "{m:?}");
+}
+
+#[test]
+fn el_resultado_no_depende_del_troceo() {
+    let p = plegar_hoja(16, 10, 2);
+    let estilo = Estilo::apagado(12.9);
+    let entero = reconstruir(dibujar(&p, &estilo));
+    let mut job = ReconstructJob::new(dibujar(&p, &estilo), ReconstructOptions::default())
+        .expect("hay rejilla");
+    while job.step(7) != ReconstructStatus::Done {}
+    let troceado = job.into_outcome().expect("terminado");
+    assert_eq!(format!("{:?}", entero.cp), format!("{:?}", troceado.cp));
+}
+
+#[test]
+fn una_imagen_en_blanco_se_rechaza() {
+    let blanca = Image { width: 100, height: 100, rgba: vec![255; 40_000] };
+    let error = reconstruct(blanca, ReconstructOptions::default()).err();
+    assert_eq!(error, Some(ReconstructError::Empty));
+}
+
+const CABECERA: &str = "| Patrón | Dibujo | Lector | Hallados | Sobran | Color bien | \
                         Nudos mal | ¿Pliega? | Tiempo |\n|---|---|---|---|---|---|---|---|---|";
 
 /// Una fila de la tabla: lo que el importador actual saca de `imagen`.
@@ -126,8 +204,19 @@ fn fila(nombre: &str, dibujo: &str, referencia: &Patron, imagen: &Image) -> Stri
     };
     // ¿Avisa él mismo de que no lo entendió entero?
     let avisa = out.notes.iter().any(|n| matches!(n, RasterNote::PartlyRecognized { .. }));
-    let como = if avisa { "lee y avisa" } else { "lee sin avisar" };
-    let leido = Patron::de_importado(&out.cp, referencia.lado);
+    let como = if avisa { "actual, avisa" } else { "actual, sin aviso" };
+    puntuada(nombre, dibujo, como, referencia, &out.cp, tiempo)
+}
+
+fn puntuada(
+    nombre: &str,
+    dibujo: &str,
+    como: &str,
+    referencia: &Patron,
+    cp: &CreasePattern,
+    tiempo: f64,
+) -> String {
+    let leido = Patron::de_importado(cp, referencia.lado);
     // Un `.cp` de fuera puede venir con la `y` al revés: se mide en los dos sentidos.
     let m = [referencia.clone(), referencia.volteado()]
         .iter()
@@ -148,25 +237,69 @@ fn fila(nombre: &str, dibujo: &str, referencia: &Patron, imagen: &Image) -> Stri
     )
 }
 
-#[test]
-#[ignore = "medición: publica la tabla del importador"]
-fn tabla_de_patrones_propios() {
-    // Pasos no enteros, como en las imágenes reales: cada línea cae distinta sobre los píxeles.
+/// Los dibujos que se miden. Pasos no enteros, como en las imágenes reales.
+fn estilos() -> [(&'static str, Estilo); 6] {
     let jpeg = |px| Estilo { jpeg: Some(80), ..Estilo::apagado(px) };
-    let estilos = [
+    [
         ("nítido, 24,3 px", Estilo::nitido(24.3)),
         ("nítido, 9,7 px", Estilo::nitido(9.7)),
         ("fino apagado, 24,3 px", Estilo::apagado(24.3)),
         ("fino apagado, 12,9 px", Estilo::apagado(12.9)),
         ("fino apagado, 9,7 px, JPEG 80", jpeg(9.7)),
         ("fino apagado, 6,4 px, JPEG 80", jpeg(6.4)),
-    ];
+    ]
+}
+
+/// Lo mismo que [`fila`], con el lector nuevo.
+fn fila_nueva(nombre: &str, dibujo: &str, referencia: &Patron, imagen: Image) -> String {
+    let inicio = Instant::now();
+    let salida = reconstruct(imagen, ReconstructOptions::default());
+    let tiempo = inicio.elapsed().as_secs_f64();
+    match salida {
+        Ok(out) => puntuada(nombre, dibujo, "nuevo", referencia, &out.cp, tiempo),
+        Err(e) => format!("| {nombre} | {dibujo} | nuevo: {e} | | | | | | {tiempo:.1} s |"),
+    }
+}
+
+/// Patrones que no se usaron para ajustar el lector.
+#[test]
+#[ignore = "medición: el lector nuevo sobre patrones no vistos"]
+fn patrones_no_vistos() {
+    for (dibujo, estilo) in &estilos() {
+        let (mut geometria, mut pliegan, mut segundos) = (0, 0, 0.0f64);
+        for semilla in 100..120u64 {
+            let lado = 16 + 4 * (semilla % 10) as u32;
+            let p = plegar_hoja(lado, 12, semilla);
+            let imagen = dibujar(&p, estilo);
+            let inicio = Instant::now();
+            let Ok(out) = reconstruct(imagen, ReconstructOptions::default()) else {
+                continue;
+            };
+            segundos = segundos.max(inicio.elapsed().as_secs_f64());
+            let m = medir(&p, &Patron::de_importado(&out.cp, lado));
+            if !(m.hallados > 0.999 && m.sobrantes < 0.001) {
+                println!(
+                    "  falla la semilla {semilla} (lado {lado}, leído {:?}): {m:?}",
+                    out.cells
+                );
+            }
+            geometria += usize::from(m.hallados > 0.999 && m.sobrantes < 0.001);
+            pliegan += usize::from(m.pliega == Some(true));
+        }
+        println!("{dibujo}: {geometria}/20 con todas las líneas, {pliegan}/20 pliegan, el más lento {segundos:.1} s");
+    }
+}
+
+#[test]
+#[ignore = "medición: publica la tabla del importador"]
+fn tabla_de_patrones_propios() {
     println!("{CABECERA}");
     for lado in [32, 40, 44, 52] {
         let p = plegar_hoja(lado, 12, u64::from(lado));
         let nombre = format!("rejilla {lado}, {} tramos", p.pliegues.len());
-        for (dibujo, estilo) in &estilos {
+        for (dibujo, estilo) in &estilos() {
             println!("{}", fila(&nombre, dibujo, &p, &dibujar(&p, estilo)));
+            println!("{}", fila_nueva(&nombre, dibujo, &p, dibujar(&p, estilo)));
         }
     }
 }
