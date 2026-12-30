@@ -5,7 +5,8 @@ Fecha: 2026-12-29. Motivo: los patrones complejos tardaban minutos en llegar al 
 
 ## Dónde se iba el tiempo
 
-No en saber si pliega ni en ordenar las capas: 9.065 caras se ordenan en unos 2 s. Se iba en el **movimiento**: la
+No en saber si pliega ni en ordenar las capas: 9.065 caras de prueba se ordenan en unos 2 s (el Ryujin entero, más
+enredado, tarda más: ver abajo). Se iba en el **movimiento**: la
 simulación del papel avanza a pasos pequeños y cada paso busca choques. Con 63 caras ya tardaba medio minuto.
 
 ## Cómo pliega ahora
@@ -22,6 +23,9 @@ El papel casi siempre se puede mover como **placas rígidas unidas por bisagras*
    posturas distintas y se vería un salto. Se detecta y se corrige mirando la película entera.
 4. **El final es exacto.** El último fotograma es la figura certificada, con sus capas.
 
+Se calculan hasta 240 fotogramas (más si hay que rellenar un salto) y se guardan los que caben en unos 100 MB, 48 como
+poco. Si el papel salta se decide con los calculados: guardar menos no es un salto, la ventana interpola.
+
 ### Y la física
 
 Sigue estando, pero ya no se espera por ella:
@@ -29,7 +33,8 @@ Sigue estando, pero ya no se espera por ella:
 - Si el movimiento rápido estira el papel **un 1 % o menos**, es el definitivo.
 - Si lo estira más y el patrón tiene hasta 800 caras, se enseña ya y la física lo afina en segundo plano. Solo lo
   sustituye si termina y estira menos. Se puede cancelar, y se queda el rápido.
-- Con más de 800 caras no se intenta afinar.
+- Con más de 800 caras la física no arranca nunca, tampoco si el movimiento rápido no sale: se dice por qué y queda la
+  figura.
 
 El movimiento rápido se guarda en disco en cuanto se ve: si se sale o se cancela mientras la física afina, al volver se
 lee de ahí, con un botón «Afinar el movimiento».
@@ -81,6 +86,29 @@ modelo completo.
 
 El patrón es ajeno: las transcripciones no están en el repositorio.
 
+### El modelo entero, con un `.cp` de la comunidad
+
+Probado el 2026-12-30 con un «Ryujin 3.5X» en `.cp` (27.007 líneas). Es otro equipo que el de la tabla de arriba, con 4
+núcleos, y los tiempos varían cerca de un 40 % de una vez a otra.
+
+El archivo trae **dos hojas**: el patrón y, a su izquierda, una copia de una esquina. El importador tomaba como papel la
+caja de las dos y tiraba los contornos; ahora abre la mayor y avisa. Además, **el patrón tiene errores propios**: hay
+líneas que acaban en el aire y 28 de los 11.838 nudos interiores no pliegan planos. Para medir se quitaron las líneas
+sueltas y se recortaron las zonas con fallos; queda el 97 % del papel.
+
+| Zona | Caras | Figura plana | 3D rápido | Estirado |
+|---|---|---|---|---|
+| Escamas | 1.706 | 0,9 s | 3,0 s | 15,5 % |
+| Garras | 1.742 | 3,9 s | 3,4 s, no sale: da un salto | — |
+| Media hoja | 4.702 | 26 s | 8,1 s | 21 % |
+| 97 % de la hoja | 12.056 | 75 s | 21 s | 18,6 % |
+
+- El modelo entero se rechazaba por «salto»: con solo 46 fotogramas los pasos eran de 0,061 del papel, y el límite es
+  0,04. Calculando 213 son de 0,024. El pico de memoria es de 1,1 GB.
+- El salto de las garras es de verdad: con muchos más fotogramas sigue ahí.
+- Aquí **el cuello sí es la figura plana**, al revés que en los patrones de prueba.
+- El papel se cruza en casi todo el camino (44 de los 48 fotogramas del modelo entero). La figura final, no.
+
 ## Qué se ha mirado en Oriedita
 
 [Oriedita](https://github.com/oriedita/oriedita) (licencia MIT) es la referencia de la comunidad para dibujar y
@@ -88,7 +116,7 @@ plegar en plano. No calcula el movimiento, así que no sirve para acelerarlo.
 
 | Idea | Decisión |
 |---|---|
-| Orden de capas por intercambio y cierre transitivo | No hace falta: el nuestro no es el cuello |
+| Orden de capas por intercambio y cierre transitivo | Por mirar: el nuestro es el cuello en el Ryujin entero (75 s) |
 | Las dos caras, a dos colores | Hecho, con zoom a la vez en las dos, sombreado por capas y sin recalcular nada |
 | Decir qué capa va delante cuando hay varias soluciones | **Lo siguiente que más aporta**, para usuarios y agentes |
 | Completar un nudo para que pliegue plano | Ya está, para todo el patrón (`suggest_fixes`) |
@@ -100,3 +128,4 @@ plegar en plano. No calcula el movimiento, así que no sirve para acelerarlo.
    nudo entre lo que pliega corregiría las lecturas dudosas. Haría falta un resolvedor en Rust.
 2. **Elegir el orden de capas** pulsando en la vista de las dos caras.
 3. **Menos estirado en las figuras que flexionan.** El rápido llega al 11 % en la grulla, y la física al 4 %.
+4. **Ordenar antes las capas de los patrones enormes.** 75 s con 12.056 caras.

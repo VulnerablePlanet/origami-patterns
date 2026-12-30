@@ -48,11 +48,17 @@ use std::collections::{BTreeMap, VecDeque};
 pub const QUICK_GOOD_STRAIN: f64 = 0.01;
 /// Mayor desplazamiento buscado entre dos fotogramas (fracción de D).
 const STEP_MAX: f64 = 0.015;
-/// Tope de valores (3 por nodo) guardados en todos los fotogramas: ~100 MB en f32.
+/// Fotogramas de la película que se CALCULA y tope de valores (f64) de sus posturas: ~160 MB. Una
+/// postura solo lleva los vértices y las caras del patrón, así que aun con miles de caras hay
+/// fotogramas de sobra para seguir el movimiento sin saltos.
+const FILM_FRAMES: usize = 240;
+const FILM_FLOATS: usize = 20_000_000;
+/// Tope de valores (3 por nodo) de los fotogramas que se GUARDAN, con la malla fina: ~100 MB en f32
 /// (la cuarta parte en la web, donde la pista además se copia para pasar del worker a la ventana).
-const MAX_FLOATS: usize = if cfg!(target_arch = "wasm32") { 6_500_000 } else { 26_000_000 };
-const MAX_FRAMES: usize = 240;
-const MIN_FRAMES: usize = 24;
+/// Si no caben todos los calculados se guardan los justos, repartidos, y la ventana interpola.
+const KEPT_FLOATS: usize = if cfg!(target_arch = "wasm32") { 6_500_000 } else { 26_000_000 };
+/// Los que se guardan como poco, aunque pasen de ese tope.
+const MIN_KEPT: usize = if cfg!(target_arch = "wasm32") { 24 } else { 48 };
 /// Muestras iniciales de la barra, antes de partir los tramos largos.
 const FIRST_SAMPLES: usize = 48;
 /// Margen (en `ln tan(θ/2)`) a cada extremo: `e^-7` son 0,1° de papel plano o de figura.
@@ -702,6 +708,19 @@ pub fn quick_track(
     threads: usize,
     keep_going: &(dyn Fn() -> bool + Sync),
 ) -> Option<FoldTrack> {
+    track_keeping(cp, figure, threads, keep_going, |nodes| {
+        (KEPT_FLOATS / (3 * nodes.max(1))).max(MIN_KEPT)
+    })
+}
+
+/// [`quick_track`] guardando `kept(nodos)` fotogramas como mucho.
+fn track_keeping(
+    cp: &CreasePattern,
+    figure: &FinalFigure,
+    threads: usize,
+    keep_going: &(dyn Fn() -> bool + Sync),
+    kept: impl Fn(usize) -> usize,
+) -> Option<FoldTrack> {
     let none = |limit: TrackLimit| {
         let m = TrackMetrics { quick: true, ..Default::default() };
         Some(empty_track(TrackStatus::Unavailable { reason: limit }, m, 0.0))
@@ -716,7 +735,8 @@ pub fn quick_track(
     let Some(panels) = Panels::new(cp, mesh.d, &figure.face_flipped) else {
         return none(TrackLimit::BadMesh(super::MeshKind::Empty));
     };
-    let cap = (MAX_FLOATS / (3 * mesh.paper.len().max(1))).clamp(MIN_FRAMES, MAX_FRAMES);
+    let pose_floats = 3 * panels.p.len() + 9 * panels.faces.len();
+    let cap = (FILM_FLOATS / pose_floats.max(1)).clamp(MIN_KEPT, FILM_FRAMES);
     let (spokes, vertices) = spokes_of(cp, &panels);
     // Las dos condiciones de cierre a la vez es lo correcto y un patrón rígido acaba ahí. Si no lo
     // es, no las cumple ninguna ley: se prueban también por separado y gana la película que, sin
@@ -734,7 +754,7 @@ pub fn quick_track(
         }
     }
     let (film, _) = best?;
-    Some(build(cp, figure, &mesh, &panels, &film.k, &film.frames, threads))
+    Some(build(cp, figure, &mesh, &panels, film, kept(mesh.paper.len()), threads))
 }
 
 /// Una película completa: las velocidades de los pliegues y sus posturas, del papel a la figura.
@@ -914,17 +934,100 @@ fn thin(frames: &mut Vec<(At, Pose)>) {
     *frames = kept;
 }
 
-/// Viste las posturas con la malla fina, las lleva al sitio de la figura y las mide.
+/// Qué fotogramas se guardan de una película que lleva recorrido `arc` en cada uno: todos si no
+/// pasan de `most`; si no, `most` como mucho, repartidos por el recorrido y con los dos extremos.
+fn pick(arc: &[f64], most: usize) -> Vec<usize> {
+    let last = arc.len() - 1;
+    if arc.len() <= most {
+        return (0..=last).collect();
+    }
+    let mut out = vec![0];
+    for i in 1..most.max(2) - 1 {
+        let goal = arc[last] * i as f64 / (most.max(2) - 1) as f64;
+        let at = arc.partition_point(|&a| a < goal).min(last - 1);
+        if at > *out.last().expect("el primero ya está") {
+            out.push(at);
+        }
+    }
+    out.push(last);
+    out
+}
+
+/// Mide la película, se queda con `most` fotogramas como mucho, los viste con la malla fina y los
+/// lleva al sitio de la figura.
+///
+/// Los saltos y el estirado se miden en la película ENTERA: guardar menos fotogramas alarga los
+/// pasos, pero no es un salto del movimiento y la ventana interpola entre ellos.
 fn build(
     cp: &CreasePattern,
     figure: &FinalFigure,
     mesh: &SimMesh,
     panels: &Panels,
-    k: &[f64],
-    frames: &[(At, Pose)],
+    film: Film,
+    most: usize,
     threads: usize,
 ) -> FoldTrack {
     let d = mesh.d;
+    let Film { k, frames } = film;
+    let mut metrics = TrackMetrics {
+        quick: true,
+        nodes: mesh.paper.len() as u32,
+        triangles: mesh.tris.len() as u32,
+        nonmanifold_edges: mesh.nonmanifold_edges as u32,
+        solves: frames.len() as u32,
+        ..Default::default()
+    };
+    let strain = spread(&frames, threads, |f| panels.strain(&f.1.x));
+    let total_len: f64 = panels.folds.iter().filter(|f| f.sign != 0.0).map(|f| f.len).sum();
+    let fold_t: Vec<f32> = frames
+        .iter()
+        .map(|(at, _)| match at {
+            At::Paper => 0.0,
+            At::Figure => 1.0,
+            _ if total_len <= 0.0 => 0.5,
+            _ => {
+                let s: f64 = panels
+                    .folds
+                    .iter()
+                    .zip(&k)
+                    .filter(|(f, _)| f.sign != 0.0)
+                    .map(|(f, &k)| f.len * Fold::progress(*at, k))
+                    .sum();
+                (s / total_len) as f32
+            }
+        })
+        .collect();
+    for (i, &s) in strain.iter().enumerate().take(frames.len() - 1) {
+        if s > metrics.strain_motion_p99_max {
+            metrics.strain_motion_p99_max = s;
+            metrics.strain_p99_max = s;
+            metrics.strain_p99_max_t = fold_t[i];
+        }
+    }
+    let mut arc = vec![0.0f64; frames.len()];
+    for i in 1..frames.len() {
+        let step = gap(&frames[i - 1].1, &frames[i].1);
+        arc[i] = arc[i - 1] + step;
+        if step > metrics.disp_max {
+            metrics.disp_max = step;
+            metrics.disp_max_t = fold_t[i];
+        }
+    }
+    // con el tope de fotogramas alcanzado los pasos salen algo más largos: solo un salto de verdad
+    // (el doble de lo admitido) tumba la pista, y entonces no hay película que vestir
+    if metrics.disp_max > 2.0 * CONTINUITY_MAX {
+        let reason = TrackLimit::Discontinuous { disp_max: metrics.disp_max };
+        return empty_track(TrackStatus::Unavailable { reason }, metrics, d);
+    }
+    let picks = pick(&arc, most);
+    let fold_t: Vec<f32> = picks.iter().map(|&i| fold_t[i]).collect();
+    let arc: Vec<f64> = picks.iter().map(|&i| arc[i]).collect();
+    let mut all: Vec<Option<(At, Pose)>> = frames.into_iter().map(Some).collect();
+    let frames: Vec<(At, Pose)> =
+        picks.iter().map(|&i| all[i].take().expect("no se repiten")).collect();
+    drop(all);
+    metrics.frames = frames.len() as u32;
+
     let skin = Skin::new(mesh, panels);
     // la raíz no se mueve: el giro del plano que la lleva de su sitio en el papel al de la figura
     let (turn, shift) = root_to_figure(mesh, panels);
@@ -973,66 +1076,12 @@ fn build(
         }
         out
     };
-    let dressed = spread(frames, threads, dress);
-    let strain = spread(frames, threads, |f| panels.strain(&f.1.x));
-
-    let mut metrics = TrackMetrics {
-        quick: true,
-        nodes: mesh.paper.len() as u32,
-        triangles: mesh.tris.len() as u32,
-        nonmanifold_edges: mesh.nonmanifold_edges as u32,
-        frames: frames.len() as u32,
-        solves: frames.len() as u32,
-        ..Default::default()
-    };
-    let total_len: f64 = panels.folds.iter().filter(|f| f.sign != 0.0).map(|f| f.len).sum();
-    let fold_t: Vec<f32> = frames
-        .iter()
-        .map(|(at, _)| match at {
-            At::Paper => 0.0,
-            At::Figure => 1.0,
-            _ if total_len <= 0.0 => 0.5,
-            _ => {
-                let s: f64 = panels
-                    .folds
-                    .iter()
-                    .zip(k)
-                    .filter(|(f, _)| f.sign != 0.0)
-                    .map(|(f, &k)| f.len * Fold::progress(*at, k))
-                    .sum();
-                (s / total_len) as f32
-            }
-        })
-        .collect();
-    for (i, &s) in strain.iter().enumerate().take(frames.len() - 1) {
-        if s > metrics.strain_motion_p99_max {
-            metrics.strain_motion_p99_max = s;
-            metrics.strain_p99_max = s;
-            metrics.strain_p99_max_t = fold_t[i];
-        }
-    }
-    let mut arc = vec![0.0f64; frames.len()];
-    for i in 1..frames.len() {
-        let step = measure::max_displacement(&frames[i].1.x, &frames[i - 1].1.x);
-        arc[i] = arc[i - 1] + step;
-        if step > metrics.disp_max {
-            metrics.disp_max = step;
-            metrics.disp_max_t = fold_t[i];
-        }
-    }
+    let dressed = spread(&frames, threads, dress);
     let total = arc.last().copied().unwrap_or(0.0).max(f64::MIN_POSITIVE);
-    let (pen_offsets, pen_tris) = penetration(mesh, panels, frames, threads, &fold_t, &mut metrics);
-    // un tope de fotogramas alcanzado en un patrón enorme deja pasos algo más largos: la ventana
-    // interpola entre ellos. Solo un salto de verdad (el doble de lo admitido) tumba la pista.
-    let status = if metrics.disp_max > 2.0 * CONTINUITY_MAX {
-        TrackStatus::Unavailable {
-            reason: TrackLimit::Discontinuous { disp_max: metrics.disp_max },
-        }
-    } else {
-        TrackStatus::Complete
-    };
+    let (pen_offsets, pen_tris) =
+        penetration(mesh, panels, &frames, threads, &fold_t, &mut metrics);
     FoldTrack {
-        status,
+        status: TrackStatus::Complete,
         metrics,
         diagonal: d,
         paper: mesh.paper.iter().map(|p| [(p.x * d) as f32, (p.y * d) as f32]).collect(),
@@ -1138,6 +1187,47 @@ fn root_to_figure(mesh: &SimMesh, panels: &Panels) -> (Matrix3<f64>, V3) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::flat_figure::{FinalFigureJob, FinalFigureOutcome, FinalFigureParams, FinalStatus};
+    use crate::planar::{planarize, Segment};
+
+    /// GARANTIZA (Ryujin 3.5X entero, 12.056 caras): guardar pocos fotogramas, porque la malla es
+    /// enorme, no convierte un movimiento continuo en un salto. Se mide lo calculado y se guarda lo
+    /// que cabe, con los dos extremos.
+    #[test]
+    fn guardar_pocos_fotogramas_no_es_un_salto() {
+        let line = |x: f64, up: bool| {
+            let (a, b) = ((x, 0.0), (x, 8.0));
+            if up {
+                Segment::mountain(a, b)
+            } else {
+                Segment::valley(a, b)
+            }
+        };
+        let lines: Vec<Segment> = (1..8).map(|i| line(f64::from(i), i % 2 == 0)).collect();
+        let cp = planarize(8.0, &lines).unwrap();
+        let mut job = FinalFigureJob::new(&cp, FinalFigureParams::default());
+        while let FinalStatus::Running { .. } = job.step(u64::MAX) {}
+        let convex = job.convex_input().unwrap().clone();
+        let Some(FinalFigureOutcome::Figure(figure)) = job.into_outcome() else {
+            panic!("el acordeón pliega")
+        };
+        let keep = |most| track_keeping(&convex, &figure, 2, &|| true, |_| most).unwrap();
+        let (all, few) = (keep(usize::MAX), keep(6));
+        assert!(all.frame_count() > 40, "{}", all.frame_count());
+        assert_eq!(few.status, TrackStatus::Complete);
+        assert!(few.metrics.disp_max <= CONTINUITY_MAX);
+        assert_eq!(few.metrics.disp_max, all.metrics.disp_max);
+        assert_eq!(few.metrics.strain_motion_p99_max, all.metrics.strain_motion_p99_max);
+        assert_eq!((few.frame_count(), few.metrics.frames), (6, 6));
+        let ends = |t: &FoldTrack| {
+            let n = t.frame_count() - 1;
+            (t.frame(0).to_vec(), t.frame(n).to_vec(), t.fold_t[0], t.fold_t[n], t.arc[n])
+        };
+        assert_eq!(ends(&few), ends(&all));
+        // repartidos: ningún paso se come el recorrido de los demás
+        assert!(few.arc.windows(2).all(|w| w[1] > w[0] && w[1] - w[0] < 0.3), "{:?}", few.arc);
+        assert_eq!(few.pen_offsets.len(), 7);
+    }
 
     /// GARANTIZA: las coordenadas de valor medio reproducen el punto dentro, en una arista y en un
     /// vértice (si no, la malla fina se separaría de las placas).

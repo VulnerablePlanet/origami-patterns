@@ -229,7 +229,8 @@ pub struct TrackMetrics {
     pub t_reached: f32,
     /// RMS (fracción de D) de t = 0 al papel plano, tras el mejor movimiento rígido.
     pub rms_flat: f64,
-    /// Mayor desplazamiento de un nodo entre fotogramas (fracción de D) y su `t`.
+    /// Mayor desplazamiento de un nodo entre fotogramas (fracción de D) y su `t`. En la pista
+    /// rápida, entre los que se CALCULAN: en un patrón enorme se guardan menos.
     pub disp_max: f64,
     pub disp_max_t: f32,
     /// Mayor percentil 99 del estirado de arista EN VUELO (sin el fotograma t = 1, que lleva el
