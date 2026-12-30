@@ -155,6 +155,11 @@ fn track(doc: &EditorDocument, going: &(dyn Fn() -> bool + Sync)) -> Result<Fold
         quick_track(&convex, &figure, default_threads(), going).ok_or_else(fold::cancelled)?;
     match track.status {
         TrackStatus::Complete => Ok(track),
+        _ if convex.faces.len() > figure_protocol::REFINE_MAX_FACES => Err(ToolError::new(
+            ErrorCode::Unsolvable,
+            "la figura pliega, pero no se ha podido calcular su movimiento y el patrón es demasiado \
+             grande para simularlo; view_picture con what=folded enseña la figura",
+        )),
         _ => Err(ToolError::new(
             ErrorCode::Unsolvable,
             "la figura pliega, pero su movimiento no se puede dibujar así; simulate_3d lo calcula \
