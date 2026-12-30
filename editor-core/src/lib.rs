@@ -26,6 +26,8 @@
 //! - [`paper_cut`] — corte DESTRUCTIVO del contorno: partir la hoja con una
 //!   línea. Convive con el kirigami de ADR-0003 por GEOMETRÍA y sin modos: de
 //!   borde a borde recorta el papel, interior sigue siendo ranura.
+//! - [`round`] — papel REDONDO: un polígono regular de muchos lados, con su rejilla radial y la
+//!   simetría alrededor del centro.
 //! - [`axioms`] — los siete axiomas de Huzita-Justin (O1–O7) como resolvedores
 //!   geométricos puros: las herramientas «plegar A sobre B» del editor generan
 //!   con ellos líneas de REFERENCIA (nunca pliegues), al estilo de ORIPA.
@@ -42,6 +44,7 @@ pub mod grid_inference;
 pub mod import;
 pub mod paper_cut;
 pub mod proposals;
+pub mod round;
 pub mod selection;
 pub mod snapping;
 pub mod stage;

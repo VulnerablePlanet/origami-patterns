@@ -33,6 +33,7 @@
 
 use crate::constraints::Constraint;
 use crate::flaps::{Flap, FlapMap};
+use crate::round::PolarGrid;
 use crate::tree_sketch::TreeSketch;
 use engine::assignment::role::CreaseRole;
 use engine::cp::CreasePattern;
@@ -418,6 +419,9 @@ pub struct EditorDocument {
     /// editado a mano.
     #[serde(default)]
     grid_off: bool,
+    /// Rejilla RADIAL (radios y anillos). Sin ella no se escribe nada: el archivo queda como antes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    polar: Option<PolarGrid>,
     /// El ÁRBOL del que sale el patrón (`tree_sketch`). Vive en el documento para que se
     /// guarde, se autoguarde y se deshaga con él. En SUS unidades, no en las del papel.
     /// Vacío no se escribe: un proyecto sin árbol produce el mismo archivo que antes. No
@@ -508,6 +512,7 @@ impl EditorDocument {
         self.guides.clear();
         self.set_grid_divisions(DEFAULT_GRID_DIVISIONS)?;
         self.set_grid_spec(GridSpec::Inherit);
+        self.polar = None;
         self.set_paper(Paper::Square { size: DEFAULT_PAPER_SIZE })
     }
 
@@ -516,6 +521,7 @@ impl EditorDocument {
         self.elements.is_empty()
             && self.guides.is_empty()
             && self.grid_spec() == GridSpec::Inherit
+            && self.polar.is_none()
             && self.grid_divisions() == DEFAULT_GRID_DIVISIONS
             && self.paper == Paper::Square { size: DEFAULT_PAPER_SIZE }
     }
@@ -566,9 +572,16 @@ impl EditorDocument {
         //
         // Los trazos que CRUZAN el corte no se pierden: se recortan al trozo que
         // se queda, que es lo que hacen unas tijeras de verdad.
+        self.crop_to(&keep);
+        self.set_paper(Paper::Polygon { outline: keep })
+            .map_err(|_| crate::paper_cut::CutError::DegenerateResult)
+    }
+
+    /// Quita lo dibujado fuera de un contorno CONVEXO y recorta lo que lo cruza. No cambia el papel.
+    pub(crate) fn crop_to(&mut self, keep: &[(f64, f64)]) {
         self.elements.retain_mut(|e| match &mut e.kind {
             ElementKind::Crease { p1, p2, .. } | ElementKind::Reference { p1, p2 } => {
-                match crate::paper_cut::clip_segment(&keep, *p1, *p2) {
+                match crate::paper_cut::clip_segment(keep, *p1, *p2) {
                     Some((a, b)) => {
                         *p1 = a;
                         *p2 = b;
@@ -579,8 +592,33 @@ impl EditorDocument {
             }
         });
         self.prune_constraints();
-        self.set_paper(Paper::Polygon { outline: keep })
-            .map_err(|_| crate::paper_cut::CutError::DegenerateResult)
+    }
+
+    /// Lleva todo lo dibujado de `p` a `(p − origin) · scale`: trazos, guías y restricciones.
+    pub(crate) fn map_geometry(&mut self, scale: f64, origin: (f64, f64)) {
+        let en_eje = |axis: GuideAxis, v: f64| match axis {
+            GuideAxis::Vertical => (v - origin.0) * scale,
+            GuideAxis::Horizontal => (v - origin.1) * scale,
+        };
+        for e in &mut self.elements {
+            let (ElementKind::Crease { p1, p2, .. } | ElementKind::Reference { p1, p2 }) =
+                &mut e.kind;
+            for p in [p1, p2] {
+                *p = ((p.0 - origin.0) * scale, (p.1 - origin.1) * scale);
+            }
+        }
+        for g in &mut self.guides {
+            g.position = en_eje(g.axis, g.position);
+        }
+        for c in &mut self.constraints {
+            match c {
+                Constraint::Length { length, .. } => *length *= scale,
+                Constraint::Symmetric { axis, position, .. } => {
+                    *position = en_eje(*axis, *position)
+                }
+                _ => {}
+            }
+        }
     }
 
     pub fn set_paper(&mut self, paper: Paper) -> Result<(), String> {
@@ -628,6 +666,7 @@ impl EditorDocument {
             constraints: Vec::new(),
             grid_families: GridFamilies::default(),
             grid_off: false,
+            polar: None,
             tree: TreeSketch::new(),
             flaps: None,
             next_id: 1,
@@ -747,10 +786,24 @@ impl EditorDocument {
             // familias explícitas estén a cero — es justo la ambigüedad que
             // `grid_off` existe para resolver.
             GridFamilies::default()
-        } else if self.grid_families.is_empty() {
+        } else if self.grid_families.is_empty() && self.polar.is_none() {
             GridFamilies::uniform(self.grid_divisions)
         } else {
             self.grid_families
+        }
+    }
+
+    /// La rejilla radial, si la hay y la rejilla no está apagada. Mientras existe, la ortogonal
+    /// no se hereda: solo está si se pide.
+    pub fn polar_grid(&self) -> Option<PolarGrid> {
+        self.polar.filter(|_| !self.grid_off)
+    }
+
+    /// Pone o quita la rejilla radial. Una sin radios ni anillos, o desmesurada, la quita.
+    pub fn set_polar_grid(&mut self, polar: Option<PolarGrid>) {
+        self.polar = polar.filter(|p| p.is_valid());
+        if self.polar.is_some() {
+            self.grid_off = false;
         }
     }
 
@@ -938,6 +991,9 @@ impl EditorDocument {
             return Err("rejilla apagada (grid_off) con familias explícitas no vacías: \
                  combinación ilegal, inalcanzable vía la API pública"
                 .to_string());
+        }
+        if self.polar.is_some_and(|p| !p.is_valid()) {
+            return Err("rejilla radial inválida".to_string());
         }
         if self.layers.is_empty() {
             return Err("documento sin capas".to_string());

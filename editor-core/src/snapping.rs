@@ -189,6 +189,12 @@ fn quantize_along_edge(
     if !config.grid {
         return None;
     }
+    // Con rejilla radial, sobre el borde mandan los extremos de sus radios.
+    if let Some(p) = doc.polar_border_node(point) {
+        if dist(p, point) <= config.object_radius {
+            return Some(p);
+        }
+    }
     let steps = doc.grid_steps();
     let step = steps.vertical.or(steps.horizontal)?;
     // Equivale a `!(step > 0.0)` pero deja el NaN a la vista en vez de
@@ -303,6 +309,9 @@ fn grid_or_raw(doc: &EditorDocument, raw: (f64, f64), config: &SnapConfig) -> Sn
             c.clamp(sd * 0.5, (max - sd * 0.5).max(sd * 0.5))
         };
         consider((center(raw.0, w), center(raw.1, h)));
+    }
+    if let Some(p) = doc.polar_node(raw) {
+        consider(p);
     }
     match best {
         Some((_, p)) => SnapResult { point: p, kind: SnapKind::Grid },

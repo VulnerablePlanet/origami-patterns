@@ -454,8 +454,10 @@ fn collect_raw_segments(
         // Los extremos a menos de eps del contorno se proyectan SOBRE él:
         // así un punto "en el borde" queda exactamente en la línea del borde
         // y su vértice subdivide el contorno sin dejar micro-huecos.
-        let a = snap_to_border(&quant.snap(&ends[0]), corners, quant, eps);
-        let b = snap_to_border(&quant.snap(&ends[1]), corners, quant, eps);
+        // Se proyecta el punto TAL COMO LLEGA: cuantizado antes, su error se suma al de las
+        // esquinas y juntos pasan de eps (hasta 1,41) sobre un lado inclinado.
+        let a = snap_to_border(&ends[0], corners, quant, eps);
+        let b = snap_to_border(&ends[1], corners, quant, eps);
         if !point_in_polygon(&a, corners, eps) || !point_in_polygon(&b, corners, eps) {
             return Err(PlanarError::OutOfPaper { segment: idx });
         }
@@ -712,6 +714,19 @@ fn pair_split_points(si: &RawSeg, sj: &RawSeg, eps: f64) -> (Vec<Point2<f64>>, V
     let pq = q - p;
     let t = cross2(&pq, &s) / cross_rs;
     let u = cross2(&pq, &r) / cross_rs;
+    // Un extremo a menos de una celda del otro segmento ES el contacto. Mirar solo dónde se cruzan
+    // las rectas no basta: con ángulos rasantes el cruce se aleja del extremo 1/sen(ángulo) veces.
+    let touches = |e: &Point2<f64>, o: &Point2<f64>, d: &Vector2<f64>, l: f64| {
+        let along = (e - o).dot(d) / l;
+        point_line_distance(e, o, d, l) <= eps && (-eps..=l + eps).contains(&along)
+    };
+    let contact =
+        [(&sj.a, &p, &r, lr), (&sj.b, &p, &r, lr), (&si.a, &q, &s, ls), (&si.b, &q, &s, ls)]
+            .into_iter()
+            .find(|(e, o, d, l)| touches(e, o, d, *l));
+    if let Some((&e, ..)) = contact {
+        return (vec![e], vec![e]);
+    }
     // Tolerancias en el espacio del parámetro: eps geométrico sobre cada longitud.
     let te = eps / lr;
     let ue = eps / ls;
@@ -1232,13 +1247,18 @@ fn point_segment_projection(
 }
 
 /// Proyecta `p` sobre el contorno si está a menos de `eps` de alguna de sus
-/// aristas; si no, lo devuelve intacto.
+/// aristas. En los dos casos lo devuelve cuantizado.
 fn snap_to_border(
     p: &Point2<f64>,
     corners: &[Point2<f64>],
     quant: &Quantizer,
     eps: f64,
 ) -> Point2<f64> {
+    // La esquina manda: proyectado sobre uno de sus lados, un extremo que está EN ella caería en la
+    // celda de al lado y saldrían dos vértices.
+    if let Some(corner) = corners.iter().find(|c| (p - *c).norm() <= eps) {
+        return *corner;
+    }
     let n = corners.len();
     let mut best_d = f64::INFINITY;
     let mut best_p = *p;
@@ -1249,11 +1269,7 @@ fn snap_to_border(
             best_p = proj;
         }
     }
-    if best_d <= eps {
-        quant.snap(&best_p)
-    } else {
-        *p
-    }
+    quant.snap(if best_d <= eps { &best_p } else { p })
 }
 
 /// ¿Está `p` dentro del polígono (o a menos de `eps` de su contorno)?
@@ -1441,5 +1457,43 @@ mod tests {
         assert!(cp.creases.iter().all(|c| c.assignment != CreaseAssignment::Mountain));
         let valles = cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Valley).count();
         assert_eq!(valles, 2, "el valle vertical se parte igual y sigue siendo valle");
+    }
+
+    /// Un pliegue que llega RASANTE a un lado inclinado del papel. Cuantizar el extremo lo separa
+    /// del lado menos de una celda, pero a lo largo del pliegue esa separación se multiplica por
+    /// 1/sen(ángulo): el cruce caía fuera de tolerancia y el pliegue salía colgante.
+    #[test]
+    fn a_grazing_crease_still_reaches_a_slanted_border() {
+        for k in 0..400 {
+            let giro = 0.013 + k as f64 * 0.0157;
+            let punto = |r: f64, a: f64| (1.0 + r * (a + giro).cos(), 1.0 + r * (a + giro).sin());
+            let lados: Vec<(f64, f64)> =
+                (0..5).map(|i| punto(1.0, i as f64 * std::f64::consts::TAU / 5.0)).collect();
+            // De un lado a otro cortando una esquina: entra con ángulos de 2° a 50°.
+            let en = |i: usize, t: f64| {
+                let (a, b) = (lados[i], lados[(i + 1) % 5]);
+                (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1))
+            };
+            let trazo = Segment {
+                p1: en(0, 0.03 + 0.002 * k as f64),
+                p2: en(1, 0.05),
+                assignment: SegmentAssignment::Mountain,
+            };
+            let cp = planarize_with_border(&lados, &[trazo])
+                .unwrap_or_else(|e| panic!("giro {giro}: {e:?}"));
+            assert_eq!(cp.faces.len(), 2, "giro {giro}");
+        }
+    }
+
+    /// Un extremo que está justo en una esquina es esa esquina. Encontrado por proptest en
+    /// `molecule_test`: salían dos vértices a una celda de distancia.
+    #[test]
+    fn a_crease_ending_at_a_corner_uses_that_corner() {
+        let t = [(0.0, 0.0), (-1.4022446700948894, 4.867029625727125), (0.0, -1.9251783848361224)];
+        let centro = (-0.19385635292289322, -0.027369423278702235);
+        let trazos =
+            t.map(|p| Segment { p1: centro, p2: p, assignment: SegmentAssignment::Mountain });
+        let cp = planarize_with_border(&t, &trazos).unwrap();
+        assert_eq!((cp.vertices.len(), cp.creases.len(), cp.faces.len()), (4, 6, 3));
     }
 }

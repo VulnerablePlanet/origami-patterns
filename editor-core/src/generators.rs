@@ -24,6 +24,7 @@ use nalgebra::Point2;
 
 use crate::document::EditorDocument;
 use crate::import::document_from_crease_pattern;
+use crate::round::{at_angle, exit_point, ring, PolarGrid, Radial};
 use data::grammar::{self, GrammarParams};
 use engine::box_pleating::accordion_strip;
 use engine::cp::{CreaseAssignment, CreasePattern};
@@ -599,6 +600,92 @@ pub fn waterbomb(cells: usize, cell: f64) -> Result<EditorDocument, GeneratorErr
     Ok(doc)
 }
 
+/// **Estrella radial** en papel redondo: `creases` pliegues iguales desde el centro (par, de 4 en
+/// adelante). Con ángulos iguales basta con que haya dos montes más que valles para que pliegue
+/// plano; los dos de más van juntos y el resto alterna.
+pub fn radial_star(creases: u32, diameter: f64) -> Result<EditorDocument, GeneratorError> {
+    if !(4..=64).contains(&creases) || !creases.is_multiple_of(2) {
+        return Err(GeneratorError::InvalidParams(format!(
+            "pliegues: un par en 4..=64; {creases}"
+        )));
+    }
+    let mut doc = round_sheet(diameter, creases)?;
+    let (center, outline) = (doc.paper_center(), doc.paper_outline());
+    let radial = Radial { center, copies: creases, mirror: false };
+    let radios = radial.strokes(&outline, center, at_angle(center, diameter / 2.0, 0.0));
+    for (k, &(a, b)) in radios.iter().enumerate() {
+        // Impares monte, pares valle, salvo el primero: n/2 + 1 montes y n/2 − 1 valles.
+        let kind = if k == 0 || k % 2 == 1 {
+            SegmentAssignment::Mountain
+        } else {
+            SegmentAssignment::Valley
+        };
+        add(&mut doc, &[(a, b)], kind)?;
+    }
+    Ok(doc)
+}
+
+/// **Giro (twist) redondo**: un polígono regular de `sides` lados en el centro que gira al
+/// plegarse, con un pliegue doble que sale de cada lado hasta el borde. `size` es el radio del
+/// polígono respecto al del papel, y `turn`, el ángulo en grados entre cada lado y su pliegue.
+///
+/// Todos los vértices cumplen Kawasaki y Maekawa sea cual sea el ángulo, pero por encima de
+/// `90° − 180°/sides` los pliegues se estorban y el giro no se aplana: por eso es el tope.
+pub fn round_twist(
+    sides: u32,
+    size: f64,
+    turn: f64,
+    diameter: f64,
+) -> Result<EditorDocument, GeneratorError> {
+    if !(3..=12).contains(&sides) {
+        return Err(GeneratorError::InvalidParams(format!("lados en 3..=12; {sides}")));
+    }
+    if !(0.05..=0.5).contains(&size) {
+        return Err(GeneratorError::InvalidParams(format!("tamaño en 0,05..=0,5; {size}")));
+    }
+    let tope = max_twist_turn(sides);
+    if !(10.0..=tope).contains(&turn) {
+        return Err(GeneratorError::InvalidParams(format!(
+            "con {sides} lados, el giro va de 10° a {tope:.0}°; {turn}°"
+        )));
+    }
+    let mut doc = round_sheet(diameter, sides)?;
+    let (center, outline) = (doc.paper_center(), doc.paper_outline());
+    let poligono = ring(center, at_angle(center, size * diameter / 2.0, 0.0), sides as usize);
+    add(&mut doc, &poligono, SegmentAssignment::Mountain)?;
+    for (a, b) in poligono {
+        // La dirección del lado, girada hacia fuera.
+        let lado = (b.1 - a.1).atan2(b.0 - a.0) - turn.to_radians();
+        for (p, kind) in [(a, SegmentAssignment::Valley), (b, SegmentAssignment::Mountain)] {
+            let lejos = (p.0 + lado.cos(), p.1 + lado.sin());
+            let borde = exit_point(&outline, p, lejos)
+                .ok_or_else(|| GeneratorError::Engine("un pliegue no llega al borde".into()))?;
+            add(&mut doc, &[(p, borde)], kind)?;
+        }
+    }
+    Ok(doc)
+}
+
+/// El mayor ángulo de [`round_twist`] que se aplana, en grados enteros.
+pub fn max_twist_turn(sides: u32) -> f64 {
+    (90.0 - 180.0 / f64::from(sides) - 1e-9).floor()
+}
+
+fn round_sheet(diameter: f64, sectors: u32) -> Result<EditorDocument, GeneratorError> {
+    let mut doc =
+        EditorDocument::with_round_paper(diameter).map_err(GeneratorError::InvalidParams)?;
+    doc.set_polar_grid(Some(PolarGrid { sectors, ..PolarGrid::default() }));
+    Ok(doc)
+}
+
+fn add(
+    doc: &mut EditorDocument,
+    strokes: &[((f64, f64), (f64, f64))],
+    kind: SegmentAssignment,
+) -> Result<(), GeneratorError> {
+    doc.add_creases(strokes, kind).map(|_| ()).map_err(|e| GeneratorError::Import(format!("{e:?}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -960,6 +1047,38 @@ mod tests {
                     assert!(((c / step).round() * step - c).abs() < 1e-6, "{}", template.label());
                 }
             }
+        }
+    }
+
+    /// Lo que decide el motor de capas: ¿se aplana sin que el papel se atraviese?
+    fn pliega(doc: &EditorDocument) -> bool {
+        use engine::flat_layers::job::{solve_flat_layers, FlatLayers, LayerParams};
+        let cp = doc.to_crease_pattern().expect("es un patrón");
+        engine::flat_fold::local_flat_foldability_check(&cp, 1e-6).is_ok()
+            && matches!(solve_flat_layers(&cp, &LayerParams::default()), Ok(FlatLayers::Solved(_)))
+    }
+
+    #[test]
+    fn la_estrella_radial_pliega() {
+        for n in [4, 6, 10, 16, 24] {
+            let doc = radial_star(n, 2.0).unwrap();
+            assert!(doc.round_paper().is_some());
+            assert_eq!(doc.len(), n as usize);
+            assert!(pliega(&doc), "{n} pliegues");
+        }
+        assert!(radial_star(7, 2.0).is_err());
+        assert!(radial_star(8, 0.0).is_err());
+    }
+
+    #[test]
+    fn el_giro_redondo_pliega_en_todo_su_rango() {
+        for sides in [3, 4, 5, 6, 8, 12] {
+            let tope = max_twist_turn(sides);
+            for turn in [10.0, (10.0 + tope) / 2.0, tope] {
+                let doc = round_twist(sides, 0.3, turn, 2.0).unwrap();
+                assert!(pliega(&doc), "{sides} lados, {turn}°");
+            }
+            assert!(round_twist(sides, 0.3, tope + 1.0, 2.0).is_err());
         }
     }
 }
