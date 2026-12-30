@@ -1124,6 +1124,15 @@ fn document_from_pattern_localizando(
                     .to_string(),
             );
         }
+        for note in &imported.notes {
+            if let editor_core::import::ImportNote::SheetsLeftOut { sheets, creases } = note {
+                avisos.push(format!(
+                    "el archivo trae {} hojas separadas: se ha abierto la mayor y se han dejado \
+                     fuera las demás ({creases} líneas)",
+                    sheets + 1
+                ));
+            }
+        }
 
         // Se avisa en cuanto FALTA UNA FAMILIA, no solo cuando cae la
         // rejilla entera: la spec emite `NoGridDetected` POR EJE, y un
@@ -2341,6 +2350,26 @@ mod tests {
             note.is_some_and(|n| n.contains("papel inferido") || n.contains("caja envolvente")),
             "sin lazo Border, el aviso de papel inferido MUST llegar a la UI"
         );
+    }
+
+    /// GARANTIZA: un `.cp` con dos hojas separadas abre la mayor y la ventana
+    /// dice que ha dejado la otra fuera (y no que el papel es inferido).
+    #[test]
+    fn un_archivo_con_dos_hojas_avisa_de_la_que_deja_fuera() {
+        let hoja = |x: f64, lado: f64| {
+            let (a, b, m) = (x, x + lado, x + 0.5 * lado);
+            format!(
+                "1 {a} 0 {m} 0\n1 {m} 0 {b} 0\n1 {b} 0 {b} {lado}\n1 {b} {lado} {m} {lado}\n\
+                 1 {m} {lado} {a} {lado}\n1 {a} {lado} {a} 0\n2 {m} 0 {m} {lado}\n"
+            )
+        };
+        let texto = hoja(-3.0, 2.0) + &hoja(0.0, 4.0);
+        let (doc, _prefs, note) = parse_incoming(&texto, IncomingKind::Pattern).unwrap();
+        assert_eq!(doc.paper_extent(), (4.0, 4.0));
+        assert_eq!(doc.len(), 1);
+        let n = note.expect("se avisa");
+        assert!(n.contains("2 hojas separadas") && n.contains("(1 líneas)"), "{n}");
+        assert!(!n.contains("papel inferido"), "{n}");
     }
 
     /// GARANTIZA (tarea 5.1, triangulación): con un lazo Border cerrado y
