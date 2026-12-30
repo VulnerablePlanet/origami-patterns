@@ -2,11 +2,13 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_tools::compute::{self, FigureRequest, GenerateRequest, SketchRequest};
 use agent_tools::edit::{apply_edits, EditOp};
+use agent_tools::figure::{self, FigureQuery};
 use agent_tools::fold::{self, FoldStep};
+use agent_tools::motion::LastMotion;
 use agent_tools::picture::{self, PictureRequest};
 use agent_tools::repair;
 use agent_tools::tree::{self, SkeletonRequest, TreeEditRequest};
@@ -23,6 +25,7 @@ use serde_json::{json, Value};
 use tokio::sync::{Mutex, Semaphore};
 
 use crate::bridge::{Bridge, BuildState, Commit, FoldState, Request, Session, Snapshot};
+use crate::states::States;
 
 /// Cómo usar las herramientas, para el modelo.
 pub const INSTRUCTIONS: &str = "\
@@ -58,6 +61,8 @@ identifies it (a pangolin's tail is longer than its trunk, a giraffe's neck, a r
 and toes are surface detail, never tips. Most animals need 5 to 8; each extra tip makes \
 everything smaller and the folding much slower, so go above 10 only if the figure really has them \
 (an insect).\n\
+Lengths: small whole numbers, the shortest part 1. Fractions like 0.4 or 1.6 need a finer grid, \
+so a smaller figure with many more layers.\n\
 Example, a pangolin: [{\"name\":\"head\",\"length\":2},{\"name\":\"front leg\",\"length\":2,\"pair\":true},\
 {\"name\":\"hips\",\"length\":3},{\"name\":\"hind leg\",\"from\":\"hips\",\"length\":2,\"pair\":true},\
 {\"name\":\"tail\",\"from\":\"hips\",\"length\":5}]\n\
@@ -67,7 +72,8 @@ and none is needed: fold_figure folds the FOLDED figure along any line, any laye
 as you want.\n\
   1. Plan it before design_from_tree: every pleat hides twice its depth, so lengthen the part, or \
 widen the body, by what the texture will eat.\n\
-  2. Look: view_picture with what=folded, from the front and from the back. Decide what the texture \
+  2. Look: read_figure gives the figure in numbers (tips, width and layers along it, what is on \
+top), and view_picture with what=folded, if you have it, shows it. From the front and from the back. Decide what the texture \
 must say about THIS animal: where it starts and ends, which way it overlaps, how its size changes \
 from neck to tail. Uneven spacing, depth and angle look alive; equal ones look like a machine.\n\
   3. Fold a few, look again, correct. A pleat is a fold and then folding back what moved \
@@ -77,11 +83,23 @@ sinks (direction \"any\") narrow, bend or blunt a tip.\n\
   4. If the paper would cross itself, the error says which fold and which layers. Think why, as a \
 folder would: something is trapped. Fold it earlier, choose other pieces or shape it another way.\n\
   5. Twists, squashes and other folds that no single line makes: draw their creases on the paper \
-with edit_document, assign_folds, and look at what=folded to see if it is what you wanted.\n\
-  Thick stacks cannot be folded with real paper: tell the user the most_layers you reach.\n\
+with edit_document, assign_folds, and read the figure to see if it is what you wanted.\n\
+  Thick stacks cannot be folded with real paper: tell the user the most_layers you reach. If a \
+result has a warning about thickness, tell them BEFORE folding any texture, and offer to simplify the \
+tree (whole-number lengths, fewer tips, shorter legs) or to texture only where there are few layers. If a fold does not \
+finish in time, do not insist with small variations.\n\
 - For an animal with a broad back (pangolin, turtle, beetle) set body_width; without it every part, \
 the trunk too, folds into a narrow strip. The head and the tail come out as wide as the body: say so, \
-and tell the user if made_longer lists a part.\n\
+and tell the user if made_longer lists a part. The width changes the thickness more than anything \
+else: other_widths in the result gives the layers and the size of the same figure with other widths \
+(null = narrow). If one is much thinner, above all before a texture, propose it to the user.\n\
+- Rows across a wide back (scales, plates, segments) can be planned before folding: each of the ridges in \
+design_from_tree, 4 at most, reserves paper for one, so the back gets few extra layers, while pleating the \
+finished figure crosses every layer. You decide which bones, where and how high: heights and gaps that \
+change along the body look alive. Lengthen the trunk by twice their heights. The sides keep their \
+length, so they stick out past the back by sides_past_back: tell the user. It is thicker again if they \
+are folded in. Cross the rows with lengthwise pleats (fold_figure) to break them into scales. For many \
+small rows, pleat the figure instead.\n\
 - To copy a figure from a picture: draw_tree puts the joints where they are in the picture and \
 the user corrects them over it. Let them review it before design_from_tree without parts.\n\
 - If assign_folds fails on a pattern that is drawn or imported, call suggest_fixes: it finds the \
@@ -91,13 +109,16 @@ the user what it proposes and accept_fixes what they want, then assign_folds aga
 of computing coordinates.\n\
 - Put separate things (texture, construction lines) in their own layer, with add_layer in \
 edit_document. The layers the user locked are theirs: never ask to work around them.\n\
+- To compare variants of a texture: fold_figure with dry_run=true gives the figure it would leave, \
+and history with action=restore goes back to any earlier revision in one call.\n\
 - Before a risky edit, try it with edit_document and dry_run=true: it shows the problems it would \
 cause without touching the pattern.\n\
 - To work on one part of the figure, flaps in get_document gives its region of the paper: pass it \
 as region to read only its lines. Flaps disappear once lines are moved, added or removed.\n\
 - If you have view_picture, look at the result after drawing or designing, zoomed into the part \
 that matters. The picture shows proportions and mistakes at a glance; take exact coordinates and \
-ids from get_document.\n\
+ids from get_document. what=motion shows how the paper moves and the volume it has half folded: \
+look at several moments and angles when the order of the folds or the shape in 3D matters.\n\
 - When the user says \"this\", look at session.selected in get_document.\n\
 - For tessellations use generate_pattern. For patterns you draw yourself: edit_document, then \
 assign_folds, then validate. simulate_3d folds any of them in the user's window, once the user agrees.\n\
@@ -107,6 +128,8 @@ assign_folds, then validate. simulate_3d folds any of them in the user's window,
 const HEAVY_JOBS: usize = 2;
 /// Reintentos de una edición SIN revisión exigida cuando el usuario toca el dibujo entre medias.
 const EDIT_ATTEMPTS: usize = 5;
+/// Desde que se pide un diseño, hasta cuándo se comparan otros anchos del cuerpo.
+const COMPARE_UNTIL: Duration = Duration::from_secs(8);
 const POLL: Duration = Duration::from_millis(200);
 /// La única que contesta con una imagen: a un modelo que no las ve no se le ofrece.
 pub(crate) const SHOWS: &str = "view_picture";
@@ -123,6 +146,8 @@ struct Shared {
     bridge: Bridge,
     /// Las ediciones de varios agentes van de una en una: leer, aplicar y escribir sin pisarse.
     edits: Mutex<()>,
+    states: std::sync::Mutex<States>,
+    motion: Arc<LastMotion>,
     heavy: Arc<Semaphore>,
     compute_timeout: Duration,
 }
@@ -204,7 +229,7 @@ pub(crate) struct FoldArgs {
     /// One after another, all or nothing. Coordinates stay put during the call; if view_moved is true
     /// in the result, look again before the next one.
     folds: Vec<FoldStep>,
-    /// true = change nothing: only tell whether it folds and what it would look like in numbers.
+    /// true = change nothing: tell whether it folds and, in figure, what read_figure would say after.
     #[serde(default)]
     dry_run: bool,
     /// Fail with a conflict unless the document still has this revision.
@@ -235,6 +260,9 @@ pub(crate) struct HistoryArgs {
     action: HistoryAction,
     /// Required: the history is shared with the user, so say which state you are undoing.
     expected_revision: String,
+    /// Only for restore: a revision that one of your changes returned, or that it started from.
+    #[serde(default)]
+    to_revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, JsonSchema)]
@@ -243,6 +271,8 @@ pub(crate) struct HistoryArgs {
 pub(crate) enum HistoryAction {
     Undo,
     Redo,
+    /// Go back to to_revision in one step.
+    Restore,
 }
 
 type Answer = Result<CallToolResult, CallToolResult>;
@@ -270,6 +300,8 @@ impl Tools {
             shared: Arc::new(Shared {
                 bridge,
                 edits: Mutex::new(()),
+                states: Default::default(),
+                motion: Arc::default(),
                 heavy: Arc::new(Semaphore::new(HEAVY_JOBS)),
                 compute_timeout,
             }),
@@ -296,17 +328,18 @@ impl Tools {
     }
 
     #[tool(
-        description = "Look at a picture of the crease pattern, of the tree with what=tree, or of the figure folded flat with what=folded, which also proves that the whole figure folds.  Zoom with region, highlight lines, number the flaps or circle the points that do not fold flat. The text next to the picture says what each number and color is, and in area which part of the paper it covers, to turn pixels into coordinates.",
+        description = "Look at a picture of the crease pattern, of the tree with what=tree, of the figure folded flat with what=folded, which also proves that the whole figure folds, or of the paper in 3D with what=motion, at any moment of the folding (fold) and from any angle (turn, tilt), with how much it stretches and crosses itself. None of them opens anything in the user's window. Zoom with region, highlight lines, number the flaps or circle the points that do not fold flat. The text next to the picture says what each number and color is, and in area which part of the paper it covers, to turn pixels into coordinates.",
         annotations(title = "Look at the pattern", read_only_hint = true, open_world_hint = false)
     )]
     pub(crate) async fn view_picture(&self, Parameters(ask): Parameters<PictureRequest>) -> Answer {
         let work = async {
             let now = self.read().await?;
             let current = revision(&now.document);
+            let last = self.shared.motion.clone();
             let made = self
                 .heavy(move |cancelled| {
                     let going = || !cancelled.load(Ordering::Relaxed);
-                    picture::picture(&now.document, &ask, going)
+                    picture::picture_again(&now.document, &ask, &last, going)
                 })
                 .await?;
             let mut out = value(made.notes);
@@ -323,7 +356,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "Draw, change, move, copy, repeat, split or delete lines, or construct a fold from what it does (bring this point onto that line). Also moves lines to meet geometric rules (constrain), organizes layers, sets the grid and guides, and cuts the paper. Applies the whole batch or nothing, as one undo step. Returns the ids of new lines in order. With dry_run=true nothing changes and you get the problems the edit would cause (new_problems) and how many it would fix.",
+        description = "Draw, change, move, copy, repeat, split or delete lines, or construct a fold from what it does (bring this point onto that line). Also moves lines to meet geometric rules (constrain), organizes layers, sets the grid and guides, and cuts the paper. Applies the whole batch or nothing, as one undo step. Returns the ids of new lines in order, and no_longer_folds if the pattern folded flat before and the edit broke that. With dry_run=true nothing changes and you get the problems the edit would cause (new_problems) and how many it would fix.",
         annotations(title = "Edit pattern", destructive_hint = false, open_world_hint = false)
     )]
     pub(crate) async fn edit_document(&self, Parameters(args): Parameters<EditArgs>) -> Answer {
@@ -365,7 +398,15 @@ impl Tools {
         answer(async {
             let (saved, summary) = self
                 .replace(args.expected_revision, move |doc, cancelled| {
-                    compute::design_from_tree(&doc, &figure, || !cancelled.load(Ordering::Relaxed))
+                    let start = Instant::now();
+                    let going = || !cancelled.load(Ordering::Relaxed);
+                    let (made, mut summary) = compute::design_from_tree(&doc, &figure, going)?;
+                    // Un diseño que ya ha tardado no se alarga más.
+                    summary.other_widths =
+                        compute::compare_widths(&made, summary.grid, &figure, || {
+                            going() && start.elapsed() < COMPARE_UNTIL
+                        });
+                    Ok((made, summary))
                 })
                 .await?;
             let mut out = changed(&saved);
@@ -442,11 +483,34 @@ impl Tools {
     }
 
     #[tool(
-        description = "Fold the already folded figure along any line, as with the paper in your hands, and get the creases that leaves on the pattern: pleats, scales, segments, reverse folds, sinks, narrowing, bending. Coordinates are those of view_picture with what=folded. What moves are whole pieces: all the paper beyond the line that hangs together; steps says how many there were and where they ended up. The whole figure is checked: if the paper would cross itself nothing changes, and the error says at which fold and which layers clash. One undo step.",
+        description = "Read the figure folded flat, in numbers: where each tip ended up, its width and layers of paper at several slices, and the sheets on top seen from one side, each with a point on the figure and the same point on the paper. A sheet is one layer: its layers_in_stack counts all the paper there, from front to back, and folding at that point may move all of it. fold_figure uses these coordinates. Use it to plan texture or shaping and to check the result.",
+        annotations(
+            title = "Read the folded figure",
+            read_only_hint = true,
+            open_world_hint = false
+        )
+    )]
+    pub(crate) async fn read_figure(&self, Parameters(ask): Parameters<FigureQuery>) -> Answer {
+        answer(async {
+            let now = self.read().await?;
+            let current = revision(&now.document);
+            let read = move |cancelled: &AtomicBool| {
+                figure::read_figure(&now.document, &ask, || !cancelled.load(Ordering::Relaxed))
+            };
+            let mut out = value(self.heavy(read).await.map_err(too_thick)?);
+            out["revision"] = json!(current);
+            Ok(out)
+        })
+        .await
+    }
+
+    #[tool(
+        description = "Fold the already folded figure along any line, as with the paper in your hands, and get the creases that leaves on the pattern: pleats, scales, segments, reverse folds, sinks, narrowing, bending. Coordinates are those of read_figure. What moves are whole pieces: all the paper beyond the line that hangs together; steps says how many there were and where they ended up. The whole figure is checked: if the paper would cross itself nothing changes, and the error says at which fold and which layers clash. One undo step.",
         annotations(title = "Fold the figure", destructive_hint = false, open_world_hint = false)
     )]
     pub(crate) async fn fold_figure(&self, Parameters(args): Parameters<FoldArgs>) -> Answer {
         let FoldArgs { folds, dry_run, expected_revision } = args;
+        let tried = folds.clone();
         let work = move |doc: EditorDocument, cancelled: &AtomicBool| {
             fold::fold_figure(&doc, &folds, || !cancelled.load(Ordering::Relaxed))
         };
@@ -454,11 +518,15 @@ impl Tools {
             if dry_run {
                 let now = self.expect(expected_revision.as_deref()).await?;
                 let current = revision(&now.document);
-                let (_, summary) = self.heavy(move |c| work(now.document, c)).await?;
-                let folded = value(summary);
-                return Ok(json!({ "applied": false, "revision": current, "folded": folded }));
+                let trial = move |cancelled: &AtomicBool| {
+                    fold::try_fold(&now.document, &tried, || !cancelled.load(Ordering::Relaxed))
+                };
+                let (summary, figure) = self.heavy(trial).await.map_err(too_thick)?;
+                return Ok(json!({ "applied": false, "revision": current,
+                    "folded": value(summary), "figure": value(figure) }));
             }
-            let (saved, summary) = self.replace(expected_revision, work).await?;
+            let (saved, summary) =
+                self.replace(expected_revision, work).await.map_err(too_thick)?;
             let mut out = changed(&saved);
             out["folded"] = value(summary);
             Ok(out)
@@ -520,17 +588,27 @@ impl Tools {
     }
 
     #[tool(
-        description = "Undo or redo one step of the editor history (shared with the user).",
+        description = "Undo or redo one step of the editor history (shared with the user), or restore the pattern as it was at an earlier revision, however many steps back: try a variant, go back, try another, and restore the best. Restoring is a new step, so it can be undone too. It is refused if the user has changed the drawing since then.",
         annotations(title = "Undo / redo", destructive_hint = false, open_world_hint = false)
     )]
     pub(crate) async fn history(&self, Parameters(args): Parameters<HistoryArgs>) -> Answer {
         answer(async {
-            let base = Box::new(self.expect(Some(&args.expected_revision)).await?.document);
+            let now = self.expect(Some(&args.expected_revision)).await?.document;
+            let base = Box::new(now.clone());
             let request = match args.action {
                 HistoryAction::Undo => Request::Undo { base },
                 HistoryAction::Redo => Request::Redo { base },
+                HistoryAction::Restore => {
+                    let wanted = args.to_revision.as_deref().ok_or_else(|| {
+                        ToolError::invalid("restore necesita to_revision: a qué revisión volver")
+                    })?;
+                    let old = self.states().back_to(wanted, &now)?;
+                    return Ok(changed(&self.commit(now, old).await?));
+                }
             };
-            Ok(changed(&self.shared.bridge.ask(request).await?))
+            let saved = self.shared.bridge.ask(request).await?;
+            self.states().changed(&now, &saved.document);
+            Ok(changed(&saved))
         })
         .await
     }
@@ -587,7 +665,15 @@ impl Tools {
         base: EditorDocument,
         next: EditorDocument,
     ) -> Result<Snapshot, ToolError> {
-        self.shared.bridge.ask(Request::Commit(Box::new(Commit { base, next }))).await
+        let from = base.clone();
+        let saved =
+            self.shared.bridge.ask(Request::Commit(Box::new(Commit { base, next }))).await?;
+        self.states().changed(&from, &saved.document);
+        Ok(saved)
+    }
+
+    fn states(&self) -> std::sync::MutexGuard<'_, States> {
+        self.shared.states.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// El cambio sobre una copia, y qué fallos trae. No pide turno para escribir: no escribe.
@@ -620,10 +706,16 @@ impl Tools {
                 tokio::task::spawn_blocking(move || apply_edits(&from, &operations))
                     .await
                     .map_err(panicked)??;
+            let copies = (base.clone(), next.clone());
             match self.commit(base, next).await {
                 Ok(saved) => {
                     let mut out = changed(&saved);
                     out["created"] = json!(created);
+                    let broke = move || compute::breaks_fold(&copies.0, &copies.1);
+                    let broke = tokio::task::spawn_blocking(broke).await.map_err(panicked)?;
+                    if let Some(broke) = broke {
+                        out["no_longer_folds"] = value(broke);
+                    }
                     return Ok(out);
                 }
                 Err(e)
@@ -691,6 +783,23 @@ struct CancelOnDrop(Arc<AtomicBool>);
 impl Drop for CancelOnDrop {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Un plazo vencido con la figura plegada casi siempre es por el grosor: repetirlo igual es tirar tiempo
+/// y dinero.
+fn too_thick(e: ToolError) -> ToolError {
+    match e.code {
+        ErrorCode::Timeout => ToolError {
+            retryable: false,
+            ..ToolError::new(
+                ErrorCode::Timeout,
+                "no dio tiempo a comprobar las capas: hay demasiado papel junto. No significa que no \
+                 quepa, y no se cambió nada. No lo repitas igual: prueba con menos dobleces y donde haya \
+                 menos capas, o explícaselo al usuario",
+            )
+        },
+        _ => e,
     }
 }
 

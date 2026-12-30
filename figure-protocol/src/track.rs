@@ -92,6 +92,15 @@ pub fn track_messages(job: u64, track: &FoldTrack) -> Vec<WorkerMsg> {
     out
 }
 
+/// Los mensajes de una pista PROVISIONAL completa: los de [`track_messages`], cerrados con
+/// `TrackPreview` en vez de `TrackDone`.
+pub fn preview_messages(job: u64, track: &FoldTrack) -> Vec<WorkerMsg> {
+    let mut out = track_messages(job, track);
+    out.pop();
+    out.push(WorkerMsg::TrackPreview { job, metrics: Box::new(track.metrics.clone()) });
+    out
+}
+
 /// Reconstruye una [`FoldTrack`] a partir de sus mensajes.
 #[derive(Debug, Default)]
 pub struct TrackAssembler {
@@ -106,7 +115,8 @@ impl TrackAssembler {
         TrackAssembler::default()
     }
 
-    /// Acepta un mensaje de pista. Devuelve la pista cuando llega `TrackDone`. Un mensaje de
+    /// Acepta un mensaje de pista. Devuelve la pista cuando llega `TrackDone` (o la provisional con
+    /// `TrackPreview`; despues admite otra del mismo trabajo). Un mensaje de
     /// otro `job`, fuera de orden o ajeno a la pista se ignora (`None`); un trozo que no
     /// continua al anterior descarta lo acumulado.
     pub fn push(&mut self, msg: &WorkerMsg) -> Option<FoldTrack> {
@@ -156,6 +166,11 @@ impl TrackAssembler {
                 }
                 None
             }
+            WorkerMsg::TrackPreview { job, metrics } => self.push(&WorkerMsg::TrackDone {
+                job: *job,
+                status: TrackStatus::Complete,
+                metrics: metrics.clone(),
+            }),
             WorkerMsg::TrackDone { job, status, metrics } => {
                 if self.job != Some(*job) {
                     return None;

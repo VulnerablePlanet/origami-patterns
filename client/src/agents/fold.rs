@@ -23,6 +23,7 @@ pub(super) fn report(figure: &FinalFigureRes, doc: &EditorDocument) -> Option<Fo
     }
     let mut out = FoldReport { state: FoldState::Complete, ..Default::default() };
     if let TrackState::Complete { hash: of, track, .. }
+    | TrackState::Refining { hash: of, track, .. }
     | TrackState::Partial { hash: of, track, .. } = &figure.track
     {
         out.motion = (*of == hash).then(|| motion(track));
@@ -47,6 +48,15 @@ pub(super) fn report(figure: &FinalFigureRes, doc: &EditorDocument) -> Option<Fo
             explain(&mut out, summary, items);
         }
         Some(Notice::ApproxStages { summary, items }) => explain(&mut out, summary, items),
+        // La barra ya llega a la figura: el agente no espera a que la física afine el camino.
+        Some(Notice::Refining { .. }) => {
+            out.message = Some(
+                "El plegado ya llega a la figura final. Se está afinando el movimiento, que por \
+                 ahora estira el papel por el camino."
+                    .to_string(),
+            );
+        }
+        Some(Notice::ApproxMotion { summary, .. }) => explain(&mut out, summary, &[]),
     }
     Some(out)
 }

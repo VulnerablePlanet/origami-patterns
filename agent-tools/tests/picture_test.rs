@@ -16,7 +16,7 @@ struct Shot {
 impl Shot {
     /// Los colores alrededor de un punto del papel.
     fn near(&self, x: f64, y: f64) -> Vec<[u8; 3]> {
-        let (a, w, h) = (self.notes.area, self.notes.width, self.notes.height);
+        let (a, w, h) = (self.notes.area.unwrap(), self.notes.width, self.notes.height);
         let px = (x - a.min.x) / (a.max.x - a.min.x) * f64::from(w);
         let py = (a.max.y - y) / (a.max.y - a.min.y) * f64::from(h);
         let around = |v: f64| (v as i64 - 3)..=(v as i64 + 3);
@@ -87,7 +87,7 @@ fn se_amplia_una_zona_y_se_resaltan_lineas() {
     let (doc, ids) = drawn(2.0, 2.0);
     let zone = json!({"min": {"x": 1.2, "y": 0.4}, "max": {"x": 1.4, "y": 0.6}});
     let shot = look(&doc, json!({ "region": zone, "highlight": [ids[1]] })).unwrap();
-    let area = shot.notes.area;
+    let area = shot.notes.area.unwrap();
     assert!(area.min.x < 1.2 && area.max.x > 1.4 && area.max.x - area.min.x < 0.3, "{area:?}");
     assert!(shot.has(1.3, 0.5, blue));
     let wide = look(&doc, json!({ "highlight": [ids[1]] })).unwrap();

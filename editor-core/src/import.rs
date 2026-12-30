@@ -12,10 +12,12 @@
 //!   resultado es un cuadrado alineado a ejes, el documento usa el papel
 //!   cuadrado clásico de 4.1; si no, papel POLIGONAL
 //!   ([`Paper::Polygon`](crate::document::Paper)) — los CPs de la gramática
-//!   Miura tienen contorno en zigzag y sin esto no serían editables. Varios
-//!   lazos (agujeros, kirigami) → error tipado
+//!   Miura tienen contorno en zigzag y sin esto no serían editables. Un lazo
+//!   DENTRO de otro (agujeros, kirigami) → error tipado
 //!   [`ImportError::UnsupportedPaperShape`]: el documento aún no los modela
-//!   y se dice, no se disimula.
+//!   y se dice, no se disimula. Varios lazos SEPARADOS son varias hojas en el
+//!   mismo archivo: con un fichero ajeno se abre la mayor y se avisa
+//!   ([`ImportNote::SheetsLeftOut`]).
 //! - **Mountain/Valley → elementos crease.** La geometría se conserva CRUDA
 //!   (el documento no cuantiza — decisión nº1 de `document`).
 //! - **`target_fold_angle` se DESCARTA.** Al reconstruir, `planarize*`
@@ -31,9 +33,10 @@
 //!   no convexas, la reconstrucción lo dirá en la puerta de validación — el
 //!   importador no inventa geometría.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::document::{EditorDocument, FoldState, StrokeInfo};
+use crate::paper_cut::{area, point_in_polygon};
 use engine::assignment::role::CreaseRole;
 use engine::cp::{CreaseAssignment, CreasePattern};
 
@@ -93,6 +96,10 @@ pub enum PaperFallback {
     /// puede ser menor que el papel real si el patrón no llega a sus cuatro
     /// bordes — por eso siempre se acompaña de
     /// [`ImportNote::PaperInferred`], nunca en silencio.
+    ///
+    /// Si lo que hay son varias hojas separadas, cada una con su lazo cerrado,
+    /// no hay nada que inferir: el papel es la mayor
+    /// ([`ImportNote::SheetsLeftOut`]).
     BoundingBox,
 }
 
@@ -135,6 +142,11 @@ pub enum ImportNote {
     /// el papel real si el patrón no llega a los cuatro bordes — la UI
     /// decide cómo mostrarlo, el importador solo garantiza que no calla.
     PaperInferred { from_bbox: bool },
+    /// El archivo traía varias hojas separadas (un `.cp` de la comunidad con el
+    /// patrón y, al lado, la copia de una esquina). El documento tiene UN
+    /// papel: es la hoja mayor, y las otras `sheets` se quedan fuera con sus
+    /// `creases` trazos.
+    SheetsLeftOut { sheets: usize, creases: usize },
     /// El fichero de origen declaraba una unidad física (p. ej. FOLD
     /// `frame_unit: "mm"`). El documento no tiene campo de tamaño físico y
     /// no se reescala la geometría — se REPORTA la unidad declarada, nunca
@@ -176,15 +188,20 @@ pub fn document_from_crease_pattern_with(
     }
 
     let mut notes = Vec::new();
-    let outline = match border_loop(cp) {
-        Ok(outline) => outline,
-        Err(err) => match options.paper_fallback {
-            PaperFallback::Strict => return Err(err),
-            PaperFallback::BoundingBox => {
-                notes.push(ImportNote::PaperInferred { from_bbox: true });
-                bounding_box_outline(cp)?
-            }
-        },
+    let mut left_out: Vec<Loop> = Vec::new();
+    let outline = match (border_loops(cp), options.paper_fallback) {
+        (Ok(mut loops), _) if loops.len() == 1 => loops.remove(0),
+        (Ok(loops), PaperFallback::BoundingBox) if are_separate(&loops) => {
+            let (paper, others) = largest_sheet(loops);
+            left_out = others;
+            paper
+        }
+        (_, PaperFallback::BoundingBox) => {
+            notes.push(ImportNote::PaperInferred { from_bbox: true });
+            bounding_box_outline(cp)?
+        }
+        (Ok(loops), PaperFallback::Strict) => return Err(several_loops(&loops)),
+        (Err(err), PaperFallback::Strict) => return Err(err),
     };
     let scale = outline_scale(&outline);
     let simplified = simplify_collinear(&outline, RELATIVE_TOLERANCE * scale);
@@ -208,9 +225,16 @@ pub fn document_from_crease_pattern_with(
         std::collections::HashSet::new();
     let qcut = |p: (f64, f64)| ((p.0 / 1e-9).round() as i64, (p.1 / 1e-9).round() as i64);
 
+    let mut creases_left_out = 0usize;
     for (i, c) in cp.creases.iter().enumerate() {
         let a = cp.vertices[c.v0].position;
         let b = cp.vertices[c.v1].position;
+        if c.assignment != CreaseAssignment::Border
+            && left_out.iter().any(|s| point_in_polygon(s, (0.5 * (a.x + b.x), 0.5 * (a.y + b.y))))
+        {
+            creases_left_out += 1;
+            continue;
+        }
         let p1 = (a.x - min_x, a.y - min_y);
         let p2 = (b.x - min_x, b.y - min_y);
         let result = match c.assignment {
@@ -240,7 +264,31 @@ pub fn document_from_crease_pattern_with(
             doc.set_imported_info(id, stroke_info_for(roles[i]));
         }
     }
+    if !left_out.is_empty() {
+        notes.push(ImportNote::SheetsLeftOut { sheets: left_out.len(), creases: creases_left_out });
+    }
     Ok(ImportOutcome { document: doc, notes })
+}
+
+/// Un lazo cerrado de borde: las esquinas en orden, sin repetir la primera.
+type Loop = Vec<(f64, f64)>;
+
+/// ¿Son hojas aparte? Sí si sus cajas no se pisan. Un lazo dentro de otro es un
+/// agujero, que el documento no modela.
+fn are_separate(loops: &[Loop]) -> bool {
+    let boxes: Vec<_> = loops.iter().map(|l| extent(l)).collect();
+    boxes.iter().enumerate().all(|(i, (a_min, a_max))| {
+        boxes[i + 1..].iter().all(|(b_min, b_max)| {
+            a_max.0 <= b_min.0 || b_max.0 <= a_min.0 || a_max.1 <= b_min.1 || b_max.1 <= a_min.1
+        })
+    })
+}
+
+/// La hoja de más área y las demás. A igual área, la primera.
+fn largest_sheet(mut loops: Vec<Loop>) -> (Loop, Vec<Loop>) {
+    let areas: Vec<f64> = loops.iter().map(|l| area(l)).collect();
+    let best = (0..loops.len()).fold(0, |b, i| if areas[i] > areas[b] { i } else { b });
+    (loops.remove(best), loops)
 }
 
 /// Caja envolvente alineada a ejes de TODOS los segmentos del patrón (no
@@ -273,14 +321,15 @@ fn bounding_box_outline(cp: &CreasePattern) -> Result<Vec<(f64, f64)>, ImportErr
     Ok(vec![(min_x, min_y), (max_x, min_y), (max_x, max_y), (min_x, max_y)])
 }
 
-/// Reconstruye el lazo de borde como polígono ordenado recorriendo las
+/// Reconstruye los lazos de borde como polígonos ordenados recorriendo las
 /// creases `Border`. El recorrido es por POSICIONES cuantizadas, no por ids
 /// de vértice: la cirugía de cortes (6.2) duplica el vértice de la boca de
 /// una ranura sobre el borde — dos copias coincidentes con UNA arista Border
 /// cada una — y para la FORMA del papel esas copias son el mismo punto (la
-/// ranura es un elemento del documento, no un cambio de contorno). Exige UN
-/// único lazo cerrado: cada posición con exactamente dos aristas Border.
-fn border_loop(cp: &CreasePattern) -> Result<Vec<(f64, f64)>, ImportError> {
+/// ranura es un elemento del documento, no un cambio de contorno). Exige lazos
+/// cerrados: cada posición con exactamente dos aristas Border. Nunca devuelve
+/// una lista vacía; el orden no depende del de las creases.
+fn border_loops(cp: &CreasePattern) -> Result<Vec<Loop>, ImportError> {
     // Cuantización de posiciones al orden de la tolerancia relativa.
     let scale = cp
         .vertices
@@ -293,7 +342,7 @@ fn border_loop(cp: &CreasePattern) -> Result<Vec<(f64, f64)>, ImportError> {
         ((p.x / quantum).round() as i64, (p.y / quantum).round() as i64)
     };
 
-    let mut adjacency: HashMap<(i64, i64), Vec<(i64, i64)>> = HashMap::new();
+    let mut adjacency: BTreeMap<(i64, i64), Vec<(i64, i64)>> = BTreeMap::new();
     let mut representative: HashMap<(i64, i64), (f64, f64)> = HashMap::new();
     let mut border_edges = 0usize;
     for c in &cp.creases {
@@ -323,29 +372,48 @@ fn border_loop(cp: &CreasePattern) -> Result<Vec<(f64, f64)>, ImportError> {
             )));
         }
     }
-    // Recorrido determinista: arranca en la posición menor, hacia su vecina
-    // menor.
-    let start = *adjacency.keys().min().expect("hay aristas Border");
-    let mut ordered = vec![start];
-    let mut prev = start;
-    let mut current = *adjacency[&start].iter().min().expect("grado 2");
-    while current != start {
-        ordered.push(current);
-        let next = *adjacency[&current]
-            .iter()
-            .find(|&&n| n != prev)
-            .expect("grado 2: siempre hay un vecino distinto del anterior");
-        prev = current;
-        current = next;
+    // Recorrido determinista: cada lazo arranca en su posición menor, hacia su
+    // vecina menor.
+    let mut loops = Vec::new();
+    while let Some(start) = adjacency.keys().next().copied() {
+        let mut ordered = vec![representative[&start]];
+        let mut prev = start;
+        let mut current = *adjacency[&start].iter().min().expect("grado 2");
+        while current != start {
+            ordered.push(representative[&current]);
+            let neighbors = adjacency.remove(&current).expect("cada posición se visita una vez");
+            // sin otro vecino es una línea repetida: vuelve por donde vino
+            let next = neighbors.into_iter().find(|&n| n != prev).unwrap_or(prev);
+            prev = current;
+            current = next;
+        }
+        adjacency.remove(&start);
+        if ordered.len() < 3 {
+            return Err(ImportError::UnsupportedPaperShape(format!(
+                "la línea de borde en ({}, {}) está repetida o no tiene longitud: no encierra papel",
+                ordered[0].0, ordered[0].1
+            )));
+        }
+        loops.push(ordered);
     }
-    if ordered.len() != adjacency.len() {
-        return Err(ImportError::UnsupportedPaperShape(format!(
-            "las creases Border forman más de un lazo ({} posiciones de borde, {} en el lazo recorrido): agujeros aún no se importan",
-            adjacency.len(),
-            ordered.len()
-        )));
-    }
-    Ok(ordered.into_iter().map(|k| representative[&k]).collect())
+    Ok(loops)
+}
+
+/// El error de un CP con más de un lazo cuando se exige uno.
+fn several_loops(loops: &[Loop]) -> ImportError {
+    ImportError::UnsupportedPaperShape(format!(
+        "las creases Border forman más de un lazo ({} posiciones de borde, {} en el primero): solo se importa un papel, sin agujeros",
+        loops.iter().map(Vec::len).sum::<usize>(),
+        loops[0].len()
+    ))
+}
+
+/// Las esquinas (mínima, máxima) de la caja que envuelve unos puntos.
+fn extent(points: &[(f64, f64)]) -> ((f64, f64), (f64, f64)) {
+    points.iter().fold(
+        ((f64::INFINITY, f64::INFINITY), (f64::NEG_INFINITY, f64::NEG_INFINITY)),
+        |(lo, hi), p| ((lo.0.min(p.0), lo.1.min(p.1)), (hi.0.max(p.0), hi.1.max(p.1))),
+    )
 }
 
 fn outline_scale(outline: &[(f64, f64)]) -> f64 {
@@ -745,6 +813,113 @@ mod tests {
             outcome.notes.contains(&ImportNote::PaperInferred { from_bbox: true }),
             "el papel inferido SIEMPRE se avisa, nunca en silencio"
         );
+    }
+
+    /// Un CP de cuadrados `(x, y, lado)` sueltos, cada uno con su contorno
+    /// subdividido por un pliegue vertical que lo cruza por la mitad.
+    fn hojas(cuadrados: &[(f64, f64, f64)]) -> CreasePattern {
+        let mut out = CreasePattern { vertices: vec![], creases: vec![], faces: vec![] };
+        for &(x, y, lado) in cuadrados {
+            let medio = Segment::mountain((0.5 * lado, 0.0), (0.5 * lado, lado));
+            let hoja = planarize(lado, &[medio]).unwrap();
+            let base = out.vertices.len();
+            out.vertices.extend(hoja.vertices.into_iter().map(|mut v| {
+                v.position += nalgebra::Vector2::new(x, y);
+                v
+            }));
+            out.creases.extend(hoja.creases.into_iter().map(|mut c| {
+                (c.v0, c.v1) = (c.v0 + base, c.v1 + base);
+                c
+            }));
+        }
+        out
+    }
+
+    fn abrir(cp: &CreasePattern) -> ImportOutcome {
+        let options = ImportOptions {
+            grid_divisions: 8,
+            paper_fallback: PaperFallback::BoundingBox,
+            roles: None,
+        };
+        document_from_crease_pattern_with(cp, &options).expect("abre")
+    }
+
+    /// GARANTIZA (Ryujin 3.5X de la comunidad): con dos hojas SEPARADAS en el
+    /// archivo, el papel es la mayor, los trazos de la otra se quedan fuera y
+    /// se dice. Antes el papel era la caja de las dos, sin contornos, y los
+    /// pliegues que morían en ellos impedían plegar. Da igual cuál va primero.
+    #[test]
+    fn varias_hojas_separadas_abren_la_mayor_y_avisan() {
+        let (grande, chica) = ((0.0, 0.0, 4.0), (-3.0, 1.0, 1.5));
+        for orden in [[grande, chica], [chica, grande]] {
+            let out = abrir(&hojas(&orden));
+            assert_eq!(*out.document.paper(), Paper::Square { size: 4.0 });
+            assert_eq!(out.notes, [ImportNote::SheetsLeftOut { sheets: 1, creases: 1 }]);
+            assert_eq!(out.document.len(), 1, "solo el pliegue de la hoja grande");
+            let cp = out.document.to_crease_pattern().expect("pliega: nada muere en el aire");
+            assert_eq!(cp.faces.len(), 2);
+        }
+    }
+
+    /// GARANTIZA: los roles siguen en paralelo a `cp.creases` aunque se salten
+    /// los trazos de la hoja que se deja fuera.
+    #[test]
+    fn los_roles_no_se_descolocan_al_dejar_una_hoja_fuera() {
+        let cp = hojas(&[(-3.0, 1.0, 1.5), (0.0, 0.0, 4.0)]);
+        let mut de_la_grande = false;
+        let roles: Vec<CreaseRole> = cp
+            .creases
+            .iter()
+            .map(|c| {
+                de_la_grande = cp.vertices[c.v0].position.x >= 0.0;
+                if de_la_grande {
+                    CreaseRole::Ridge
+                } else {
+                    CreaseRole::Hinge
+                }
+            })
+            .collect();
+        let options = ImportOptions {
+            grid_divisions: 8,
+            paper_fallback: PaperFallback::BoundingBox,
+            roles: Some(&roles),
+        };
+        let out = document_from_crease_pattern_with(&cp, &options).unwrap();
+        assert_eq!(out.document.elements()[0].info.role, CreaseRole::Ridge);
+    }
+
+    /// GARANTIZA: un lazo DENTRO de otro es un agujero, no otra hoja: sigue la
+    /// caja envolvente con su aviso. Y en modo estricto, dos lazos son error.
+    #[test]
+    fn un_agujero_no_es_otra_hoja_y_en_estricto_no_se_elige() {
+        let agujero = hojas(&[(0.0, 0.0, 4.0), (0.5, 0.5, 1.0)]);
+        assert_eq!(abrir(&agujero).notes, [ImportNote::PaperInferred { from_bbox: true }]);
+        for cp in [agujero, hojas(&[(0.0, 0.0, 4.0), (5.0, 0.0, 1.0)])] {
+            assert!(matches!(
+                document_from_crease_pattern(&cp, 8),
+                Err(ImportError::UnsupportedPaperShape(_))
+            ));
+        }
+    }
+
+    /// GARANTIZA: una línea de borde repetida o de longitud cero, suelta en el
+    /// archivo, no es una hoja ni tumba el programa.
+    #[test]
+    fn un_borde_repetido_o_sin_longitud_no_es_una_hoja() {
+        for (dx, veces) in [(1.0, 2), (0.0, 1)] {
+            let mut cp = hojas(&[(0.0, 0.0, 4.0)]);
+            let base = cp.vertices.len();
+            for x in [6.0, 6.0 + dx] {
+                let mut v = cp.vertices[0].clone();
+                v.position = nalgebra::Point2::new(x, 1.0);
+                cp.vertices.push(v);
+            }
+            let borde = cp.creases.iter().find(|c| c.assignment == CreaseAssignment::Border);
+            let mut suelta = borde.unwrap().clone();
+            (suelta.v0, suelta.v1) = (base, base + 1);
+            cp.creases.extend(std::iter::repeat_n(suelta, veces));
+            assert_eq!(abrir(&cp).notes, [ImportNote::PaperInferred { from_bbox: true }]);
+        }
     }
 
     /// GARANTIZA: CP vacío y coordenadas no finitas son errores tipados (el

@@ -218,6 +218,13 @@ impl TreeSketch {
                 };
             }
         }
+        self.renumber_ridges(|n| {
+            Some(match n {
+                n if n == i => BODY,
+                BODY => i,
+                n => n,
+            })
+        });
         Ok(())
     }
 
@@ -349,6 +356,7 @@ impl TreeSketch {
         let new = self.add_node(p);
         self.edges[bone].b = new;
         self.edges.push(SketchEdge { a: new, b: e.b });
+        self.split_ridges([e.a, e.b], new, t);
         Ok(new)
     }
 

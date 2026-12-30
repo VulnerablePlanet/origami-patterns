@@ -478,7 +478,7 @@ pub fn clip_segment_pieces(outline: &[Point], a: Point, b: Point) -> Vec<(Point,
 }
 
 /// ¿Está el punto dentro del polígono? Cruce de rayos, válido para cóncavos.
-fn point_in_polygon(outline: &[Point], p: Point) -> bool {
+pub(crate) fn point_in_polygon(outline: &[Point], p: Point) -> bool {
     let mut dentro = false;
     let n = outline.len();
     for i in 0..n {

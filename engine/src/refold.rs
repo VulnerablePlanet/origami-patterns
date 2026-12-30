@@ -28,7 +28,7 @@ use crate::cp::{CreaseAssignment, CreasePattern, FaceId};
 use crate::flat_diagnosis::{convexify_with_parents, flat_frame, HOLONOMY_REL_TOLERANCE};
 use crate::flat_layers::job::{FlatLayerJob, LayerParams};
 use crate::flat_layers::solver::marks_of_cp;
-use crate::flat_layers::FlatInput;
+use crate::flat_layers::{build_overlay, FlatInput};
 
 pub type P = [f64; 2];
 
@@ -314,13 +314,21 @@ impl Folded {
     /// papel, trae el papel hacia quien mira, y [`FlatLayerJob`] pone entonces debajo la cara doblada:
     /// sus pilas van de DELANTE a atrás, la primera es la que se ve.
     pub fn layers(&self, params: LayerParams) -> FlatLayerJob {
-        let input = FlatInput {
+        let flipped = self.maps.iter().map(Map::flips).collect();
+        FlatLayerJob::from_input(self.input(), marks_of_cp(&self.cp), flipped, params)
+    }
+
+    /// Capas de papel donde más hay. No necesita saber en qué orden van.
+    pub fn thickness(&self) -> Option<usize> {
+        build_overlay(&self.input()).ok()?.cells_faces.iter().map(Vec::len).max()
+    }
+
+    fn input(&self) -> FlatInput {
+        FlatInput {
             positions: self.at.clone(),
             edges: self.cp.creases.iter().map(|c| [c.v0, c.v1]).collect(),
             faces: self.cp.faces.iter().map(|f| f.vertices.clone()).collect(),
-        };
-        let flipped = self.maps.iter().map(Map::flips).collect();
-        FlatLayerJob::from_input(input, marks_of_cp(&self.cp), flipped, params)
+        }
     }
 
     /// La misma línea, pero exacta por los vértices que roza.

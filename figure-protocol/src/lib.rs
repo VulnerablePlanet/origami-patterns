@@ -42,6 +42,7 @@ mod build;
 mod canon;
 mod run;
 mod serve;
+pub mod sides;
 mod track;
 mod wire;
 
@@ -54,11 +55,13 @@ pub use assign::{
 };
 pub use build::{run_build, BuildKind, BuildOutcome, BuildReason, BuildWireRequest, BUILD_MAGIC};
 pub use run::{
-    run_job, run_job_and_track, run_job_and_track_cancellable, run_job_and_track_staged,
-    RunProgress, TrackOutcome, CHUNK, TRACK_CHUNK,
+    run_job, run_job_and_fold, run_job_and_track, run_job_and_track_cancellable,
+    run_job_and_track_staged, RunProgress, TrackOutcome, CHUNK, REFINE_MAX_FACES, TRACK_CHUNK,
 };
 pub use serve::{serve_request, PROGRESS_MIN_MS};
-pub use track::{track_messages, TrackAssembler, TrackChunk, TrackHeader, TRACK_CHUNK_FLOATS};
+pub use track::{
+    preview_messages, track_messages, TrackAssembler, TrackChunk, TrackHeader, TRACK_CHUNK_FLOATS,
+};
 pub use wire::{decode, encode, fingerprint, WireError};
 
 /// Version del cable. Se sube con CUALQUIER cambio de los mensajes: el worker publica
@@ -89,7 +92,11 @@ pub use wire::{decode, encode, fingerprint, WireError};
 /// `BorderFan` y `BorderStrip` (al final). El cable de la sesion (`PhysicsSession` y sus piezas)
 /// es nuevo. Subirlo recalcula UNA vez las pistas guardadas (el protocolo va en el nombre del
 /// archivo de la cache).
-pub const PROTOCOL: u32 = 8;
+///
+/// 9: pista rapida. `FoldTrackParams` y `TrackMetrics` ganan `quick` (al final) y
+/// `WorkerMsg::TrackPreview` (al final) entrega una pista que ya se puede recorrer mientras la
+/// fisica calcula la definitiva.
+pub const PROTOCOL: u32 = 9;
 
 /// Peticion de una figura.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -201,6 +208,9 @@ pub enum WorkerMsg {
     Assigned { job: u64, report: AssignReport },
     /// El «Construir 3D» termino. Es el ultimo (y unico) mensaje de una `BuildWireRequest`.
     Built { job: u64, outcome: Box<BuildOutcome> },
+    /// Cierra una pista PROVISIONAL (tras su cabecera y sus trozos): ya va del papel a la figura y
+    /// se puede recorrer, pero la fisica sigue y mandara la definitiva con su `TrackDone`.
+    TrackPreview { job: u64, metrics: Box<engine::fold_track::TrackMetrics> },
 }
 
 /// Informe de un trabajo terminado.

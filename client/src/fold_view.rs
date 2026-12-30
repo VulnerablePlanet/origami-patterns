@@ -14,7 +14,7 @@ use crate::appearance::{
 };
 use crate::appearance_render::AppearanceStatus;
 use crate::editor_ui::{EditorDocumentRes, EditorFocusRes, EditorModeRes};
-use crate::final_figure::{notice, FinalFigureRes, Notice};
+use crate::final_figure::{notice, FigureState, FinalFigureRes, Notice};
 use crate::final_figure_ui::{
     foreign_note, go_assign, notice_title, notice_ui, pattern_error_ui, penetration_line,
     phase_label, refinement_cost_notice, tone_color, PanelAction, Tone, NEEDS_ASSIGNMENT_TITLE,
@@ -35,6 +35,8 @@ pub enum FoldMenu {
     Status,
     Paper,
     Layers,
+    /// La figura plegada por delante y por detrás ([`crate::two_sides`]).
+    Sides,
 }
 
 impl FoldMenu {
@@ -43,6 +45,7 @@ impl FoldMenu {
             FoldMenu::Status => (icons::STATUS, "Estado del plegado"),
             FoldMenu::Paper => (icons::PAPER_LOOK, "Aspecto del papel"),
             FoldMenu::Layers => (icons::LAYERS, "Capas del papel"),
+            FoldMenu::Sides => (icons::BOTH_SIDES, "Las dos caras"),
         }
     }
 }
@@ -153,6 +156,7 @@ fn fold_tools(
             BarAction::Do(UiAction::SimulatePhysics),
         ),
         Entry::Separator,
+        menu(FoldMenu::Sides, "La figura plegada por delante y por detrás, a dos colores"),
         menu(FoldMenu::Paper, "Colores, opacidad y textura"),
         menu(FoldMenu::Layers, "Dónde se acumula el papel"),
         status,
@@ -200,6 +204,7 @@ pub fn fold_view_ui(
     mut tools: ResMut<FoldToolsRes>,
     mut appearance: ResMut<RenderAppearance>,
     mut view: FoldViewParams,
+    mut sides: ResMut<crate::two_sides::TwoSidesRes>,
     mut writer: MessageWriter<UiActionMsg>,
 ) -> Result {
     let ctx = contexts.ctx_mut()?;
@@ -242,7 +247,9 @@ pub fn fold_view_ui(
             _ => None,
         };
         let progress = match current {
-            Some(Notice::Computing { progress, .. }) => Some(progress),
+            Some(Notice::Computing { progress, .. } | Notice::Refining { progress, .. }) => {
+                Some(progress)
+            }
             _ => None,
         };
         // Un cálculo en marcha se ve siempre; lo demás se puede quitar.
@@ -277,9 +284,22 @@ pub fn fold_view_ui(
     let mut calculate = false;
     let mut go_to = None;
     let open = tools.open.and_then(|m| Some((m, bar.place_of(&BarAction::Menu(m))?)));
-    if let Some((which, beside)) = open {
+    if let Some((FoldMenu::Sides, beside)) = open {
+        // La figura es del patrón del editor: con una forma ajena a la vista no se enseña.
+        let mesh = match &figure.state {
+            FigureState::Ready { hash: of, mesh } if foreign.is_none() && Some(*of) == hash => {
+                Some(mesh)
+            }
+            _ => None,
+        };
+        let sides = sides.bypass_change_detection();
+        if !crate::two_sides::show(ctx, canvas, beside, sides, &mut look, mesh) {
+            tools.open = None;
+        }
+    } else if let Some((which, beside)) = open {
         let (icon, title) = which.label();
         let stay = tool_palette::popover(ctx, canvas, beside, icon, title, |ui| match which {
+            FoldMenu::Sides => {} // tiene su propia ventanita, más grande
             FoldMenu::Status => {
                 if let Some(kind) = foreign {
                     ui.label(foreign_note(kind));
@@ -469,6 +489,25 @@ fn status_section(
                 .on_hover_text("Detiene el cálculo; la barra sigue con la vista previa")
                 .clicked()
                 .then_some(PanelAction::Cancel)
+        }
+        Notice::Refining { progress, .. } => {
+            ui.strong(title);
+            ui.add(egui::ProgressBar::new(progress).show_percentage());
+            ui.label(
+                "La barra ya va del papel a la figura. Este patrón obliga al papel a flexionar, y \
+                 la física calcula ahora un movimiento que lo estire menos.",
+            );
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
+            ui.button("Cancelar")
+                .on_hover_text("Deja el movimiento que ya se ve")
+                .clicked()
+                .then_some(PanelAction::Cancel)
+        }
+        Notice::ApproxMotion { summary, unrefined } => {
+            ui.colored_label(p.warning, egui::RichText::new(title).strong());
+            ui.label(summary);
+            (unrefined && ui.button("Afinar el movimiento").clicked())
+                .then_some(PanelAction::Restart)
         }
         Notice::PatternError(failure) => pattern_error_ui(ui, &title, tone, failure, unassigned),
         Notice::Approximate { summary, items } => {

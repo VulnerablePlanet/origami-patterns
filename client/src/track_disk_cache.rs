@@ -59,7 +59,12 @@ use figure_protocol::{decode, encode, track_messages, TrackAssembler, WorkerMsg,
 /// * 14: la etapa que el resolvedor físico no consigue intenta antes el RESCATE con caras rígidas
 ///   (muelle hacia el hito con `kf` ×100): unas salen certificadas y otras aproximadas con menos
 ///   estirado (Bookman, dragón, checkerboards).
-pub const GENERATOR_VERSION: u32 = 14;
+/// * 15: más tope de trabajo para la barra y para el rescate: colapsos que se interpolaban y
+///   estiraban el papel un 30 % llegan con un 4 % (figuras con crestas en el lomo).
+/// * 16: pista rápida; los patrones que pliegan sin estirar el papel ya no pasan por la física.
+/// * 17: la pista rápida calcula más fotogramas de los que guarda: en los patrones de miles de caras
+///   salen otros, repartidos por el recorrido, y algunas que se rechazaban salen completas.
+pub const GENERATOR_VERSION: u32 = 17;
 
 /// Límite por defecto del tamaño total de la caché (bytes).
 pub const DEFAULT_LIMIT_BYTES: u64 = 256 * 1024 * 1024;

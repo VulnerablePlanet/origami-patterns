@@ -529,9 +529,10 @@ fn roles_siguen_permutacion_canonica() {
 }
 
 #[test]
-fn protocol_es_8_y_veredictos_serializan() {
-    // 7 fue el salto del calculo por roles; el 8 (construir 3D en el worker) lo conserva todo.
-    assert_eq!(PROTOCOL, 8, "el salto de protocolo del construir 3D en el worker");
+fn protocol_es_9_y_veredictos_serializan() {
+    // 7 fue el salto del calculo por roles; el 8 (construir 3D en el worker) y el 9 (pista rapida) lo
+    // conservan todo.
+    assert_eq!(PROTOCOL, 9, "el salto de protocolo de la pista rapida");
     // La peticion con roles y la promocion de referencias hace ida y vuelta, bit a bit.
     let (cp, roles) = papel_con_bisagra();
     let req = AssignRequest {
@@ -539,7 +540,7 @@ fn protocol_es_8_y_veredictos_serializan() {
         promote_references: true,
         ..AssignRequest::new(21, cp.clone(), vec![true; cp.creases.len()])
     };
-    assert_eq!(req.protocol, 8);
+    assert_eq!(req.protocol, PROTOCOL);
     let back = decode::<AssignRequest>(&encode(&req)).expect("decodifica");
     assert_eq!(back, req);
     assert_eq!(back.roles, req.roles);

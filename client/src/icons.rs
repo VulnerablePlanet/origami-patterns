@@ -83,6 +83,7 @@ pub const FOLDS: &str = ph::WAVE_TRIANGLE;
 pub const CLEAR: &str = ph::BROOM;
 pub const TURN: &str = ph::ARROWS_CLOCKWISE;
 pub const PAPER_LOOK: &str = ph::PAINT_BRUSH;
+pub const BOTH_SIDES: &str = ph::SQUARE_SPLIT_VERTICAL;
 pub const STATUS: &str = ph::CHECK_CIRCLE;
 
 /// Todos, para comprobar que la fuente los tiene.

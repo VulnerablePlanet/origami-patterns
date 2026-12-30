@@ -9,6 +9,7 @@ use engine::planar::SegmentAssignment;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use crate::compute::{ridge_spec, RidgeSpec};
 use crate::constrain::Rule;
 pub use crate::edit::LineKind;
 use crate::edit::{Axis, Pt};
@@ -180,6 +181,8 @@ pub struct TreeView {
     pub tips: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body_width: Option<f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ridges: Vec<RidgeSpec>,
     pub bones: Vec<BoneView>,
 }
 
@@ -209,6 +212,7 @@ pub fn tree_view(doc: &EditorDocument) -> Option<TreeView> {
     (!tree.is_empty()).then(|| TreeView {
         tips: (0..tree.nodes().len()).filter(|&i| tree.degree(i) == 1).count(),
         body_width: tree.body_width(),
+        ridges: tree.ridges().iter().map(|r| ridge_spec(tree, r)).collect(),
         bones: bones.collect(),
     })
 }

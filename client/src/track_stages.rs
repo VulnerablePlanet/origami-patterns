@@ -116,6 +116,16 @@ pub fn approx_spans(track: &FoldTrack) -> Vec<ApproxSpan> {
 /// se calcularon, ver [`engine::fold_track::ApproxSegment::is_seam_bridge`]) se cuentan aparte,
 /// cada etapa una vez.
 pub fn approx_summary(metrics: &TrackMetrics) -> Option<String> {
+    if metrics.quick {
+        let strain = metrics.strain_motion_p99_max;
+        return (strain > engine::fold_track::QUICK_GOOD_STRAIN).then(|| {
+            format!(
+                "La figura final es exacta. Por el camino el papel tiene que flexionar y la vista \
+                 rápida lo estira hasta un {:.0} %.",
+                100.0 * strain
+            )
+        });
+    }
     let mut approx: Vec<u32> =
         metrics.approximate.iter().filter(|a| !a.is_seam_bridge()).map(|a| a.stage).collect();
     approx.sort_unstable();

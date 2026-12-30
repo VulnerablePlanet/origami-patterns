@@ -3,7 +3,7 @@
 use engine::flat_fold::local_flat_foldability_check;
 use engine::flat_layers::job::{solve_flat_layers, FlatLayers, LayerParams};
 use engine::grid_design::{
-    Axis, GridDesign, GridDesignError, GridDesignOptions, GridDesigner, GridTree, Mirror,
+    Axis, GridDesign, GridDesignError, GridDesignOptions, GridDesigner, GridTree, Mirror, Ridge,
 };
 use engine::tree::{Tree, TreeEdge};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -210,4 +210,141 @@ fn what_cannot_be_wide_says_why() {
     let star = Tree::new(5, &[1, 2, 3, 4].map(|k| TreeEdge::new(0, k, 1.0))).unwrap();
     assert_eq!(error(&star, 2.0), GridDesignError::WideWithoutEnds);
     assert_eq!(wide(&dog(), 4.0, &mut || false).unwrap_err(), GridDesignError::Cancelled);
+}
+
+/// Cabeza 0-1 (3), tronco 1-2 (4), cola 2-3 (6), patas de 2 en 1 y en 2.
+fn crocodile() -> Tree {
+    let bones =
+        [(0, 1, 3.0), (1, 2, 4.0), (2, 3, 6.0), (1, 4, 2.0), (1, 5, 2.0), (2, 6, 2.0), (2, 7, 2.0)];
+    let edges: Vec<TreeEdge> = bones.iter().map(|&(a, b, l)| TreeEdge::new(a, b, l)).collect();
+    Tree::new(8, &edges).unwrap()
+}
+
+fn ridged(ridges: &[Ridge]) -> Result<GridDesign, GridDesignError> {
+    let tree = crocodile();
+    let designer = GridDesigner::new(&tree, 1.0, GridDesignOptions::default())?;
+    let mut designer = designer.with_body(&tree, 3.0, ridges)?;
+    loop {
+        if let Some(done) = designer.step(&mut || true) {
+            return done;
+        }
+    }
+}
+
+/// GARANTIZA que cada cresta es un pliegue que cruza la espalda, que la figura entera pliega, que van donde se
+/// piden (redondeadas a la rejilla, que no se afina por ellas) y que apenas suben el grosor.
+#[test]
+fn ridges_cross_the_back() {
+    let ridge = |bone, at, height| Ridge { bone, at, height };
+    let plain = ridged(&[]).unwrap();
+    assert!(plain.ridges.is_empty());
+    // La segunda se cuenta desde la cola; la tercera, casi encima de ella, se aparta una unidad.
+    let asked = [ridge([1, 2], 0.3, 1.0), ridge([3, 2], 0.5, 1.2), ridge([2, 3], 0.55, 0.2)];
+    let made = ridged(&asked).unwrap();
+    let placed: Vec<_> = made.ridges.iter().map(|r| (r.at, r.height)).collect();
+    assert_eq!(placed, [(1, 1), (3, 1), (4, 1)]);
+    assert_eq!(made.tips.len(), plain.tips.len() + 3);
+    assert_eq!(made.length_error, plain.length_error);
+
+    // En la punta de cada una, un pliegue que cruza la espalda por el centro.
+    let at = |v: usize| made.pattern.vertices[v].position;
+    for r in &made.ridges {
+        let tip = made.tips.iter().find(|t| t.0 == r.tip).unwrap().1;
+        assert!((tip.x - 0.5).abs() < 1e-9, "{tip:?}");
+        let crosses = made.pattern.creases.iter().filter(|c| c.assignment.is_fold()).any(|c| {
+            let (p, q) = (at(c.v0), at(c.v1));
+            let level = [p, q].iter().all(|v| (v.y - tip.y).abs() < 1e-9);
+            level && p.x.min(q.x) < 0.5 - 1e-9 && p.x.max(q.x) > 0.5 + 1e-9
+        });
+        assert!(crosses, "{r:?}");
+    }
+    assert!(made.sides_past > plain.sides_past, "{} y {}", made.sides_past, plain.sides_past);
+    let solved = solve_flat_layers(&made.pattern, &LayerParams::default());
+    assert!(matches!(solved, Ok(FlatLayers::Solved(_))));
+}
+
+#[test]
+fn ridges_that_cannot_be_say_why() {
+    let on = |bone, at, height| ridged(&[Ridge { bone, at, height }]).map(drop);
+    assert_eq!(on([1, 4], 0.5, 1.0), Err(GridDesignError::RidgeOffTrunk));
+    assert_eq!(on([1, 3], 0.5, 1.0), Err(GridDesignError::RidgeOffTrunk));
+    assert_eq!(on([1, 2], 1.0, 1.0), Err(GridDesignError::InvalidRidge));
+    assert_eq!(on([1, 2], 0.5, f64::NAN), Err(GridDesignError::InvalidRidge));
+    let many = [0.2, 0.4, 0.6, 0.8].map(|at| Ridge { bone: [1, 2], at, height: 1.0 });
+    assert_eq!(ridged(&many).map(drop), Err(GridDesignError::RidgesDontFit { room: 3 }));
+}
+
+/// `n` crestas de una unidad repartidas por los huesos del tronco, primero los más largos. Menos si no caben.
+fn spread(tree: &Tree, n: usize) -> Vec<Ridge> {
+    let spine = Mirror::find(&GridTree::new(tree)).unwrap().spine;
+    let mut bones: Vec<([usize; 2], f64, usize)> = spine
+        .windows(2)
+        .map(|w| {
+            let on = |e: &&TreeEdge| [e.a, e.b] == [w[0], w[1]] || [e.b, e.a] == [w[0], w[1]];
+            ([w[0], w[1]], tree.edges().iter().find(on).unwrap().length, 0)
+        })
+        .collect();
+    for _ in 0..n {
+        let room = |b: &([usize; 2], f64, usize)| b.1 / (b.2 as f64 + 1.0);
+        let most = bones.iter_mut().max_by(|a, b| room(a).total_cmp(&room(b))).unwrap();
+        if room(most) >= 2.0 {
+            most.2 += 1;
+        }
+    }
+    let on = |&(bone, _, k): &([usize; 2], f64, usize)| {
+        (1..=k).map(move |i| Ridge { bone, at: i as f64 / (k as f64 + 1.0), height: 1.0 })
+    };
+    bones.iter().flat_map(on).collect()
+}
+
+/// Qué cuestan las crestas en los árboles simétricos de los dos bancos.
+#[test]
+#[ignore = "medidor: cargo test -p engine --test grid_wide_test -- --ignored --nocapture ridges"]
+fn measure_the_ridges() {
+    let limit = std::env::var("SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(20);
+    let cases: Vec<(String, Tree)> = bench()
+        .into_iter()
+        .map(|c| (c.name.clone(), c.tree()))
+        .filter(|(_, tree)| Mirror::find(&GridTree::new(tree)).is_some())
+        .filter(|(_, tree)| {
+            let d = GridDesigner::new(tree, 1.0, Default::default()).unwrap();
+            d.with_body_width(tree, 3.0).is_ok()
+        })
+        .collect();
+    let (next, out) = (AtomicUsize::new(0), Mutex::new(Vec::new()));
+    std::thread::scope(|s| {
+        for _ in 0..6 {
+            s.spawn(|| {
+                while let Some((name, tree)) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let mut line = format!("{name} puntas={}", tree.leaves().len());
+                    for n in [0, 2, 4] {
+                        let ridges = spread(tree, n);
+                        let start = Instant::now();
+                        let d = GridDesigner::new(tree, 1.0, Default::default()).unwrap();
+                        let made = d.with_body(tree, 3.0, &ridges).and_then(|mut d| loop {
+                            let late = &mut || start.elapsed() < Duration::from_secs(limit);
+                            if let Some(done) = d.step(late) {
+                                break done;
+                            }
+                        });
+                        let text = match made {
+                            Ok(d) => format!(
+                                "rejilla {} media {} capas, asoma {}",
+                                d.grid,
+                                d.folding.thickness(),
+                                f64::from(d.sides_past) / 2.0
+                            ),
+                            Err(e) => format!("NO: {e}"),
+                        };
+                        let took = start.elapsed().as_secs_f64();
+                        line += &format!(" | {}: {text} {took:.1}s", ridges.len());
+                    }
+                    out.lock().unwrap().push(line);
+                }
+            });
+        }
+    });
+    let mut out = out.into_inner().unwrap();
+    out.sort();
+    out.iter().for_each(|o| println!("{o}"));
 }

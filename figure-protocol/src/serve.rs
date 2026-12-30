@@ -5,9 +5,9 @@
 //! resultado) vive aqui, en Rust puro, y se prueba en nativo sin navegador.
 
 use crate::{
-    decode, encode, run_assign, run_build, run_job, run_job_and_track_staged, track_messages,
-    AssignRequest, BuildWireRequest, FigureRequest, RunProgress, TrackOutcome, TrackRequest,
-    WorkerMsg, ASSIGN_MAGIC, BUILD_MAGIC, PROTOCOL,
+    decode, encode, preview_messages, run_assign, run_build, run_job, run_job_and_fold,
+    track_messages, AssignRequest, BuildWireRequest, FigureRequest, RunProgress, TrackOutcome,
+    TrackRequest, WorkerMsg, ASSIGN_MAGIC, BUILD_MAGIC, PROTOCOL,
 };
 
 /// «Construir 3D»: UN `Built` (o un `Crashed` si el protocolo no es el del worker). No hay fases
@@ -154,9 +154,14 @@ pub fn serve_request(bytes: &[u8], mut now_ms: impl FnMut() -> f64, mut post: im
     let post = RefCell::new(&mut post);
     let clock = RefCell::new((&mut now_ms, last));
     let treq = TrackRequest { figure: req, track };
-    let out = run_job_and_track_staged(
+    let out = run_job_and_fold(
         &treq,
         |report| post.borrow_mut()(encode(&WorkerMsg::Done { job, report: report.clone() })),
+        |preview| {
+            for msg in preview_messages(job, preview) {
+                post.borrow_mut()(encode(&msg));
+            }
+        },
         |p| {
             let (now_ms, last) = &mut *clock.borrow_mut();
             let now = now_ms();
@@ -173,7 +178,7 @@ pub fn serve_request(bytes: &[u8], mut now_ms: impl FnMut() -> f64, mut post: im
             post.borrow_mut()(encode(&msg));
         },
         |stage, stages| post.borrow_mut()(encode(&WorkerMsg::TrackStage { job, stage, stages })),
-        || true,
+        std::sync::Arc::new(|| true),
     );
     match out {
         Some(TrackOutcome { track: Some(track), .. }) => {

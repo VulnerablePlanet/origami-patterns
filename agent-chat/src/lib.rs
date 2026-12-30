@@ -29,8 +29,8 @@ mod session;
 mod wire;
 
 pub use attach::{Attachment, EXTENSIONS, MAX_FILES};
-pub(crate) use chat::MAX_STEPS;
 pub use chat::{Chat, Command, End, Event, KeyState, Parts};
+pub(crate) use chat::{MAX_FAILURES, MAX_STEPS};
 pub use key::{ApiKey, KeyStore, SystemStore};
 pub use model::Usage;
 pub use problem::{Fix, Problem};

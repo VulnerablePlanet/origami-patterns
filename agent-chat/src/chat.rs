@@ -22,6 +22,12 @@ use crate::{claude, openai, responses};
 
 /// Respuestas seguidas como mucho por petición del usuario: es su dinero.
 pub(crate) const MAX_STEPS: usize = 40;
+/// Fallos de herramientas sin que nada salga bien entre medias. Con un patrón muy grueso cada uno puede
+/// durar lo que dura el plazo.
+pub(crate) const MAX_FAILURES: usize = 6;
+/// Las que solo miran: leer entre fallo y fallo no es avanzar.
+const READS: [&str; 5] =
+    ["get_document", "read_figure", "suggest_fixes", "validate", "view_picture"];
 /// Veces que se repite sola una petición que falló por algo pasajero.
 const MAX_RETRIES: u32 = 3;
 /// Si el servicio pide esperar más, decide el usuario.
@@ -627,6 +633,7 @@ async fn turn(
     let mut specs = tools.list();
     // La que contesta con una imagen, solo a quien la ve: al resto le haría perder un paso.
     specs.retain(|t| !t.shows || route.model.images);
+    let mut failures = 0;
     for _ in 0..MAX_STEPS {
         let (mut attempt, mut renewed) = (0, false);
         let answer = loop {
@@ -675,6 +682,7 @@ async fn turn(
         out.send(Event::Spent(answer.usage));
         match answer.stop {
             Stop::Tools => {
+                let mut failed = String::new();
                 for call in conversation.open(answer.reply) {
                     if call.name == "simulate_3d" && conversation.unseen_pattern() {
                         // No es un fallo que enseñar: el modelo pregunta y ya está.
@@ -684,9 +692,18 @@ async fn turn(
                     out.send(Event::ToolStarted { name: call.name.clone() });
                     let outcome = run(tools, &call).await;
                     out.send(Event::ToolFinished { ok: !outcome.is_error });
+                    if outcome.is_error {
+                        failures += 1;
+                        failed = outcome.text.clone();
+                    } else if !READS.contains(&call.name.as_str()) {
+                        failures = 0;
+                    }
                     conversation.result(call, outcome);
                 }
                 conversation.settle();
+                if failures >= MAX_FAILURES {
+                    return End::Failed(explain(Failure::new(Kind::Stuck, failed), None));
+                }
             }
             Stop::Refused => {
                 conversation.take_back();

@@ -27,7 +27,7 @@ use crate::import::document_from_crease_pattern;
 use data::grammar::{self, GrammarParams};
 use engine::box_pleating::accordion_strip;
 use engine::cp::{CreaseAssignment, CreasePattern};
-use engine::grid_design::{GridDesignOptions, GridDesigner};
+use engine::grid_design::{GridDesign, GridDesignOptions, GridDesigner, Ridge};
 use engine::molecule::universal_molecule;
 use engine::planar::SegmentAssignment;
 use engine::tree::{Tree, TreeEdge};
@@ -295,6 +295,22 @@ pub struct TreePattern {
     pub symmetric: Option<bool>,
     /// Las puntas del tronco que un cuerpo ancho ha obligado a alargar, y cuántas unidades de rejilla.
     pub longer: Vec<(String, u32)>,
+    /// Las crestas del tronco, en el orden del árbol.
+    pub ridges: Vec<RidgeMade>,
+    /// Con el cuerpo ancho, cuánto asoman los lados más allá de la espalda, contando los dos extremos, en
+    /// unidades de rejilla.
+    pub sides_past: f64,
+}
+
+/// Una cresta ya puesta. Va a la unidad de rejilla libre más cercana, así que puede no ser la pedida.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RidgeMade {
+    /// El nombre de su aleta.
+    pub name: String,
+    /// Dónde ha quedado: la parte del hueso recorrida, desde el mismo extremo que se pidió.
+    pub at: f64,
+    /// Cuánto sobresale, también en partes del hueso.
+    pub height: f64,
 }
 
 /// Del ÁRBOL DIBUJADO al patrón, por plegado en rejilla ([`engine::grid_design`]), como trabajo
@@ -329,10 +345,19 @@ impl TreePatternJob {
             Some(twins) => designer.with_twins(twins),
             None => designer,
         };
+        let ridges: Vec<Ridge> = sketch
+            .ridges()
+            .iter()
+            .map(|r| Ridge { bone: r.bone, at: r.at, height: r.height })
+            .collect();
         if let Some(width) = sketch.body_width() {
             designer = designer
-                .with_body_width(&tree, width)
+                .with_body(&tree, width, &ridges)
                 .map_err(|e| GeneratorError::InvalidParams(e.to_string()))?;
+        } else if !ridges.is_empty() {
+            return Err(GeneratorError::InvalidParams(
+                "las crestas cruzan la espalda: hace falta un cuerpo ancho".to_string(),
+            ));
         }
         Ok(TreePatternJob {
             designer,
@@ -346,6 +371,26 @@ impl TreePatternJob {
         self
     }
 
+    /// Los nombres de los nodos con los que añade cada cresta, su punta y de dónde sale, y cómo han quedado.
+    fn name_ridges(&self, design: &GridDesign) -> (Vec<String>, Vec<RidgeMade>) {
+        let mut names = self.names.clone();
+        names.resize(design.tree.parent.len(), String::new());
+        let mut free = (1..).map(|k| format!("ridge {k}")).filter(|n| !self.names.contains(n));
+        let mut made = Vec::new();
+        for placed in &design.ridges {
+            let name = free.next().unwrap_or_default();
+            let joint = design.tree.parent[placed.tip];
+            names[joint] = format!("{name} base");
+            names[placed.tip].clone_from(&name);
+            made.push(RidgeMade {
+                name,
+                at: f64::from(placed.at) / f64::from(placed.of),
+                height: f64::from(placed.height) / f64::from(placed.of),
+            });
+        }
+        (names, made)
+    }
+
     /// Un paso, de décimas de segundo como mucho. `None` = hay que seguir.
     pub fn step(
         &mut self,
@@ -354,6 +399,7 @@ impl TreePatternJob {
         Some(match self.designer.step(keep_going)? {
             Ok(design) => {
                 let grid = design.grid.unsigned_abs();
+                let (names, ridges) = self.name_ridges(&design);
                 // La rejilla del editor pasa por los vértices del patrón, que van de media en
                 // media unidad; si quedaría demasiado densa, por las unidades.
                 let divisions = if grid <= MAX_HALF_UNIT_GRID { 2 * grid } else { grid };
@@ -362,7 +408,7 @@ impl TreePatternJob {
                         document.set_flaps(crate::flaps::flaps_of(
                             &design,
                             document.paper_size(),
-                            &self.names,
+                            &names,
                         ));
                         TreePattern {
                             document,
@@ -373,6 +419,8 @@ impl TreePatternJob {
                                 .iter()
                                 .map(|&(n, by)| (self.names[n].clone(), by.unsigned_abs()))
                                 .collect(),
+                            ridges,
+                            sides_past: f64::from(design.sides_past) / 2.0,
                             symmetric: self
                                 .designer
                                 .is_symmetric()

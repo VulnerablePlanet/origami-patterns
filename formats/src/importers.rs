@@ -229,6 +229,10 @@ fn pdf_note_text(n: &crate::pdf_import::PdfNote) -> Option<String> {
     Some(texto)
 }
 
+const PDF_WITH_IMAGE: &str =
+    "el PDF no trae lineas, sino una imagen del patron: se ha leido de sus colores y su rejilla; \
+     revisa el patron";
+
 pub struct PdfImporter;
 
 impl Importer for PdfImporter {
@@ -242,8 +246,22 @@ impl Importer for PdfImporter {
         &["pdf"]
     }
     fn import(&self, input: &ImportInput<'_>) -> Result<ImportOutcome, ImportError> {
-        let out = crate::pdf_import::parse_pdf(input.bytes)
-            .map_err(|e| ImportError::from_parser(&e, detect::unsupported_from_pdf))?;
+        let out = match crate::pdf_import::parse_pdf(input.bytes) {
+            Ok(out) => out,
+            Err(e) => {
+                // Sin lineas, quiza lleve el patron como imagen. Si tampoco se lee asi, el motivo
+                // que se da es el del PDF.
+                let image = crate::pdf_import::embedded_image(input.bytes);
+                return match image.map(|i| crate::raster_import::parse_image(&i)) {
+                    Some(Ok(out)) => {
+                        let mut avisos = vec![PDF_WITH_IMAGE.to_string()];
+                        avisos.extend(out.notes.iter().filter_map(raster_note_text));
+                        Ok(patron(out.cp, avisos, true))
+                    }
+                    _ => Err(ImportError::from_parser(&e, detect::unsupported_from_pdf)),
+                };
+            }
+        };
         let avisos = out.notes.iter().filter_map(pdf_note_text).collect();
         // Los roles del PDF los decide su convencion de colores, no su asignacion leida.
         Ok(ImportOutcome::Pattern(PatternImport {

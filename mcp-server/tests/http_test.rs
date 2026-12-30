@@ -235,6 +235,7 @@ fn el_agente_descubre_las_herramientas() {
         "generate_pattern",
         "get_document",
         "history",
+        "read_figure",
         "simulate_3d",
         "sketch_figure",
         "suggest_fixes",
@@ -275,6 +276,49 @@ fn un_agente_dibuja_valida_y_deshace() {
     assert_eq!(rig.call("history", undo.clone()).unwrap()["revision"], drawn["revision"]);
     // La misma orden repetida ya no describe el estado actual: no deshace otra vez.
     assert_eq!(rig.call("history", undo).unwrap_err()["code"], "conflict");
+}
+
+/// GARANTIZA que se vuelve de una vez a cualquier estado del agente, que eso también se deshace, que no
+/// borra lo que ha hecho el usuario, y que se avisa si una edición deja sin plegar lo que plegaba.
+#[test]
+fn un_agente_vuelve_a_un_estado_anterior() {
+    let rig = Rig::new();
+    let vertical = |x: f64| json!({"op": "add_line", "from": {"x": x, "y": 0}, "to": {"x": x, "y": 2}, "kind": "valley"});
+    let level = json!({"op": "add_line", "from": {"x": 0, "y": 1}, "to": {"x": 2, "y": 1},
+        "kind": "valley"});
+    let drawn = rig.call("edit_document", json!({"operations": [vertical(1.0), level]})).unwrap();
+    // A medio dibujar no se avisa.
+    assert!(drawn.get("no_longer_folds").is_none());
+    let good = rig.call("assign_folds", json!({})).unwrap();
+    let one = json!({"operations": [{"op": "add_line", "from": {"x": 1, "y": 1},
+        "to": {"x": 2, "y": 2}, "kind": "mountain"}]});
+    let bad = rig.call("edit_document", one).unwrap();
+    assert!(bad["no_longer_folds"]["count"].as_u64().unwrap() >= 1, "{bad}");
+    let more = rig.call("edit_document", json!({"operations": [vertical(0.5)]})).unwrap();
+
+    let restore = |now: &Value, to: &Value| {
+        rig.call(
+            "history",
+            json!({"action": "restore", "expected_revision": now["revision"],
+            "to_revision": to["revision"]}),
+        )
+    };
+    let back = restore(&more, &good).unwrap();
+    assert_eq!(back["revision"], good["revision"]);
+    let undo = json!({"action": "undo", "expected_revision": back["revision"]});
+    let undone = rig.call("history", undo).unwrap();
+    assert_eq!(undone["revision"], more["revision"]);
+    let no_target = json!({"action": "restore", "expected_revision": undone["revision"]});
+    assert_eq!(rig.call("history", no_target).unwrap_err()["code"], "invalid_input");
+
+    // El usuario cambia el dibujo por su cuenta.
+    {
+        let mut window = rig.window.lock().unwrap();
+        window.history.push(EditorDocument::new(2.0, 4).unwrap());
+        window.at = window.history.len() - 1;
+    }
+    let now = rig.call("get_document", json!({"elements": false})).unwrap();
+    assert_eq!(restore(&now, &good).unwrap_err()["code"], "conflict");
 }
 
 /// GARANTIZA el recorrido de una figura por la red: se describe, se diseña, se lee el árbol y

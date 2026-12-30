@@ -62,11 +62,13 @@ mod math;
 mod measure;
 mod mesh;
 mod model;
+mod quick;
 mod stage;
 mod staged;
 
 pub(crate) use mesh::paper_diagonal as paper_diagonal_of;
 pub use mesh::MeshProblem;
+pub use quick::{quick_track, QUICK_GOOD_STRAIN};
 
 use crate::cp::CreasePattern;
 use crate::flat_figure::{FinalFigure, FlatFigure};
@@ -99,8 +101,10 @@ const OPEN_ANGLE: f64 = 10.0 * std::f64::consts::PI / 180.0;
 
 /// Tope de trabajo del modo POR ETAPAS, en unidades, contando también lo que gastó el intento de
 /// una sola etapa. MEDIDO (perfil de test, motor optimizado): la grulla cuesta ~0,52 M unidades
-/// (126 s de CPU); el tope deja ~3x de margen. Una unidad ≈ 0,25–0,5 ms.
-pub const DEFAULT_STAGED_CAP: u64 = 1_500_000;
+/// (126 s de CPU). Una unidad ≈ 0,25–0,5 ms. La figura más cara de las medidas, un lagarto con 4
+/// crestas en el lomo, gasta 3,01 M: con 2,5 M su colapso se queda a medias, se interpola y estira
+/// el papel un 31 % en vez de un 4 % (`docs/estudio-escamas-lomo.md`).
+pub const DEFAULT_STAGED_CAP: u64 = 3_500_000;
 
 /// Parámetros públicos de [`FoldTrackJob`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +116,10 @@ pub struct FoldTrackParams {
     pub staged: StageMode,
     /// Tope de unidades del modo por etapas. `None` = [`DEFAULT_STAGED_CAP`].
     pub staged_cap: Option<u64>,
+    /// Empezar por la pista rápida ([`quick_track`]) y dejar la física solo para los patrones que
+    /// la necesitan. Lo atiende quien lleva el cálculo (`figure-protocol`); [`FoldTrackJob`], que
+    /// ES la física, no lo mira.
+    pub quick: bool,
 }
 
 /// Política del modo por etapas.
@@ -129,7 +137,7 @@ pub enum StageMode {
 
 impl Default for FoldTrackParams {
     fn default() -> Self {
-        FoldTrackParams { work_cap: None, staged: StageMode::Auto, staged_cap: None }
+        FoldTrackParams { work_cap: None, staged: StageMode::Auto, staged_cap: None, quick: false }
     }
 }
 
@@ -221,7 +229,8 @@ pub struct TrackMetrics {
     pub t_reached: f32,
     /// RMS (fracción de D) de t = 0 al papel plano, tras el mejor movimiento rígido.
     pub rms_flat: f64,
-    /// Mayor desplazamiento de un nodo entre fotogramas (fracción de D) y su `t`.
+    /// Mayor desplazamiento de un nodo entre fotogramas (fracción de D) y su `t`. En la pista
+    /// rápida, entre los que se CALCULAN: en un patrón enorme se guardan menos.
     pub disp_max: f64,
     pub disp_max_t: f32,
     /// Mayor percentil 99 del estirado de arista EN VUELO (sin el fotograma t = 1, que lleva el
@@ -263,6 +272,10 @@ pub struct TrackMetrics {
     /// sustituyeron por un movimiento geométrico entre sus dos hitos), en el orden de la barra.
     /// Vacío en toda pista cuyos tramos son físicos.
     pub approximate: Vec<ApproxSegment>,
+    /// ¿Es la pista RÁPIDA ([`quick_track`]: placas rígidas) y no la del resolvedor físico?
+    pub quick: bool,
+    /// ¿Es una pista rápida que la física aún no ha llegado a afinar (salió antes, se canceló)?
+    pub unrefined: bool,
 }
 
 /// Un tramo de la pista que se muestra de forma APROXIMADA: un movimiento geométrico entre dos
@@ -479,6 +492,11 @@ pub fn strict_penetrating(track: &FoldTrack, k: usize) -> Vec<u32> {
     let tris: Vec<[usize; 3]> =
         track.triangles.iter().map(|t| [t[0] as usize, t[1] as usize, t[2] as usize]).collect();
     measure::penetrating_triangles(&tris, &x)
+}
+
+/// Hilos que conviene repartir en este equipo (1 en la web).
+pub fn default_threads() -> usize {
+    staged::default_threads()
 }
 
 struct Frame {

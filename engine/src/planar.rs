@@ -485,6 +485,52 @@ fn collect_raw_segments(
 // 2 + 3. Planarización completa y dedupe de aristas
 // ---------------------------------------------------------------------------
 
+/// Pares `(i, j)` con `i < j`, en orden, de segmentos que PUEDEN tocarse: los que comparten alguna
+/// celda de una rejilla del tamaño medio de un segmento. Los demás están a más de `2·eps` y
+/// [`pair_split_points`] no les daría ningún punto, así que el resultado es el de mirarlos todos.
+///
+/// MEDIDO: 18 364 trazos (un patrón de 9 065 caras) eran 169 millones de pares y 5,8 s.
+fn near_pairs(raw: &[RawSeg], eps: f64) -> Vec<(usize, usize)> {
+    let n = raw.len();
+    let (mut lo, mut hi) = ([f64::INFINITY; 2], [f64::NEG_INFINITY; 2]);
+    for p in raw.iter().flat_map(|s| [s.a, s.b]) {
+        lo = [lo[0].min(p.x), lo[1].min(p.y)];
+        hi = [hi[0].max(p.x), hi[1].max(p.y)];
+    }
+    let side = (n as f64).sqrt().ceil().clamp(1.0, 1024.0);
+    let cell = ((hi[0] - lo[0]).max(hi[1] - lo[1]) / side).max(4.0 * eps);
+    let at = |v: f64, k: usize| ((v - lo[k]) / cell).floor() as i64;
+    let mut cells: Vec<((i64, i64), usize)> = Vec::with_capacity(4 * n);
+    let pad = 2.0 * eps;
+    for (i, s) in raw.iter().enumerate() {
+        // por columnas (`a` es el extremo de menor x): en cada una, solo el trozo de recta que pasa
+        let d = s.b - s.a;
+        for cx in at(s.a.x - pad, 0)..=at(s.b.x + pad, 0) {
+            let (y0, y1) = if d.x > pad {
+                let y = |x: f64| s.a.y + d.y * ((x - s.a.x) / d.x).clamp(0.0, 1.0);
+                let left = lo[0] + cx as f64 * cell;
+                (y(left - pad), y(left + cell + pad))
+            } else {
+                (s.a.y, s.b.y)
+            };
+            // la pendiente puede amplificar el margen de x: `pad` se suma también en y
+            for cy in at(y0.min(y1) - pad, 1)..=at(y0.max(y1) + pad, 1) {
+                cells.push(((cx, cy), i));
+            }
+        }
+    }
+    cells.sort_unstable();
+    let mut pairs = Vec::new();
+    for group in cells.chunk_by(|a, b| a.0 == b.0) {
+        for (k, &(_, i)) in group.iter().enumerate() {
+            pairs.extend(group[k + 1..].iter().map(|&(_, j)| (i, j)));
+        }
+    }
+    pairs.sort_unstable();
+    pairs.dedup();
+    pairs
+}
+
 /// Parte todos los segmentos en TODAS sus intersecciones mutuas y devuelve el
 /// arreglo plano como aristas entre celdas de rejilla, deduplicadas.
 ///
@@ -515,12 +561,10 @@ fn split_and_dedupe(
     // canónicamente (ver `RawSeg::new`): juntos hacen que estos puntos sean
     // función SOLO del conjunto geométrico de segmentos.
     let mut splits: Vec<Vec<Point2<f64>>> = vec![Vec::new(); n];
-    for i in 0..n {
-        for j in (i + 1)..n {
-            let (on_i, on_j) = ordered_pair_split_points(&raw[i], &raw[j], eps);
-            splits[i].extend(on_i);
-            splits[j].extend(on_j);
-        }
+    for (i, j) in near_pairs(raw, eps) {
+        let (on_i, on_j) = ordered_pair_split_points(&raw[i], &raw[j], eps);
+        splits[i].extend(on_i);
+        splits[j].extend(on_j);
     }
 
     let mut edges: BTreeMap<(Key, Key), CreaseAssignment> = BTreeMap::new();
@@ -1269,6 +1313,46 @@ mod tests {
 
     fn seg(a: (f64, f64), b: (f64, f64)) -> RawSeg {
         RawSeg::new(pt(a), pt(b), CreaseAssignment::Mountain, Some(0))
+    }
+
+    /// GARANTIZA: la rejilla no se deja ningún par con cortes. Se compara con mirarlos TODOS, en
+    /// trazos cortos, largos, verticales, colineales, casi paralelos y que solo se tocan.
+    #[test]
+    fn la_rejilla_no_pierde_ningun_par_que_se_toque() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for round in 0..40 {
+            let grid = [1.0, 7.0, 16.0, 0.0][round % 4];
+            let mut snap = || {
+                let v = next();
+                if grid > 0.0 {
+                    (v * grid).round() / grid
+                } else {
+                    v
+                }
+            };
+            let mut raw = Vec::new();
+            while raw.len() < 120 {
+                let (a, b) = ((snap(), snap()), (snap(), snap()));
+                if a != b {
+                    raw.push(seg(a, b));
+                }
+            }
+            let near: BTreeSet<(usize, usize)> = near_pairs(&raw, EPS).into_iter().collect();
+            for i in 0..raw.len() {
+                for j in i + 1..raw.len() {
+                    let (on_i, on_j) = ordered_pair_split_points(&raw[i], &raw[j], EPS);
+                    if !(on_i.is_empty() && on_j.is_empty()) {
+                        assert!(near.contains(&(i, j)), "ronda {round}: par {i}, {j}");
+                    }
+                }
+            }
+        }
     }
 
     /// Comparación BIT A BIT: `==` sobre f64 bastaría aquí, pero deja el

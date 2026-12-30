@@ -1,13 +1,7 @@
 # Lo que un agente todavía no puede hacer
 
-Revisado el 2026-12-27 comparando las herramientas de `mcp-server` con lo que hace el editor. Vale
+Revisado el 2026-12-29 comparando las herramientas de `mcp-server` con lo que hace el editor. Vale
 igual para el chat integrado y para los agentes externos: usan las mismas herramientas (ADR-0018).
-
-## Ver
-
-| No puede | Hoy | Hace falta |
-|---|---|---|
-| Ver el 3D como imagen | `simulate_3d` da medidas y sitios | Capturar la vista de la ventana |
 
 ## Diseñar
 
@@ -15,6 +9,7 @@ igual para el chat integrado y para los agentes externos: usan las mismas herram
 |---|---|
 | Diseñar en papel que no sea cuadrado | Investigación: el generador supone un cuadrado |
 | Quitar grosor antes de dar textura: las patas de una figura diseñada juntan decenas de capas | Investigación en el generador |
+| Elegir entre varios órdenes de capas: si la figura admite más de uno, sale siempre el mismo | Restricciones al resolver las capas («esta zona, delante») |
 
 ## Lo que NO debe poder, a propósito (ADR-0017)
 
@@ -23,13 +18,33 @@ capa bloqueada. Si se añade exportar, que sea pidiendo confirmación en la vent
 
 ## Orden propuesto
 
-1. Probar `fold_figure` con un modelo real y ver qué texturas consigue.
+1. Quitar más grosor en el generador: es lo que impide dar escamas a un animal con muchas puntas. El primer
+   intento con un modelo real (pangolín, DeepSeek, 2026-12-28) chocó con eso: 268 capas. La búsqueda ya da
+   la más fina de las colocaciones que caben en el mismo papel (un pangolín con dedos, de 168 a 114 capas;
+   en los bancos, un 6 % menos de media). Bajar más exige otra construcción: la figura cae en una tira de
+   media unidad.
+2. Escamas solo en el lomo: hechas hasta 4 crestas por figura (`docs/estudio-escamas-lomo.md`). Falta aprovechar el
+   papel que asoma a los lados, que es lo que impide tener muchas.
+3. Repetir la prueba con un modelo real, ahora que puede leer la figura sin verla.
 
 ## Hecho
 
+- `view_picture` con `what=motion`: el papel en 3D en cualquier momento del plegado (`fold`) y desde cualquier
+  ángulo (`turn`, `tilt`), ampliando la zona del papel que se quiera. Dice cuánto se estira y dónde se
+  atraviesa. No abre nada en la ventana del usuario. Usa la pista rápida (`docs/estudio-plegado-3d-rapido.md`).
+- `design_from_tree` compara otros anchos del cuerpo (`other_widths`): capas y tamaño. El mismo cocodrilo va
+  de 80 capas estrecho a 38 con ancho 1.
+- Volver a un estado anterior en una llamada (`history` con `restore`): los 30 últimos que dejaron los agentes.
+  Es un paso nuevo, que se deshace, y se niega si el usuario ha cambiado el dibujo después.
+- `fold_figure` con `dry_run` da la figura que saldría, y `edit_document` avisa si deja sin plegar un patrón que
+  plegaba (comprobaciones locales).
 - Pausa antes del 3D: el chat para en el patrón 2D y pregunta. Si el patrón cambió en esa misma petición,
   `simulate_3d` no se ejecuta y el modelo recibe que tiene que preguntar. Botones «Plegar en 3D» y «Ver el
   patrón». A los agentes externos (MCP) solo se les pide en las instrucciones.
+- `read_figure`: la figura plegada en texto (puntas, ancho y capas a lo largo, qué se ve encima), para los
+  modelos que no ven. Antes doblaban a ciegas.
+- El diseño y los dobleces avisan si la figura es muy gruesa, para decírselo al usuario antes de gastar.
+- El plazo detiene de verdad el cálculo de capas, y el chat se para tras seis fallos seguidos.
 - `fold_figure`: el modelo dobla la figura ya plegada por la línea que quiera, tantas veces como quiera, y
   salen los pliegues del papel. No hay texturas de catálogo: escamas, placas o segmentos los inventa él.
   Detalles y límites en `docs/doblar-la-figura.md`.
