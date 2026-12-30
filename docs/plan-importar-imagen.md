@@ -139,6 +139,19 @@ abre a medias sin avisar. El cálculo corre en una ventana modal, con progreso y
 - El aviso no dice «unos M pliegues» y solo estima tiempo hasta 60 cuadros («menos de un minuto»).
 - Un PDF con imagen que entra a medias no recibe la oferta.
 
+### Primera prueba con imágenes reales (2026-12-30)
+
+15 patrones de langorigami.com (no se guardan en el repositorio; son de su autor), sin `.cp` de
+referencia: se comparó a ojo y con «pliega».
+
+- El importador anterior rechaza los 15.
+- El lector nuevo rechaza 6 por no ver rejilla y da un borrador en 9. **Ninguno pliega.**
+- En los de rejilla que se miraron (4) se reconoce la estructura, pero faltan muchos trazos, entre
+  ellos todos los inclinados, y los colores de Lang (verde, naranja, discontinuas) no dan bien
+  montes y valles.
+- Saca rejilla y borrador de patrones que no son de rejilla, así que la oferta puede aparecer donde
+  no sirve.
+
 ### Aviso y estimación
 
 El aviso se muestra tras detectar la rejilla (barato): «Rejilla de N cuadros, unos M pliegues
