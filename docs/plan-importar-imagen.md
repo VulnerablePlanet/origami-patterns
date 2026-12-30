@@ -1,6 +1,6 @@
 # Plan: reconstruir patrones desde una imagen en el importador
 
-Fecha: 2026-12-30. **Nada de esto está implementado.** El porqué y las medidas están en
+Fecha: 2026-12-30. **De las fases, solo está empezada la 1** (el banco); la app no ha cambiado. El porqué y las medidas están en
 [`estudio-importar-imagen.md`](estudio-importar-imagen.md).
 
 ## Qué se entrega
@@ -48,6 +48,58 @@ Cada una con TDD estricto y entregable por sí sola. Tamaño relativo (P, M, G).
 
 La fase 6 puede adelantarse: hoy `formats` solo lee PNG (y en PDF, `FlateDecode` sin predictor), así
 que una imagen JPEG no llega ni al lector.
+
+### Fase 1: estado (2026-12-30)
+
+El banco está en `formats/tests/banco_imagenes_test.rs`. **Falta la columna del prototipo**: sus
+guiones estaban en una carpeta fuera de git. Los patrones propios se generan doblando una hoja
+virtual (se pliegan por construcción); no son los cuatro de la prueba anterior, así que las cifras
+no se comparan con las de aquella.
+
+```text
+cargo test -p formats --profile ci --test banco_imagenes_test -- --ignored --nocapture tabla_de_patrones
+```
+
+Importador actual:
+
+| Patrón | Dibujo | Importador | Hallados | Sobran | Color bien | Nudos mal | ¿Pliega? | Tiempo |
+|---|---|---|---|---|---|---|---|---|
+| rejilla 32, 263 tramos | nítido, 24,3 px | lee sin avisar | 100.0 % | 0.0 % | 100.0 % | 0 | sí | 0.1 s |
+| rejilla 32, 263 tramos | nítido, 9,7 px | rechazado: no se reconocio el patron: sus lineas no siguen la rejilla  | | | | | | 0.0 s |
+| rejilla 32, 263 tramos | fino apagado, 24,3 px | lee sin avisar | 86.7 % | 0.0 % | 98.6 % | 106 | no | 0.1 s |
+| rejilla 32, 263 tramos | fino apagado, 12,9 px | lee sin avisar | 71.3 % | 0.0 % | 97.6 % | 144 | no | 0.0 s |
+| rejilla 32, 263 tramos | fino apagado, 9,7 px, JPEG 80 | lee y avisa | 60.0 % | 1.0 % | 97.1 % | sin medir | no | 0.0 s |
+| rejilla 32, 263 tramos | fino apagado, 6,4 px, JPEG 80 | rechazado: no se reconocio el patron: sus lineas no siguen la rejilla  | | | | | | 0.0 s |
+| rejilla 40, 90 tramos | nítido, 24,3 px | lee sin avisar | 100.0 % | 0.0 % | 100.0 % | 0 | sí | 0.1 s |
+| rejilla 40, 90 tramos | nítido, 9,7 px | lee sin avisar | 99.7 % | 12.0 % | 99.7 % | 134 | no | 0.1 s |
+| rejilla 40, 90 tramos | fino apagado, 24,3 px | lee sin avisar | 67.8 % | 0.0 % | 99.7 % | 68 | no | 0.1 s |
+| rejilla 40, 90 tramos | fino apagado, 12,9 px | lee sin avisar | 77.4 % | 0.0 % | 99.6 % | 46 | no | 0.1 s |
+| rejilla 40, 90 tramos | fino apagado, 9,7 px, JPEG 80 | lee y avisa | 43.7 % | 3.3 % | 98.3 % | sin medir | no | 0.1 s |
+| rejilla 40, 90 tramos | fino apagado, 6,4 px, JPEG 80 | rechazado: no se reconocio el patron: sus lineas no siguen la rejilla  | | | | | | 0.0 s |
+| rejilla 44, 67 tramos | nítido, 24,3 px | lee sin avisar | 100.0 % | 0.0 % | 100.0 % | 0 | sí | 0.1 s |
+| rejilla 44, 67 tramos | nítido, 9,7 px | lee sin avisar | 99.9 % | 7.8 % | 100.0 % | 78 | no | 0.1 s |
+| rejilla 44, 67 tramos | fino apagado, 24,3 px | lee sin avisar | 58.2 % | 0.0 % | 98.6 % | 63 | no | 0.1 s |
+| rejilla 44, 67 tramos | fino apagado, 12,9 px | lee sin avisar | 67.4 % | 0.0 % | 99.9 % | 48 | no | 0.1 s |
+| rejilla 44, 67 tramos | fino apagado, 9,7 px, JPEG 80 | rechazado: no se reconocio el patron: solo el 85 % del dibujo sigue una rejilla que el importador sepa leer | | | | | | 0.1 s |
+| rejilla 44, 67 tramos | fino apagado, 6,4 px, JPEG 80 | rechazado: no se reconocio el patron: sus lineas no siguen la rejilla  | | | | | | 0.1 s |
+| rejilla 52, 89 tramos | nítido, 24,3 px | lee sin avisar | 100.0 % | 0.0 % | 100.0 % | 0 | sí | 0.2 s |
+| rejilla 52, 89 tramos | nítido, 9,7 px | lee sin avisar | 99.5 % | 11.3 % | 99.1 % | 182 | no | 0.1 s |
+| rejilla 52, 89 tramos | fino apagado, 24,3 px | lee sin avisar | 67.2 % | 0.0 % | 99.9 % | 99 | no | 0.2 s |
+| rejilla 52, 89 tramos | fino apagado, 12,9 px | rechazado: no se reconocio el patron: solo el 0 % del dibujo sigue una rejilla que el importador sepa leer | | | | | | 0.0 s |
+| rejilla 52, 89 tramos | fino apagado, 9,7 px, JPEG 80 | lee y avisa | 46.1 % | 0.5 % | 89.7 % | sin medir | no | 0.1 s |
+| rejilla 52, 89 tramos | fino apagado, 6,4 px, JPEG 80 | rechazado: no se reconocio el patron: solo el 89 % del dibujo sigue una rejilla que el importador sepa leer | | | | | | 0.1 s |
+
+Lo que enseña:
+
+- **Solo acierta del todo con trazo de 2 px a 24 px por celda.** A 9,7 px lee casi todo, pero sobra
+  hasta un 12 % y no pliega.
+- **Con trazo fino de 1 px abre patrones incompletos sin avisar** (58–87 % a 24 px): el aviso de
+  «reconocido en parte» no salta. Probable causa, sin aislar: la tinta pálida no cuenta como tinta.
+- Con JPEG no pasa del 60 %, y a 6,4 px rechaza siempre.
+
+Límites: el dibujo es sintético (dos grosores, dos paletas, una calidad de JPEG) y el trazo de 1 px
+puede ser más duro que el de una imagen real. Las imágenes de terceros van en `ORIGAMI_IMG_DIR` como
+`nombre@celdas.png` + `nombre@celdas.cp`; esa medida no se ha ejecutado.
 
 ### Aviso y estimación
 

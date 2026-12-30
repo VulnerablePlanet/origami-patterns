@@ -31,3 +31,7 @@ tiny-skia = "0.12"
 roxmltree = "0.21.1"
 png = "0.18.1"
 flate2 = "1.1.10"
+
+[dev-dependencies]
+jpeg-encoder = "0.7.1"
+zune-jpeg = "0.5"
