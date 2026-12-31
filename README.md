@@ -346,6 +346,8 @@ definen la variable, así que no traen IA.
 4. No hace falta ningún token: `publish` usa el `GITHUB_TOKEN` del propio workflow, con
    `contents: write` solo en ese job.
 
+**Antes de publicar:** la lista de pruebas está en [`docs/qa-version.md`](docs/qa-version.md).
+
 **Ensayo sin publicar:** Actions → *release* → *Run workflow* sobre una rama (o
 `gh workflow run release.yml --ref <rama>`). No tiene entradas y NUNCA publica:
 `check-tag` y `publish` se omiten, y los `.exe`, `.deb`, AppImage y `.sha256` quedan
