@@ -3,14 +3,17 @@
 Fecha: 2026-12-30. **Hechas en parte las fases 1 (banco), 2 (lector) y 3 (la app)**. El porqué y las medidas están en
 [`estudio-importar-imagen.md`](estudio-importar-imagen.md).
 
+**Ampliado el 2026-12-31** a patrones sin rejilla, papel de cualquier forma, curvas, JPEG y WebP: ver
+[«Lector sin rejilla»](#lector-sin-rejilla-2026-12-31). Lo de abajo cuenta el plan como se hizo.
+
 ## Qué se entrega
 
 Cuando una imagen (o un PDF que solo trae imagen) no se puede leer con el importador actual, la app
 ofrece reconstruirla: avisa del método y del tiempo estimado, calcula sin bloquear la ventana, se
 puede cancelar y abre un **borrador** que dice si se pliega y marca las dudas.
 
-**Alcance:** rejilla (*box pleating*), digital, a color o en negro. **Fuera:** 22,5°, método del
-árbol, fotos y escaneos. No se promete resolver patrones como el Weta o el grillo: hoy no se pliegan.
+**Alcance inicial:** rejilla (*box pleating*), digital, a color o en negro. **Fuera:** 22,5°, método
+del árbol, fotos y escaneos (solo siguen fuera las fotos y los escaneos). No se promete resolver patrones como el Weta o el grillo: hoy no se pliegan.
 
 ## Decisión de diseño
 
@@ -46,8 +49,7 @@ Cada una con TDD estricto y entregable por sí sola. Tamaño relativo (P, M, G).
 | **5. Dudas y revisión** | Marcas en el lienzo, «siguiente duda», imagen de fondo como calco y «volver a resolver esta zona» | Cada acción es un Ctrl+Z; probado a mano con un patrón real | M |
 | **6. Entradas y agente** | JPEG y `DCTDecode`/predictor en PDF; recorte y divisiones a mano; herramientas de agente para las dudas | Ida y vuelta por formato; repetir la prueba del chat | M |
 
-La fase 6 puede adelantarse: hoy `formats` solo lee PNG (y en PDF, `FlateDecode` sin predictor), así
-que una imagen JPEG no llega ni al lector.
+De la fase 6 ya están JPEG y WebP. En PDF sigue leyéndose solo `FlateDecode` sin predictor.
 
 ### Fase 1: estado (2026-12-30)
 
@@ -151,6 +153,43 @@ referencia: se comparó a ojo y con «pliega».
   montes y valles.
 - Saca rejilla y borrador de patrones que no son de rejilla, así que la oferta puede aparecer donde
   no sirve.
+
+### Lector sin rejilla (2026-12-31)
+
+Si las líneas no caen en una rejilla, se siguen una a una: se encuentra el papel, se trazan los
+pliegues rectos y curvos, se unen en vértices y se ajustan las posiciones para que cumplan Kawasaki.
+Se hacen las dos lecturas y se queda la que deja menos dibujo sin explicar.
+
+- **Papel:** cuadrado, rectangular, redondo o cualquier contorno, también con entrantes.
+- **Pliegues:** cualquier ángulo, discontinuos y curvos (círculos, óvalos, arcos).
+- **Colores:** si en la mayoría de los vértices no cumplen Maekawa, no se toman por monte y valle y
+  los calcula el motor. Con pliegues curvos se respetan los del dibujo.
+- **Archivos:** PNG, JPEG, WebP y PDF con imagen.
+
+Medido sobre 288 dibujos propios: 4 hojas × 3 familias de ángulos (22,5°, 15° y cualquiera) × 6
+estilos × 4 patrones (`-- --ignored --nocapture patrones_libres`):
+
+| Papel | Todas las líneas | Pliega |
+|---|---|---|
+| Cuadrado | 72/72 | 66/72 |
+| Redondo | 44/72 | 52/72 |
+| Hexágono | 72/72 | 65/72 |
+| Apaisado | 71/72 | 67/72 |
+| **Total** | **259/288** | **250/288** |
+
+Los curvos no se cuentan ahí, porque no pliegan planos: 8 dibujos (óvalos, círculos concéntricos,
+arcos, una ola) × 6 estilos se leen enteros y con sus colores.
+
+**Los 15 patrones reales de antes:** ahora se leen todos, entre 0,2 y 6,6 s cada uno, y a ojo la
+lectura es buena. **Ninguno pliega plano tal como se lee**: en unos faltan líneas auxiliares en gris
+muy claro, y otros no son plegables en plano. Siguen siendo borradores para revisar.
+
+Límites:
+
+- El papel redondo es lo más flojo, y también cuesta más con ángulos cualesquiera y con valles
+  discontinuos.
+- No corrige la perspectiva: una foto tomada de lado no se lee bien.
+- Los dibujos del banco son sintéticos. Falta probar con imágenes reales que tengan su `.cp`.
 
 ### Aviso y estimación
 

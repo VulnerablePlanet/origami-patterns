@@ -125,13 +125,19 @@ on-screen para todo lo anterior. El mapa de teclas completo está en
 `E` entra al editor 2D tipo CAD, con un flujo cercano a **ORIPA**. Además del
 dibujo con snapping, el editor ofrece:
 
-- **Papel configurable** (Fase 7): cuadrado o rectángulo, tamaño ajustable;
-  redimensionar recorta la geometría al nuevo borde sin borrarla.
+- **Papel configurable** (Fase 7): en *Papel y vista*, forma **cuadrada**,
+  **rectangular** (ancho y alto por separado) o **redonda**; redimensionar recorta
+  la geometría al nuevo borde sin borrarla.
 - **Papel redondo**: en *Papel y vista*, o recortando la hoja con el círculo y la
   pluma de corte. Trae su **rejilla radial** (sectores y anillos), **simetría
   alrededor del centro** (lo que se dibuja, borra o cambia con `C` se repite en
   todas las copias, también en espejo) y la herramienta **Círculo** (`O`). Por
   dentro es un polígono de 96 lados: valida, pliega y se exporta como cualquiera.
+- **Pliegues curvos** en cualquier papel: círculos y **óvalos**, sueltos o
+  **concéntricos** con monte y valle alternos (panel *Simetría radial, círculos y
+  óvalos*). Con la pluma de corte, el óvalo recorta la hoja. Una curva no pliega
+  plana, así que no se marca como error: se simula en 3D con física, de forma
+  aproximada. Un óvalo cerrado en una hoja entera apenas se levanta.
 - **Rejilla de construcción por familias** (Fase 7): H/V y **diagonales 45°**;
   cada cruce es un vértice virtual snapeable (nodos y centros de celda), con
   DivNum ×2/÷2. **Ctrl** snapea a cualquier punto de la línea más cercana (como
@@ -154,6 +160,11 @@ dibujo con snapping, el editor ofrece:
   arrastrar re-resuelve fijando lo movido.
 - **Generadores** (menú *Insertar*): Miura, acordeón box-pleating, TreeMaker
   (estrella), waterbomb y, en papel redondo, estrella radial y giro, insertados como geometría **editable**.
+- **Reconstruir desde una imagen** (PNG, JPG, WebP o PDF con una imagen): si no se
+  puede leer tal cual, la app ofrece un **borrador** para revisar. Lee pliegues en
+  cualquier ángulo, discontinuos y curvos, en papel cuadrado, rectangular, redondo
+  o de otra forma. No lee fotos en perspectiva. Medidas y límites en
+  [`docs/plan-importar-imagen.md`](docs/plan-importar-imagen.md).
 - **Proyectos y I/O**: proyecto `.origami`, import/export FOLD 1.2, export SVG,
   autoguardado con recuperación (nativo: archivo; web: `localStorage`).
 - **«Simular en 3D»** (`Enter`): valida el patrón (Kawasaki/Maekawa/rigidez),
