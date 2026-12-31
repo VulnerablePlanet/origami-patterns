@@ -86,6 +86,13 @@ impl Fit {
     }
 }
 
+/// La recta que mejor pasa por los puntos, en el sentido de `like`.
+pub(super) fn fitted(points: &[P], like: P) -> (P, P) {
+    let mut fit = Fit::default();
+    points.iter().for_each(|&p| fit.add(p));
+    fit.line(like)
+}
+
 enum Stage {
     /// Mirando hacia dónde corre la tinta, fila a fila.
     Orient(usize),

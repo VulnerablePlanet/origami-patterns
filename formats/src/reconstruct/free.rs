@@ -52,10 +52,16 @@ impl FreeReader {
         let doubt = super::LEFT_OUT * unexplained + graph.crooked();
         exact::settle(&mut graph, &mut sheet);
         let up = |p: (f64, f64)| (p.0, -p.1);
+        // Lo que acaba en una esquina del papel acaba justo en ella: por una millonésima, el motor
+        // lo daría por fuera.
+        let seated = |p: (f64, f64)| {
+            let near = |c: &&(f64, f64)| (c.0 - p.0).hypot(c.1 - p.1) < 1e-6;
+            up(sheet.corners.iter().find(near).copied().unwrap_or(p))
+        };
         let lines: Vec<Line> = (graph.edges.iter())
             .map(|e| Line {
-                a: up(graph.nodes[e.a].at),
-                b: up(graph.nodes[e.b].at),
+                a: seated(graph.nodes[e.a].at),
+                b: seated(graph.nodes[e.b].at),
                 kind: e.kind,
                 weak: e.weak,
                 curved: e.curved,

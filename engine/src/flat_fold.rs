@@ -288,8 +288,7 @@ pub(crate) fn assignment_star(
 /// vecinos, entre pliegues opuestos: los tres se funden en `a − b + c`) y DOBLECES DE EXTREMO
 /// (segmento extremo no mayor que su vecino: se dobla encima, con cualquier M/V). Arkin, Bender,
 /// Demaine, Demaine, Mitchell, Sethia y Skiena, «When can you fold a map?», CGTA 29 (2004) §3.
-/// Como en [`crimp_foldable`], se prueban TODAS las reducciones disponibles (backtracking
-/// determinista) en vez de confiar en el voraz.
+/// Como en [`crimp_foldable`], vale la primera reducción disponible: ninguna estropea a las demás.
 ///
 /// A diferencia del vértice interior no hay Kawasaki ni paridad: el borde cierra el abanico, y
 /// sin pliegues (`d == 0`) es papel liso. Comprobado contra el resolvedor de capas en tiras y
@@ -543,39 +542,29 @@ fn check_incident_geometry(
 }
 
 /// Reducción 1D abierta de [`border_assignment_foldable`]: `sectors.len() == mountain.len() + 1`.
+/// Se hace la primera reducción que valga, como en [`crimp_foldable`].
 fn open_foldable(sectors: &[f64], mountain: &[bool], tolerance: f64) -> bool {
-    let d = mountain.len();
-    if d == 0 {
-        return true;
-    }
-    // Doblez del extremo izquierdo: el primer segmento no es mayor que su vecino.
-    if sectors[0] - sectors[1] <= tolerance
-        && open_foldable(&sectors[1..], &mountain[1..], tolerance)
-    {
-        return true;
-    }
-    // Doblez del extremo derecho.
-    if sectors[d] - sectors[d - 1] <= tolerance
-        && open_foldable(&sectors[..d], &mountain[..d - 1], tolerance)
-    {
-        return true;
-    }
-    // Crimps: el segmento interior `i` (entre los pliegues `i-1` e `i`).
-    for i in 1..d {
-        let (a, b, c) = (sectors[i - 1], sectors[i], sectors[i + 1]);
-        if b - a > tolerance || b - c > tolerance || mountain[i - 1] == mountain[i] {
-            continue;
-        }
-        let mut s = sectors[..i - 1].to_vec();
-        s.push(a - b + c);
-        s.extend_from_slice(&sectors[i + 2..]);
-        let mut m = mountain[..i - 1].to_vec();
-        m.extend_from_slice(&mountain[i + 1..]);
-        if open_foldable(&s, &m, tolerance) {
-            return true;
+    let (mut s, mut m) = (sectors.to_vec(), mountain.to_vec());
+    while let Some(last) = m.len().checked_sub(1) {
+        if s[0] - s[1] <= tolerance {
+            // Doblez del extremo izquierdo: el primer segmento no es mayor que su vecino.
+            s.remove(0);
+            m.remove(0);
+        } else if s[last + 1] - s[last] <= tolerance {
+            s.pop();
+            m.pop();
+        } else {
+            // Crimp: el segmento interior `i` (entre los pliegues `i-1` e `i`).
+            let crimp = (1..=last).find(|&i| {
+                s[i] - s[i - 1] <= tolerance && s[i] - s[i + 1] <= tolerance && m[i - 1] != m[i]
+            });
+            let Some(i) = crimp else { return false };
+            let merged = s[i - 1] - s[i] + s[i + 1];
+            s.splice(i - 1..=i + 1, [merged]);
+            m.drain(i - 1..=i);
         }
     }
-    false
+    true
 }
 
 /// `|Σ (−1)^i α_i|`. Misma métrica que `KawasakiViolation::residual`.
@@ -680,14 +669,11 @@ fn bounded_equal_run_len(star: &Star, start: usize, tolerance: f64) -> Option<us
 /// luego Kawasaki se preserva por la reducción). Caso base: grado 2 con los dos
 /// sectores iguales y las dos creases del MISMO tipo.
 ///
-/// Se prueban TODOS los crimps disponibles en la carrera de mínimos (backtracking,
-/// en orden ascendente de índice → determinista), no solo el primero. La
-/// literatura describe un algoritmo lineal que crimpa greedy; explorar todas las
-/// opciones es al menos tan completo y evita depender de que "cualquier crimp es
-/// seguro", que es exactamente el punto delicado cuando hay ángulos iguales. El
-/// coste es exponencial en el peor caso (cono con todos los ángulos iguales);
-/// en la práctica el primer crimp casi siempre cierra. LÍMITE DECLARADO, no
-/// escondido.
+/// Se hace el PRIMER crimp que valga, sin volver atrás: si la asignación pliega plano, sigue
+/// plegando tras cualquiera de ellos (Bern y Hayes, «The complexity of flat origami», SODA 1996).
+/// Probarlos todos era exponencial con los ángulos iguales, y el centro de un patrón de radios no
+/// se decidía nunca. Comprobado contra la búsqueda exhaustiva en
+/// `la_primera_reduccion_decide_como_probarlas_todas`.
 ///
 /// Por qué basta con mirar los mínimos GLOBALES: el sector más pequeño tiene que
 /// quedar tapado por sus vecinos en cualquier plegado plano, y el BLB
@@ -696,28 +682,21 @@ fn bounded_equal_run_len(star: &Star, start: usize, tolerance: f64) -> Option<us
 /// `len+1` creases delimitadoras fueran iguales, `|M − V| = len+1 ≥ 2 > 1`,
 /// contradiciendo el lema).
 fn crimp_foldable(star: &Star, tolerance: f64) -> bool {
-    let d = star.degree();
-    if d == 0 || !d.is_multiple_of(2) {
+    let mut star = star.clone();
+    if star.degree() == 0 || !star.degree().is_multiple_of(2) {
         return false;
     }
-    if d == 2 {
-        let equal = (star.sectors[0] - star.sectors[1]).abs() <= tolerance;
-        let same = star.mountain[0] == star.mountain[1];
-        return equal && same;
+    while star.degree() > 2 {
+        let d = star.degree();
+        let min = star.sectors.iter().copied().fold(f64::INFINITY, f64::min);
+        let next = (0..d).find(|&i| {
+            (star.sectors[i] - min).abs() <= tolerance
+                && star.mountain[i] != star.mountain[(i + 1) % d]
+        });
+        let Some(i) = next else { return false };
+        star = crimp(&star, i);
     }
-    let min = star.sectors.iter().copied().fold(f64::INFINITY, f64::min);
-    for i in 0..d {
-        if (star.sectors[i] - min).abs() > tolerance {
-            continue;
-        }
-        if star.mountain[i] == star.mountain[(i + 1) % d] {
-            continue;
-        }
-        if crimp_foldable(&crimp(star, i), tolerance) {
-            return true;
-        }
-    }
-    false
+    (star.sectors[0] - star.sectors[1]).abs() <= tolerance && star.mountain[0] == star.mountain[1]
 }
 
 /// Crimpa el sector `i`: elimina las creases `k_i` y `k_{i+1}` y funde los
@@ -757,6 +736,107 @@ mod tests {
     fn contar_por_mascara(sectors: &[f64]) -> usize {
         let d = sectors.len();
         (0u32..(1u32 << d)).filter(|&m| assignment_foldable(sectors, m, TOL)).count()
+    }
+
+    /// La búsqueda con vuelta atrás por TODAS las reducciones, para comparar.
+    fn cerrado_exhaustivo(star: &Star) -> bool {
+        let d = star.degree();
+        if d == 2 {
+            return (star.sectors[0] - star.sectors[1]).abs() <= TOL
+                && star.mountain[0] == star.mountain[1];
+        }
+        let min = star.sectors.iter().copied().fold(f64::INFINITY, f64::min);
+        (0..d)
+            .filter(|&i| (star.sectors[i] - min).abs() <= TOL)
+            .filter(|&i| star.mountain[i] != star.mountain[(i + 1) % d])
+            .any(|i| cerrado_exhaustivo(&crimp(star, i)))
+    }
+
+    /// Reparte `total` en `n` sectores enteros de 1 a 4.
+    fn repartos(n: usize, total: usize) -> Vec<Vec<usize>> {
+        if n == 0 {
+            return if total == 0 { vec![vec![]] } else { vec![] };
+        }
+        (1..=total.min(4))
+            .flat_map(|x| {
+                repartos(n - 1, total - x).into_iter().map(move |r| [vec![x], r].concat())
+            })
+            .collect()
+    }
+
+    /// GARANTIZA que quedarse con la primera reducción decide lo mismo que probarlas todas: en
+    /// TODOS los vértices de hasta 8 pliegues con ángulos enteros de 1 a 4 (llenos de empates).
+    #[test]
+    fn la_primera_reduccion_decide_como_probarlas_todas() {
+        let (mut si, mut no) = (0, 0);
+        for medio in 2..=4 {
+            for total in medio..=8 {
+                let mitades = repartos(medio, total);
+                for (a, b) in mitades.iter().flat_map(|a| mitades.iter().map(move |b| (a, b))) {
+                    let sectors: Vec<f64> =
+                        a.iter().zip(b).flat_map(|(&x, &y)| [x as f64, y as f64]).collect();
+                    for m in 0u32..1 << (2 * medio) {
+                        let mountain = (0..2 * medio).map(|i| m & (1 << i) != 0).collect();
+                        let star = Star {
+                            ids: (0..2 * medio).collect(),
+                            mountain,
+                            sectors: sectors.clone(),
+                        };
+                        let bien = cerrado_exhaustivo(&star);
+                        assert_eq!(crimp_foldable(&star, TOL), bien, "{sectors:?} {m:b}");
+                        *(if bien { &mut si } else { &mut no }) += 1;
+                    }
+                }
+            }
+        }
+        assert!(si > 1000 && no > 1000, "{si} {no}");
+    }
+
+    /// Lo mismo para el abanico del borde.
+    fn abierto_exhaustivo(s: &[f64], m: &[bool]) -> bool {
+        let d = m.len();
+        d == 0
+            || (s[0] - s[1] <= TOL && abierto_exhaustivo(&s[1..], &m[1..]))
+            || (s[d] - s[d - 1] <= TOL && abierto_exhaustivo(&s[..d], &m[..d - 1]))
+            || (1..d).any(|i| {
+                s[i] - s[i - 1] <= TOL && s[i] - s[i + 1] <= TOL && m[i - 1] != m[i] && {
+                    let t = [&s[..i - 1], &[s[i - 1] - s[i] + s[i + 1]], &s[i + 2..]].concat();
+                    abierto_exhaustivo(&t, &[&m[..i - 1], &m[i + 1..]].concat())
+                }
+            })
+    }
+
+    #[test]
+    fn en_el_borde_la_primera_reduccion_decide_como_probarlas_todas() {
+        let (mut si, mut no) = (0, 0);
+        for d in 1u32..=6 {
+            for caso in 0..4u32.pow(d + 1) {
+                let s: Vec<f64> = (0..=d).map(|i| f64::from(caso / 4u32.pow(i) % 4 + 1)).collect();
+                for mascara in 0u32..1 << d {
+                    let m: Vec<bool> = (0..d).map(|i| mascara & (1 << i) != 0).collect();
+                    let bien = abierto_exhaustivo(&s, &m);
+                    assert_eq!(open_foldable(&s, &m, TOL), bien, "{s:?} {m:?}");
+                    *(if bien { &mut si } else { &mut no }) += 1;
+                }
+            }
+        }
+        assert!(si > 1000 && no > 1000, "{si} {no}");
+    }
+
+    /// GARANTIZA que un vértice con muchos pliegues iguales (el centro de un patrón de radios) se
+    /// decide al momento: probando todas las reducciones no se acababa nunca.
+    #[test]
+    fn un_centro_con_muchos_radios_iguales_se_decide_al_momento() {
+        for d in [16usize, 32, 96] {
+            let estrella = |montes: usize| Star {
+                ids: (0..d).collect(),
+                // Alternos, con el sobrante de montes seguido.
+                mountain: (0..d).map(|i| i % 2 == 0 || i / 2 < montes - d / 2).collect(),
+                sectors: vec![2.0 * PI / d as f64; d],
+            };
+            assert!(crimp_foldable(&estrella(d / 2 + 1), TOL), "{d} radios");
+            assert!(!crimp_foldable(&estrella(d / 2 + 2), TOL), "{d} radios con un monte de más");
+        }
     }
 
     #[test]

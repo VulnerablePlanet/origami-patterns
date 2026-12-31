@@ -1,14 +1,13 @@
 //! Import SVG → `CreasePattern` (alcance MINIMO UTIL, decidido con el
-//! usuario): rectas, color de trazo y transformaciones. Cierra el circulo del
+//! usuario): rectas, curvas, color de trazo y transformaciones. Cierra el circulo del
 //! export de [`crate::svg`] y abre la puerta a los patrones dibujados en
 //! Inkscape o Illustrator.
 //!
 //! ## Limites DECLARADOS
 //!
-//! - **Solo rectas.** Una curva Bezier no es un pliegue para el motor de este
-//!   proyecto, y aplanarla en silencio inventaria geometria. Se reporta, y el
-//!   `path` que la contiene se descarta ENTERO: media geometria es peor que
-//!   ninguna, porque parece correcta.
+//! - **Una curva entra como una cadena de tramos cortos** ([`crate::curves`]),
+//!   y se dice: el papel se simula curvado, pero un pliegue curvo nunca queda
+//!   plano. Las marcas y los logotipos se quedan fuera, y tambien se dice.
 //! - **El eje `y` se INVIERTE**, y DESPUES de transformar. En SVG crece hacia
 //!   abajo y en el documento hacia arriba ([`crate::svg`] emite un volteo al
 //!   exportar); sin deshacerlo el patron entraria REFLEJADO, que es un error
@@ -29,6 +28,8 @@
 use std::collections::HashMap;
 
 use engine::cp::{Crease, CreaseAssignment, CreasePattern, Vertex};
+
+use crate::curves::{self, Cubic, Drawn, P};
 
 /// Distancia MAXIMA (euclidea en RGB normalizado a `[0,1]`) a la que un trazo
 /// se acepta como uno de los colores de la leyenda.
@@ -61,8 +62,10 @@ pub enum SvgNote {
     /// borde, y alguno podria ser una montana. El negro continuo es ambiguo
     /// —borde y montana se dibujan igual— y eso se dice, no se adivina.
     DashConvention,
-    /// Un `path` con comandos de CURVA (`C S Q T A`). Se descarta entero.
-    CurvedPath { command: char },
+    /// `count` pliegue(s) CURVOS, que entran como cadenas de tramos cortos.
+    CurvedCreases { count: usize },
+    /// `count` curva(s) que no son pliegues: diminutas o negras sueltas.
+    CurvesIgnored { count: usize },
     /// Una funcion de `transform` fuera de alcance (`skewX`, `skewY`).
     UnsupportedTransform { name: String },
     /// Ni una montana ni un valle: todo el patron entro como borde. Es lo que
@@ -332,10 +335,42 @@ fn num(node: roxmltree::Node, name: &str) -> Option<f64> {
 }
 
 /// Los numeros de un `points`, un `d` o los argumentos de un `transform`, en
-/// orden. Separadores: espacios, comas y saltos de linea, que SVG admite
-/// mezclados.
+/// orden. SVG no exige separador donde un numero no puede seguir: `10-5` y
+/// `.5.5` son dos cada uno, y asi los escriben Inkscape e Illustrator.
 fn numbers(raw: &str) -> Vec<f64> {
-    raw.split(|c: char| c.is_whitespace() || c == ',').filter_map(|t| t.parse().ok()).collect()
+    numbers_with(raw, |_| false)
+}
+
+/// Como [`numbers`], pero los que dice `flag` (por su puesto) son una sola cifra: en un arco,
+/// `0120` es 0, 1 y 20.
+fn numbers_with(raw: &str, flag: impl Fn(usize) -> bool) -> Vec<f64> {
+    let mut out: Vec<f64> = Vec::new();
+    let mut token = String::new();
+    let flush = |token: &mut String, out: &mut Vec<f64>| {
+        out.extend(token.parse::<f64>().ok());
+        token.clear();
+    };
+    for c in raw.chars() {
+        let exponent = token.contains(['e', 'E']);
+        let goes_on = match c {
+            '0'..='9' => true,
+            '+' | '-' => token.ends_with(['e', 'E']),
+            '.' => !token.contains('.') && !exponent,
+            'e' | 'E' => !exponent && token.ends_with(|c: char| c.is_ascii_digit() || c == '.'),
+            _ => false,
+        };
+        if !goes_on {
+            flush(&mut token, &mut out);
+        }
+        if goes_on || matches!(c, '+' | '-' | '.') {
+            token.push(c);
+        }
+        if token.len() == 1 && matches!(c, '0' | '1') && flag(out.len()) {
+            flush(&mut token, &mut out);
+        }
+    }
+    flush(&mut token, &mut out);
+    out
 }
 
 /// Un aviso por MOTIVO, no uno por segmento: cincuenta rectas grises son un
@@ -423,10 +458,14 @@ fn chain_points(points: &[(f64, f64)], close: bool) -> Vec<Straight> {
 fn path_groups(d: &str) -> Vec<(char, Vec<f64>)> {
     let mut groups: Vec<(char, Vec<f64>)> = Vec::new();
     let mut current: Option<(char, String)> = None;
+    let read = |cmd: char, args: &str| {
+        numbers_with(args, |i| cmd.eq_ignore_ascii_case(&'a') && matches!(i % 7, 3 | 4))
+    };
     for ch in d.chars() {
-        if ch.is_ascii_alphabetic() {
+        // La `e` no es un comando: es el exponente de un numero.
+        if ch.is_ascii_alphabetic() && !matches!(ch, 'e' | 'E') {
             if let Some((cmd, args)) = current.take() {
-                groups.push((cmd, numbers(&args)));
+                groups.push((cmd, read(cmd, &args)));
             }
             current = Some((ch, String::new()));
         } else if let Some((_, args)) = current.as_mut() {
@@ -434,98 +473,109 @@ fn path_groups(d: &str) -> Vec<(char, Vec<f64>)> {
         }
     }
     if let Some((cmd, args)) = current {
-        groups.push((cmd, numbers(&args)));
+        groups.push((cmd, read(cmd, &args)));
     }
     groups
 }
 
-/// Las rectas de un `d`, o el comando de CURVA que descarta el path entero.
+/// Lo que dibuja un `d`, con todos los comandos de SVG, absolutos y relativos.
 ///
-/// Soporta `M L H V Z`, absolutos y relativos. Un par de coordenadas suelto
-/// tras una `M` es un `L` implicito: lo dice la spec de SVG y lo emiten los
-/// editores.
-fn path_segments(d: &str) -> Result<Vec<Straight>, char> {
-    let mut segs: Vec<Straight> = Vec::new();
+/// Un par de coordenadas suelto tras una `M` es un `L` implicito: lo dice la
+/// spec de SVG y lo emiten los editores.
+fn path_shape(d: &str) -> Drawn {
+    let mut out = Drawn::default();
     let mut cur = (0.0_f64, 0.0_f64);
     let mut start = cur;
+    // El control que reflejan `S` y `T`: el ultimo de la curva anterior, si era de su clase.
+    let mut control: Option<(char, P)> = None;
     for (cmd, args) in path_groups(d) {
-        let rel = cmd.is_lowercase();
-        match cmd.to_ascii_uppercase() {
-            'C' | 'S' | 'Q' | 'T' | 'A' => return Err(cmd),
-            'M' => {
-                for (i, pair) in args.chunks_exact(2).enumerate() {
-                    let p =
-                        if rel { (cur.0 + pair[0], cur.1 + pair[1]) } else { (pair[0], pair[1]) };
-                    if i == 0 {
-                        start = p;
-                    } else {
-                        segs.push((cur, p)); // par suelto tras M = L implicito
-                    }
-                    cur = p;
-                }
-            }
-            'L' => {
-                for pair in args.chunks_exact(2) {
-                    let p =
-                        if rel { (cur.0 + pair[0], cur.1 + pair[1]) } else { (pair[0], pair[1]) };
-                    segs.push((cur, p));
-                    cur = p;
-                }
-            }
-            'H' => {
-                for &a in &args {
-                    let p = if rel { (cur.0 + a, cur.1) } else { (a, cur.1) };
-                    segs.push((cur, p));
-                    cur = p;
-                }
-            }
-            'V' => {
-                for &a in &args {
-                    let p = if rel { (cur.0, cur.1 + a) } else { (cur.0, a) };
-                    segs.push((cur, p));
-                    cur = p;
-                }
-            }
+        let kind = cmd.to_ascii_uppercase();
+        let size = match kind {
+            'M' | 'L' | 'T' => 2,
+            'H' | 'V' => 1,
+            'S' | 'Q' => 4,
+            'C' => 6,
+            'A' => 7,
             'Z' => {
                 if cur != start {
-                    segs.push((cur, start));
+                    out.lines.push((cur, start));
                 }
-                cur = start;
+                (cur, control) = (start, None);
+                continue;
             }
-            _ => {}
+            _ => continue,
+        };
+        for (i, v) in args.chunks_exact(size).enumerate() {
+            let base = if cmd.is_lowercase() { cur } else { (0.0, 0.0) };
+            let at = |k: usize| (base.0 + v[k], base.1 + v[k + 1]);
+            let mirrored = |of: &str| match control {
+                Some((k, p)) if of.contains(k) => (2.0 * cur.0 - p.0, 2.0 * cur.1 - p.1),
+                _ => cur,
+            };
+            let to = match kind {
+                'H' => (base.0 + v[0], cur.1),
+                'V' => (cur.0, base.1 + v[0]),
+                _ => at(size - 2),
+            };
+            let mut last = None;
+            match kind {
+                'M' if i == 0 => start = to,
+                'M' | 'L' | 'H' | 'V' => out.lines.push((cur, to)),
+                'C' | 'S' => {
+                    let (a, b) = if kind == 'C' { (at(0), at(2)) } else { (mirrored("CS"), at(0)) };
+                    out.cubic([cur, a, b, to]);
+                    last = Some((kind, b));
+                }
+                'Q' | 'T' => {
+                    let q = if kind == 'Q' { at(0) } else { mirrored("QT") };
+                    let toward = |p: P| (p.0 + (q.0 - p.0) / 1.5, p.1 + (q.1 - p.1) / 1.5);
+                    out.cubic([cur, toward(cur), toward(to), to]);
+                    last = Some((kind, q));
+                }
+                _ => {
+                    let arc = curves::arc(cur, (v[0], v[1]), v[2], v[3] != 0.0, v[4] != 0.0, to);
+                    arc.into_iter().for_each(|c| out.cubic(c));
+                }
+            }
+            (cur, control) = (to, last);
         }
     }
-    Ok(segs)
+    out
 }
 
-/// La geometria RECTA de un elemento, si es una forma que sepamos leer.
-fn geometry_of(node: roxmltree::Node, notes: &mut Vec<SvgNote>) -> Option<Vec<Straight>> {
+/// La geometria de un elemento, si es una forma que sepamos leer.
+fn geometry_of(node: roxmltree::Node) -> Option<Drawn> {
+    let straight = |lines| Some(Drawn { lines, ..Drawn::default() });
+    let round = |rx: f64, ry: f64| {
+        let center = (num(node, "cx").unwrap_or(0.0), num(node, "cy").unwrap_or(0.0));
+        let curves = vec![curves::ellipse(center, rx, ry)];
+        (rx > 0.0 && ry > 0.0).then(|| Drawn { curves, ..Drawn::default() })
+    };
     match node.tag_name().name() {
         "line" => {
             let (x1, y1) = (num(node, "x1")?, num(node, "y1")?);
             let (x2, y2) = (num(node, "x2")?, num(node, "y2")?);
-            Some(vec![((x1, y1), (x2, y2))])
+            straight(vec![((x1, y1), (x2, y2))])
         }
         "polyline" | "polygon" => {
             let pts: Vec<(f64, f64)> = numbers(node.attribute("points").unwrap_or_default())
                 .chunks_exact(2)
                 .map(|c| (c[0], c[1]))
                 .collect();
-            Some(chain_points(&pts, node.tag_name().name() == "polygon"))
+            straight(chain_points(&pts, node.tag_name().name() == "polygon"))
         }
         // `rect` es como Inkscape dibuja el contorno del papel.
         "rect" => {
             let (x, y) = (num(node, "x")?, num(node, "y")?);
             let (w, h) = (num(node, "width")?, num(node, "height")?);
-            Some(chain_points(&[(x, y), (x + w, y), (x + w, y + h), (x, y + h)], true))
+            straight(chain_points(&[(x, y), (x + w, y), (x + w, y + h), (x, y + h)], true))
         }
-        "path" => match path_segments(node.attribute("d").unwrap_or_default()) {
-            Ok(segs) => Some(segs),
-            Err(command) => {
-                push_unique(notes, SvgNote::CurvedPath { command });
-                None
-            }
-        },
+        "circle" => {
+            let r = num(node, "r")?;
+            round(r, r)
+        }
+        "ellipse" => round(num(node, "rx")?, num(node, "ry")?),
+        "path" => Some(path_shape(node.attribute("d").unwrap_or_default())),
         _ => None,
     }
 }
@@ -541,6 +591,8 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
         .map_err(|e| SvgError::Xml(e.to_string()))?;
     let mut notes: Vec<SvgNote> = Vec::new();
     let mut segments: Vec<ColoredSeg> = Vec::new();
+    let mut curvas: Vec<(Vec<Cubic>, CreaseAssignment)> = Vec::new();
+    let mut hay_curvas = false;
     // Contadores de los avisos de CONTENIDO (ver `SvgContentNote`).
     let mut images = 0usize;
     let mut partial_opacity = 0usize;
@@ -559,13 +611,14 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
             images += 1;
             continue;
         }
-        // La GEOMETRIA primero: si el elemento no es una forma recta que
+        // La GEOMETRIA primero: si el elemento no es una forma que
         // sepamos leer, su color no se mira — asi un `<text>` gris no genera un
         // aviso de trazo desconocido.
-        let Some(geom) = geometry_of(node, &mut notes) else { continue };
+        let Some(geom) = geometry_of(node) else { continue };
         if geom.is_empty() {
             continue;
         }
+        hay_curvas |= !geom.curves.is_empty();
         let Some(raw) = stroke_of(node) else { continue };
         // El GUION manda sobre el color: un contorno de papel jamas se dibuja
         // discontinuo, asi que un trazo negro a rayas es un valle, no un borde.
@@ -596,12 +649,14 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
                     partial_opacity += 1;
                 }
                 let t = effective_transform(node, &mut notes);
-                for (p, q) in geom {
-                    // Transformar PRIMERO y voltear el eje `y` DESPUES: la
-                    // matriz esta en coordenadas de SVG (ver el modulo).
-                    let (p, q) = (t.apply(p), t.apply(q));
-                    segments.push(((p.0, -p.1), (q.0, -q.1), a));
-                }
+                // Transformar PRIMERO y voltear el eje `y` DESPUES: la
+                // matriz esta en coordenadas de SVG (ver el modulo).
+                let geom = geom.map(|p| {
+                    let p = t.apply(p);
+                    (p.0, -p.1)
+                });
+                segments.extend(geom.lines.into_iter().map(|(p, q)| (p, q, a)));
+                curvas.extend(geom.curves.into_iter().map(|c| (c, a)));
             }
             Some(Meaning::Unsupported) => {
                 push_unique(&mut notes, SvgNote::UnsupportedStroke { color: raw })
@@ -610,14 +665,36 @@ pub fn parse(text: &str) -> Result<SvgOutcome, SvgError> {
         }
     }
 
+    // Las curvas, cuando ya se sabe que las toca.
+    {
+        let rectas: Vec<Straight> = segments.iter().map(|s| (s.0, s.1)).collect();
+        let entradas: Vec<(&[Cubic], bool)> =
+            curvas.iter().map(|(c, a)| (&c[..], *a == CreaseAssignment::Border)).collect();
+        let (mut pliegues, mut fuera) = (0, 0);
+        for (tramos, (_, a)) in curves::straighten(&entradas, &rectas).into_iter().zip(&curvas) {
+            let Some(tramos) = tramos else {
+                fuera += 1;
+                continue;
+            };
+            pliegues +=
+                usize::from(matches!(a, CreaseAssignment::Mountain | CreaseAssignment::Valley));
+            segments.extend(tramos.into_iter().map(|(p, q)| (p, q, *a)));
+        }
+        if pliegues > 0 {
+            notes.push(SvgNote::CurvedCreases { count: pliegues });
+        }
+        if fuera > 0 {
+            notes.push(SvgNote::CurvesIgnored { count: fuera });
+        }
+    }
+
     if segments.is_empty() {
-        // Sin rectas: si hay imagen, es una foto envuelta en XML y se dice; si
+        // Sin trazos: si hay imagen, es una foto envuelta en XML y se dice; si
         // hay curvas, es una imagen vectorizada (potrace).
         if images > 0 {
             return Err(SvgError::EmbeddedImageOnly { count: images });
         }
-        let curvas = notes.iter().any(|n| matches!(n, SvgNote::CurvedPath { .. }));
-        return Err(if curvas { SvgError::TracedImage } else { SvgError::NoSegments });
+        return Err(if hay_curvas { SvgError::TracedImage } else { SvgError::NoSegments });
     }
     let mut content_notes = Vec::new();
     if images > 0 {
@@ -794,30 +871,150 @@ mod tests {
         assert_eq!(bordes.count(), 4, "el poligono de 4 puntos CIERRA: 4 lados");
     }
 
-    /// GARANTIZA que un `path` de tramos rectos se lee y que una CURVA se
-    /// reporta en vez de aplanarse en silencio. Aplanar una Bezier inventaria
-    /// pliegues que el autor no dibujo, y el motor de este proyecto no pliega
-    /// curvas.
     #[test]
-    fn un_path_recto_se_lee_y_una_curva_se_reporta() {
+    fn un_path_recto_se_lee() {
         let recto = r##"<svg xmlns="http://www.w3.org/2000/svg">
             <path d="M 0 0 L 1 0 L 1 1 Z" stroke="#ff0000"/>
         </svg>"##;
         let out = parse(recto).expect("importa");
         assert_eq!(out.cp.creases.len(), 3, "M-L-L-Z son 3 rectas (la Z cierra)");
         assert!(out.notes.is_empty(), "sin curvas no hay nada que avisar: {:?}", out.notes);
+    }
 
-        let curvo = r##"<svg xmlns="http://www.w3.org/2000/svg">
-            <path d="M 0 0 L 1 0" stroke="#ff0000"/>
-            <path d="M 0 0 C 0.5 1 1 1 1 0" stroke="#ff0000"/>
-        </svg>"##;
-        let out = parse(curvo).expect("la recta entra aunque haya una curva");
-        assert_eq!(out.cp.creases.len(), 1, "solo la recta");
-        assert!(
-            out.notes.iter().any(|n| matches!(n, SvgNote::CurvedPath { .. })),
-            "la curva se DICE: {:?}",
-            out.notes
+    /// El patrón de un SVG con `dentro`, abierto en el editor.
+    fn en_el_editor(dentro: &str) -> (SvgOutcome, editor_core::document::EditorDocument) {
+        use editor_core::import::{
+            document_from_crease_pattern_with, ImportOptions, PaperFallback,
+        };
+        let out = parse(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{dentro}</svg>"#))
+            .expect("importa");
+        let options = ImportOptions {
+            grid_divisions: 8,
+            paper_fallback: PaperFallback::BoundingBox,
+            roles: None,
+        };
+        let doc = document_from_crease_pattern_with(&out.cp, &options).expect("se abre").document;
+        (out, doc)
+    }
+
+    /// Las distancias de los extremos de los pliegues de una clase a un punto.
+    fn radios(out: &SvgOutcome, clase: CreaseAssignment, centro: (f64, f64)) -> Vec<f64> {
+        (out.cp.creases.iter().filter(|c| c.assignment == clase))
+            .flat_map(|c| [c.v0, c.v1])
+            .map(|v| out.cp.vertices[v].position)
+            .map(|p| (p.x - centro.0).hypot(p.y - centro.1))
+            .collect()
+    }
+
+    /// GARANTIZA que un papel redondo con un anillo y sus radios entra entero: el contorno es un
+    /// papel redondo, el anillo son tramos con un vértice en cada radio y el motor lo acepta.
+    #[test]
+    fn un_papel_redondo_con_un_anillo_entra_entero() {
+        let mut dentro = String::from(
+            r##"<circle cx="50" cy="50" r="50" stroke="black"/>
+                <circle cx="50" cy="50" r="30" stroke="#ff0000" fill="none"/>"##,
         );
+        for k in 0..10 {
+            let (s, c) = (k as f64 * 36.0 + 7.0).to_radians().sin_cos();
+            // Unos radios de una pieza y otros partidos en el anillo.
+            let tramos: &[(f64, f64)] =
+                if k % 2 == 0 { &[(0.0, 50.0)] } else { &[(0.0, 30.0), (30.0, 50.0)] };
+            for (a, b) in tramos {
+                dentro += &format!(
+                    r##"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="#0000ff"/>"##,
+                    50.0 + a * c,
+                    50.0 + a * s,
+                    50.0 + b * c,
+                    50.0 + b * s
+                );
+            }
+        }
+        let (out, doc) = en_el_editor(&dentro);
+        assert!(out.notes.contains(&SvgNote::CurvedCreases { count: 1 }), "{:?}", out.notes);
+        for r in radios(&out, CreaseAssignment::Mountain, (50.0, -50.0)) {
+            assert!((r - 30.0).abs() < 1e-3, "un punto del anillo a {r}");
+        }
+        assert!(editor_core::round::circle_of(&doc.paper_outline()).is_some(), "papel redondo");
+        let cp = doc.to_crease_pattern().expect("el motor lo acepta");
+        assert_eq!(cp.faces.len(), 20, "diez gajos partidos por el anillo");
+        let cruces =
+            (cp.vertices.iter().enumerate()).filter(|(v, _)| cp.vertex_star(*v).len() == 4).count();
+        assert_eq!(cruces, 10, "cada radio cruza el anillo en UN vértice");
+    }
+
+    /// GARANTIZA que cada forma de escribir la misma curva da la misma curva: media
+    /// circunferencia de radio 10 con centro en (10, 0).
+    #[test]
+    fn todas_las_formas_de_escribir_un_arco_se_leen() {
+        for d in [
+            "M0,0 A10,10 0 0 1 20,0",
+            "M0 0a10 10 0 0120 0",
+            "m0,0a10,10,0,0,1,10-10a10,10,0,0,1,10,10",
+            "M0,0 C0,-5.5228475 4.4771525,-10 10,-10 S20,-5.5228475 20,0",
+            "M0 0c0-5.5228475 4.4771525-10 10-10s10 4.4771525 10 10",
+            "M0 0c0-5.5228475 4.4771525-1e1 10-1e1s10 4.4771525 10 10",
+        ] {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg"><path d="{d}" stroke="red"/></svg>"##
+            );
+            let out = parse(&svg).unwrap_or_else(|e| panic!("{d}: {e}"));
+            let r = radios(&out, CreaseAssignment::Mountain, (10.0, 0.0));
+            assert!(r.iter().all(|r| (r - 10.0).abs() < 5e-3), "{d}: {r:?}");
+            assert_eq!(out.cp.creases.len(), 24, "{d}: media vuelta son 24 tramos");
+            let arriba = out.cp.vertices.iter().map(|v| v.position.y).fold(f64::MIN, f64::max);
+            assert!((arriba - 10.0).abs() < 5e-3, "{d}: por arriba, no por abajo ({arriba})");
+        }
+        // Cuadráticas: la parábola y = x(20 − x)/20, en una pieza y en dos con `T`.
+        for d in ["M0 0Q10-10 20 0", "M0 0q5-5 10-5t10 5"] {
+            let svg = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg"><path d="{d}" stroke="red"/></svg>"##
+            );
+            let out = parse(&svg).unwrap_or_else(|e| panic!("{d}: {e}"));
+            assert!(out.cp.creases.len() > 8, "{d}");
+            for v in &out.cp.vertices {
+                let (x, y) = (v.position.x, v.position.y);
+                assert!((y - x * (20.0 - x) / 20.0).abs() < 1e-2, "{d}: ({x}, {y})");
+            }
+        }
+    }
+
+    /// GARANTIZA que una elipse girada se lee en su sitio, y que un `path` que mezcla rectas y
+    /// curvas conserva las dos cosas.
+    #[test]
+    fn elipse_girada_y_path_mixto() {
+        let (out, _) = en_el_editor(
+            r##"<rect x="0" y="0" width="100" height="60" stroke="black"/>
+                <ellipse cx="50" cy="30" rx="40" ry="20" stroke="blue" transform="rotate(90 50 30) scale(.5) translate(50 30)"/>
+                <path d="M0 10H20C30 10 30 50 20 50H0" stroke="red"/>"##,
+        );
+        for c in out.cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Valley) {
+            let p = out.cp.vertices[c.v0].position;
+            let e = ((p.x - 50.0) / 10.0).powi(2) + ((p.y + 30.0) / 20.0).powi(2);
+            assert!((e - 1.0).abs() < 1e-2, "({}, {}) no está en la elipse", p.x, p.y);
+        }
+        let montes: Vec<_> =
+            out.cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Mountain).collect();
+        let rectas = montes.iter().filter(|c| {
+            (out.cp.vertices[c.v0].position - out.cp.vertices[c.v1].position).norm() > 19.9
+        });
+        assert_eq!(rectas.count(), 2);
+        assert!(montes.len() > 12);
+    }
+
+    /// GARANTIZA que una curva diminuta (la marca de un vértice, un logotipo) no entra como
+    /// pliegue, y que se dice.
+    #[test]
+    fn las_marcas_redondas_no_son_pliegues() {
+        let (out, _) = en_el_editor(
+            r##"<rect x="0" y="0" width="100" height="100" stroke="black"/>
+                <line x1="0" y1="50" x2="100" y2="50" stroke="red"/>
+                <circle cx="50" cy="50" r="0.8" stroke="red"/>
+                <path d="M90 104 c1 0 2 1 2 2 s-1 2 -2 2" stroke="black"/>"##,
+        );
+        let pliegues = out.cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Mountain);
+        assert_eq!(pliegues.count(), 1);
+        assert_eq!(out.cp.creases.len(), 5);
+        assert!(out.notes.contains(&SvgNote::CurvesIgnored { count: 2 }), "{:?}", out.notes);
     }
 
     /// GARANTIZA que el TRAZO distingue montana de valle cuando el color no lo

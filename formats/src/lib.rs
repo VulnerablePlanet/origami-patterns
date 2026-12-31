@@ -48,6 +48,7 @@
 
 pub mod conventions;
 pub mod cp;
+mod curves;
 pub mod detect;
 mod exact_json;
 pub mod fold;

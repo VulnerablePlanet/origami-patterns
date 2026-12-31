@@ -13,7 +13,7 @@ mod banco;
 use banco::curvos::curvos;
 use banco::dibujo::{dibujar, Estilo};
 use banco::medida::medir;
-use banco::patrones::{cuadrado, plegar_hoja, plegar_libre, poligono, Patron, Pliegue};
+use banco::patrones::{cuadrado, paraguas, plegar_hoja, plegar_libre, poligono, Patron, Pliegue};
 use engine::cp::{CreaseAssignment, CreasePattern};
 use formats::raster_import::{decode_png, parse_image, Image, RasterNote};
 use formats::reconstruct::{
@@ -412,6 +412,64 @@ fn se_leen_patrones_sin_rejilla_en_cualquier_papel() {
                 }
             }
         }
+    }
+}
+
+/// Un patrón de radios y anillos parece hecho de círculos, pero pliega plano: los anillos son
+/// polígonos. Se lee con sus vértices, y no como curvas.
+///
+/// LÍMITE DECLARADO: con 32 radios los lados son tan cortos que en un dibujo pequeño, apagado y
+/// comprimido o a rayas se leen los pliegues, pero algún vértice no queda en su sitio.
+#[test]
+fn los_anillos_con_radios_pliegan_plano() {
+    let mut fallos = String::new();
+    for (dibujo, estilo) in estilos_libres() {
+        for (papel, contorno) in [("cuadrado", cuadrado(32)), ("redondo", poligono(96, 32.0))] {
+            for (mitades, radios) in
+                [(3, [13.5, 9.0, 4.0]), (4, [13.5, 9.0, 4.0]), (5, [12.0, 9.0, 6.0])]
+            {
+                let p = paraguas(contorno.clone(), mitades, &radios);
+                let quien = format!("{dibujo}, {papel}, {} radios", 1 << mitades);
+                let Some((m, out, _)) = leer_libre(&p, &estilo) else {
+                    fallos += &format!("{quien}: no se lee\n");
+                    continue;
+                };
+                let pliega = match (mitades, dibujo) {
+                    (5, "pequeño" | "fino apagado JPEG" | "valles a rayas") => true,
+                    // El resolvedor de capas se rinde a veces, pero ningún vértice falla.
+                    (5, _) => m.pliega != Some(false),
+                    _ => m.pliega == Some(true) && !out.curved,
+                };
+                if !(m.hallados > 0.97 && m.sobrantes < 0.01 && pliega) {
+                    fallos += &format!("{quien}: curvas {}, {m:?}\n", out.curved);
+                }
+            }
+        }
+    }
+    assert!(fallos.is_empty(), "\n{fallos}");
+}
+
+/// Los de referencia pliegan de verdad y tienen los anillos pedidos: si no, la prueba de arriba no
+/// diría nada.
+#[test]
+fn el_paraguas_de_referencia_pliega() {
+    use engine::flat_layers::job::{solve_flat_layers, FlatLayers, LayerParams};
+    use engine::planar::{planarize_with_border, Segment};
+    for mitades in [3, 4, 5] {
+        let p = paraguas(poligono(96, 32.0), mitades, &[13.5, 10.0, 6.0]);
+        let trazos: Vec<Segment> = p
+            .pliegues
+            .iter()
+            .map(|c| match c.kind {
+                CreaseAssignment::Mountain => Segment::mountain(c.a, c.b),
+                _ => Segment::valley(c.a, c.b),
+            })
+            .collect();
+        let cp = planarize_with_border(&p.papel, &trazos).expect("planariza");
+        let radios = 1 << mitades;
+        assert_eq!(cp.faces.len(), 4 * radios, "{radios} radios y tres anillos");
+        let capas = solve_flat_layers(&cp, &LayerParams::default());
+        assert!(matches!(capas, Ok(FlatLayers::Solved(_))), "{radios} radios");
     }
 }
 

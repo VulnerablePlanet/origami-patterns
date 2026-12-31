@@ -22,8 +22,8 @@
 //! - **Un PDF que envuelve un ESCANEO no es vectorial.** Se detecta (no hay
 //!   operadores de dibujo) y se rechaza con su motivo, en vez de devolver un
 //!   patron vacio.
-//! - **Las curvas (`c`, `v`, `y`) se reportan y se descartan**, igual que en
-//!   [`crate::svg_import`]: el motor de este proyecto no pliega curvas.
+//! - **Las curvas (`c`, `v`, `y`) entran como cadenas de tramos cortos**, igual
+//!   que en [`crate::svg_import`], y se dice ([`crate::curves`]).
 //! - **El eje `y` NO se invierte.** El origen del PDF ya esta abajo a la
 //!   izquierda, como el del documento — por eso [`crate::pdf`] es el unico
 //!   export que no emite un volteo.
@@ -34,6 +34,7 @@ use engine::assignment::role::CreaseRole;
 use engine::cp::{Crease, CreaseAssignment, CreasePattern, Vertex};
 
 use crate::conventions::{self, Convention, Hue};
+use crate::curves::{self, Cubic, Drawn};
 
 use crate::raster_import::Image;
 use crate::svg_import::Affine;
@@ -51,9 +52,10 @@ pub struct PdfOutcome {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum PdfNote {
-    /// Un trazo con curvas (`c`, `v`, `y`). El motor no pliega curvas: el tramo
-    /// se descarta y se dice, en vez de aplanarlo e inventar geometria.
-    CurvedPath,
+    /// `count` pliegue(s) CURVOS, que entran como cadenas de tramos cortos.
+    CurvedCreases { count: usize },
+    /// `count` curva(s) que no son pliegues: diminutas o negras sueltas (un logotipo).
+    CurvesIgnored { count: usize },
     /// Trazos negros CONTINUOS del interior reclasificados como MONTANA: el
     /// fichero usa el convenio del guion y un contorno de papel son cuatro
     /// lados, no ciento setenta. Se dice porque es una interpretacion, no un
@@ -145,6 +147,8 @@ const COLOR_TOLERANCE: f64 = 0.35;
 /// Un segmento ya clasificado: sus extremos y su asignacion.
 /// Extremos, asignacion leida y clase de COLOR del trazo (de ella sale su rol).
 type ColoredSeg = ((f64, f64), (f64, f64), CreaseAssignment, Hue);
+/// Lo que dice el trazo de una curva.
+type Meaning = (CreaseAssignment, Hue);
 
 /// Estado grafico que nos interesa: la matriz, el color y si el trazo es
 /// discontinuo.
@@ -374,6 +378,8 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     let mut notes: Vec<PdfNote> = Vec::new();
     let mut auxiliares_segs: Vec<((f64, f64), (f64, f64))> = Vec::new();
     let mut segments: Vec<ColoredSeg> = Vec::new();
+    // Las curvas, con lo que significa su trazo; `None` = auxiliar.
+    let mut curvas: Vec<(Vec<Cubic>, Option<Meaning>)> = Vec::new();
     let mut vio_dibujo = false;
 
     for stream in content_streams(bytes) {
@@ -386,8 +392,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
         // porque un relleno (`f`) no es un pliegue.
         let mut current: Option<(f64, f64)> = None;
         let mut start_point: Option<(f64, f64)> = None;
-        let mut pending: Vec<((f64, f64), (f64, f64))> = Vec::new();
-        let mut curva_en_el_trazo = false;
+        let mut pending = Drawn::default();
         // CONTENIDO MARCADO: una pila con un `bool` por secuencia abierta (`BMC`/`BDC` … `EMC`),
         // cierto si esta dentro de la LEYENDA de nuestro propio export ([`crate::pdf::LEGEND_TAG`]).
         // Sus muestras de trazo no son pliegues. Solo cuenta esa etiqueta: el contenido marcado de
@@ -412,8 +417,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                             marcado.pop();
                         }
                         "s" | "S" if en_leyenda => {
-                            pending.clear();
-                            curva_en_el_trazo = false;
+                            pending = Drawn::default();
                             current = None;
                             start_point = None;
                         }
@@ -461,18 +465,25 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                         "l" if nums.len() >= 2 => {
                             let p = st.ctm.apply((nums[nums.len() - 2], nums[nums.len() - 1]));
                             if let Some(a) = current {
-                                pending.push((a, p));
+                                pending.lines.push((a, p));
                             }
                             current = Some(p);
                             vio_dibujo = true;
                         }
                         "c" | "v" | "y" => {
-                            curva_en_el_trazo = true;
-                            if nums.len() >= 2 {
-                                current = Some(
-                                    st.ctm.apply((nums[nums.len() - 2], nums[nums.len() - 1])),
-                                );
+                            let v: Vec<(f64, f64)> =
+                                nums.chunks_exact(2).map(|p| st.ctm.apply((p[0], p[1]))).collect();
+                            let to = v.last().copied();
+                            if let Some(a) = current {
+                                // `v` repite el punto de partida como control, e `y` el de llegada.
+                                match (op.as_str(), &v[..]) {
+                                    ("c", &[.., p, q, b]) => pending.cubic([a, p, q, b]),
+                                    ("v", &[.., q, b]) => pending.cubic([a, a, q, b]),
+                                    ("y", &[.., p, b]) => pending.cubic([a, p, b, b]),
+                                    _ => {}
+                                }
                             }
+                            current = to.or(current);
                             vio_dibujo = true;
                         }
                         "re" if nums.len() >= 4 => {
@@ -485,14 +496,14 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                                 st.ctm.apply((x, y + h)),
                             ];
                             for k in 0..4 {
-                                pending.push((esquinas[k], esquinas[(k + 1) % 4]));
+                                pending.lines.push((esquinas[k], esquinas[(k + 1) % 4]));
                             }
                             vio_dibujo = true;
                         }
                         "h" => {
                             if let (Some(a), Some(s)) = (current, start_point) {
                                 if a != s {
-                                    pending.push((a, s));
+                                    pending.lines.push((a, s));
                                 }
                             }
                             current = start_point;
@@ -501,34 +512,27 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                             if op == "s" {
                                 if let (Some(a), Some(s)) = (current, start_point) {
                                     if a != s {
-                                        pending.push((a, s));
+                                        pending.lines.push((a, s));
                                     }
                                 }
                             }
-                            if curva_en_el_trazo {
-                                if !notes.contains(&PdfNote::CurvedPath) {
-                                    notes.push(PdfNote::CurvedPath);
-                                }
-                            } else if es_auxiliar(&st) {
-                                auxiliares_segs.extend(pending.iter().copied());
-                                pending.clear();
-                            } else {
-                                let kind = classify(&st);
-                                let hue = Hue::from_rgb(st.color);
-                                for (a, b) in pending.drain(..) {
-                                    segments.push((a, b, kind, hue));
-                                }
+                            let trazo = std::mem::take(&mut pending);
+                            let clase = (!es_auxiliar(&st))
+                                .then(|| (classify(&st), Hue::from_rgb(st.color)));
+                            match clase {
+                                None => auxiliares_segs.extend(trazo.lines),
+                                Some((kind, hue)) => segments.extend(
+                                    trazo.lines.into_iter().map(|(a, b)| (a, b, kind, hue)),
+                                ),
                             }
-                            pending.clear();
-                            curva_en_el_trazo = false;
+                            curvas.extend(trazo.curves.into_iter().map(|c| (c, clase)));
                             current = None;
                             start_point = None;
                         }
                         // Rellenos y recortes: no son pliegues, se descarta el
                         // trazo pendiente.
                         "f" | "F" | "f*" | "B" | "B*" | "b" | "b*" | "n" | "W" | "W*" => {
-                            pending.clear();
-                            curva_en_el_trazo = false;
+                            pending = Drawn::default();
                             current = None;
                             start_point = None;
                         }
@@ -544,8 +548,35 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
         }
     }
 
+    // Las curvas, cuando ya se sabe que las toca.
+    {
+        let rectas: Vec<_> = segments.iter().map(|s| (s.0, s.1)).collect();
+        let negra =
+            |c: &Option<(CreaseAssignment, Hue)>| matches!(c, Some((CreaseAssignment::Border, _)));
+        let entradas: Vec<(&[Cubic], bool)> =
+            curvas.iter().map(|(c, clase)| (&c[..], negra(clase))).collect();
+        let (mut pliegues, mut fuera) = (0, 0);
+        for (tramos, (_, clase)) in curves::straighten(&entradas, &rectas).into_iter().zip(&curvas)
+        {
+            match (tramos, clase) {
+                (None, _) => fuera += 1,
+                (Some(tramos), None) => auxiliares_segs.extend(tramos),
+                (Some(tramos), &Some((kind, hue))) => {
+                    pliegues += usize::from(kind != CreaseAssignment::Border);
+                    segments.extend(tramos.into_iter().map(|(a, b)| (a, b, kind, hue)));
+                }
+            }
+        }
+        if pliegues > 0 {
+            notes.push(PdfNote::CurvedCreases { count: pliegues });
+        }
+        if fuera > 0 {
+            notes.push(PdfNote::CurvesIgnored { count: fuera });
+        }
+    }
+
     // Un escaneo trae a menudo rectangulos de fondo y de recorte: son dibujo, pero no lineas.
-    let sin_lineas = segments.is_empty() && auxiliares_segs.is_empty() && notes.is_empty();
+    let sin_lineas = segments.is_empty() && auxiliares_segs.is_empty();
     if !vio_dibujo || sin_lineas {
         return Err(PdfError::NoVectorContent);
     }
@@ -1502,8 +1533,16 @@ mod tests {
     #[test]
     fn un_pdf_que_envuelve_una_imagen_se_lee_como_imagen() {
         use crate::registry::{ImportInput, ImportOutcome, Importer};
+        use engine::planar::SegmentAssignment::{Mountain, Valley};
         use std::io::Write;
-        let doc = editor_core::generators::miura(4, 3, 1.0, 1.0, 0.5).unwrap();
+        let mut doc = editor_core::document::EditorDocument::new(4.0, 4).unwrap();
+        for (a, b, kind) in [
+            ((1.0, 0.0), (1.0, 4.0), Mountain),
+            ((3.0, 0.0), (3.0, 4.0), Valley),
+            ((0.0, 2.0), (4.0, 2.0), Mountain),
+        ] {
+            doc.add_crease(a, b, kind).unwrap();
+        }
         let png = crate::raster::to_png(&doc, &Default::default()).unwrap();
         let image = crate::raster_import::decode_png(&png).unwrap();
         let zip = |data: &[u8]| {
@@ -1536,6 +1575,77 @@ mod tests {
 
         assert!(parse_pdf(&picture(8)).is_err_and(|e| e == PdfError::NoVectorContent));
         assert!(read(&picture(16)).is_err(), "una imagen que no se sabe leer no se adivina");
+    }
+
+    /// Una circunferencia como la escribe cualquier programa: cuatro cúbicas.
+    fn circulo(cx: f64, cy: f64, r: f64) -> String {
+        let k = 0.5522847498 * r;
+        let (e, n, o, s) = (cx + r, cy + r, cx - r, cy - r);
+        format!(
+            "{e} {cy} m {e} {} {} {n} {cx} {n} c {} {n} {o} {} {o} {cy} c \
+             {o} {} {} {s} {cx} {s} c {} {s} {e} {} {e} {cy} c h",
+            cy + k,
+            cx + k,
+            cx - k,
+            cy + k,
+            cy - k,
+            cx - k,
+            cx + k,
+            cy - k
+        )
+    }
+
+    /// GARANTIZA que un PDF con curvas entra entero: papel redondo, un anillo que los radios
+    /// parten donde lo tocan, y las curvas de un logotipo fuera.
+    #[test]
+    fn un_pdf_con_curvas_entra_entero() {
+        use editor_core::import::{
+            document_from_crease_pattern_with, ImportOptions, PaperFallback,
+        };
+        let mut c = format!("0 0 0 RG {} S\n", circulo(50.0, 50.0, 50.0));
+        c += &format!("1 0 0 RG {} S\n0 0 1 RG\n", circulo(50.0, 50.0, 30.0));
+        for k in 0..6 {
+            let (s, x) = (k as f64 * 60.0 + 11.0).to_radians().sin_cos();
+            c += &format!("50 50 m {} {} l S\n", 50.0 + 50.0 * x, 50.0 + 50.0 * s);
+        }
+        c += "0 0 0 RG 101 2 m 102 2 103 3 103 4 c 103 5 102 6 v 101 6 101 5 y S\n";
+        let out = parse_pdf(&pdf_de(&c)).expect("importa");
+        assert!(out.notes.contains(&PdfNote::CurvedCreases { count: 1 }), "{:?}", out.notes);
+        assert!(out.notes.contains(&PdfNote::CurvesIgnored { count: 1 }), "{:?}", out.notes);
+        for c in out.cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Mountain) {
+            for v in [c.v0, c.v1] {
+                let p = out.cp.vertices[v].position;
+                let r = (p.x - 50.0).hypot(p.y - 50.0);
+                assert!((r - 30.0).abs() < 0.03, "un punto del anillo a {r}");
+            }
+        }
+        let options = ImportOptions {
+            grid_divisions: 8,
+            paper_fallback: PaperFallback::BoundingBox,
+            roles: None,
+        };
+        let doc = document_from_crease_pattern_with(&out.cp, &options).expect("se abre").document;
+        assert!(editor_core::round::circle_of(&doc.paper_outline()).is_some(), "papel redondo");
+        let cp = doc.to_crease_pattern().expect("el motor lo acepta");
+        assert_eq!(cp.faces.len(), 12, "seis gajos partidos por el anillo");
+    }
+
+    /// GARANTIZA que `v` e `y`, las cúbicas con un control repetido, se leen como lo que son.
+    #[test]
+    fn las_cubicas_abreviadas_se_leen() {
+        let contorno = "0 0 0 RG 0 0 m 100 0 l 100 100 l 0 100 l h S\n1 0 0 RG ";
+        for (corta, larga) in [
+            ("0 50 m 50 90 100 50 v S\n", "0 50 m 0 50 50 90 100 50 c S\n"),
+            ("0 50 m 50 90 100 50 y S\n", "0 50 m 50 90 100 50 100 50 c S\n"),
+        ] {
+            let leer = |c: &str| {
+                let out = parse_pdf(&pdf_de(&format!("{contorno}{c}"))).expect("importa");
+                out.cp.vertices.iter().map(|v| v.position).collect::<Vec<_>>()
+            };
+            let (a, b) = (leer(corta), leer(larga));
+            assert!(a.len() > 12);
+            assert_eq!(a, b, "{corta}");
+        }
     }
 
     /// GARANTIZA que el color CMYK se lee. Es EL caso real, no un extra.

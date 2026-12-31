@@ -309,6 +309,47 @@ pub fn plegar_libre(papel: Vec<P>, angulo: f64, dobleces: usize, semilla: u64) -
     })
 }
 
+/// Una hoja doblada como un paraguas: `2^mitades` radios y los `radios` de los anillos, de fuera
+/// adentro. De lejos los anillos parecen círculos, pero son polígonos con un vértice en cada radio,
+/// y pliega plano.
+pub fn paraguas(papel: Vec<P>, mitades: u32, radios: &[f64]) -> Patron {
+    let (ancho, alto) = caja(&papel);
+    let centro = (ancho / 2.0, alto / 2.0);
+    let (mut hechos, mut eje_final) = (0, None);
+    plegar(ancho.round() as u32, papel, mitades as usize + radios.len(), 0.0, |caras| {
+        let q = caras[0].plegado(centro);
+        // La bisectriz de lo doblado hasta ahora: la primera vez, toda la vuelta.
+        let puntas: Vec<P> = caras
+            .iter()
+            .flat_map(|c| c.poligono.iter().map(|&p| c.plegado(p)))
+            .map(|p| (p.0 - q.0, p.1 - q.1))
+            .filter(|p| p.0.hypot(p.1) > 1e-6)
+            .collect();
+        let suma = puntas.iter().fold((0.0, 0.0), |s, p| {
+            let r = p.0.hypot(p.1);
+            (s.0 + p.0 / r, s.1 + p.1 / r)
+        });
+        let eje = if hechos == 0 { 0.0 } else { suma.1.atan2(suma.0) };
+        let abertura = puntas.iter().map(|p| {
+            let a = p.1.atan2(p.0) - eje;
+            a.sin().atan2(a.cos())
+        });
+        let (lo, hi) = abertura.fold((0.0f64, 0.0f64), |(lo, hi), a| (lo.min(a), hi.max(a)));
+        let mut medio = if hechos == 0 { 0.0 } else { eje + (lo + hi) / 2.0 };
+        if hechos >= mitades {
+            // Lo que asoma al doblar un anillo no tuerce los siguientes.
+            medio = *eje_final.get_or_insert(medio);
+        }
+        let (s, c) = medio.sin_cos();
+        let (n, d) = match radios.get((hechos as usize).wrapping_sub(mitades as usize)) {
+            Some(r) => ((c, s), *r),
+            None => ((-s, c), 0.0),
+        };
+        hechos += 1;
+        Some((n, n.0 * q.0 + n.1 * q.1 + d))
+    })
+}
+
 /// Un polígono regular de `lados` lados y `ancho` de caja, con la caja en el origen.
 pub fn poligono(lados: usize, ancho: f64) -> Vec<P> {
     let puntos: Vec<P> = (0..lados)

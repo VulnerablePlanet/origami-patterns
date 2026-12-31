@@ -122,12 +122,21 @@ pub(crate) fn import_cp_forced(input: &ImportInput<'_>) -> Result<PatternImport,
 // SVG
 // ---------------------------------------------------------------------------
 
+fn curved_creases_text(count: usize) -> String {
+    format!(
+        "{count} pliegue(s) curvo(s) importados como tramos cortos: se simulan en 3D, pero un pliegue curvo nunca queda plano"
+    )
+}
+
+fn curves_ignored_text(count: usize) -> String {
+    format!("{count} curva(s) sueltas o diminutas ignoradas: son marcas o adornos, no pliegues")
+}
+
 fn svg_note_text(n: &crate::svg_import::SvgNote) -> String {
     use crate::svg_import::SvgNote;
     match n {
-        SvgNote::CurvedPath { command } => format!(
-            "un path con curvas (comando {command}) se descarto entero: el motor no pliega curvas"
-        ),
+        SvgNote::CurvedCreases { count } => curved_creases_text(*count),
+        SvgNote::CurvesIgnored { count } => curves_ignored_text(*count),
         SvgNote::UnknownStroke { color } => {
             format!("trazos de color no reconocido ignorados ({color})")
         }
@@ -174,9 +183,8 @@ impl Importer for SvgImporter {
 fn pdf_note_text(n: &crate::pdf_import::PdfNote) -> Option<String> {
     use crate::pdf_import::PdfNote;
     let texto = match n {
-        PdfNote::CurvedPath => {
-            "un trazo con curvas se descarto entero: el motor no pliega curvas".to_string()
-        }
+        PdfNote::CurvedCreases { count } => curved_creases_text(*count),
+        PdfNote::CurvesIgnored { count } => curves_ignored_text(*count),
         PdfNote::PrunedAnnotation { count } => format!(
             "{count} trazo(s) sueltos ignorados (firma, pie o anotacion, no son papel)"
         ),
@@ -362,7 +370,7 @@ mod tests {
     fn nota_no_mv_sin_mensaje() {
         let nota = PdfNote::AssignmentNotMountainValley { degree_four: 196, maekawa_ok: 0 };
         assert_eq!(pdf_note_text(&nota), None);
-        assert!(pdf_note_text(&PdfNote::CurvedPath).is_some());
+        assert!(pdf_note_text(&PdfNote::CurvedCreases { count: 1 }).is_some());
     }
     // ---- Roles (lote 5) ---------------------------------------------------------------
 

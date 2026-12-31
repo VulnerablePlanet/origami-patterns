@@ -46,36 +46,42 @@ sea más moderno: mide **cuánta información se perdió al guardar**.
 
 ## Qué soporta cada importador
 
-| | `.fold` | `.cp` | `.svg` | `.pdf` | `.png` |
+| | `.fold` | `.cp` | `.svg` | `.pdf` | imagen |
 | --- | :--: | :--: | :--: | :--: | :--: |
 | Asignación | explícita | explícita | color **o guion** | color **o guion** | **solo color** |
-| ¿Exige rejilla? | no | no | no | no | **sí**: si no la halla, **rechaza** |
+| ¿Exige rejilla? | no | no | no | no | solo la lectura directa del `.png`; «Reconstruir», no |
 | Cortes (kirigami) | **sí** (`C`) | **no existen** en el formato | se reportan, no entran | no | no |
-| Curvas | — | — | se reportan, se descarta el trazo entero | se descartan | no aplica |
+| Curvas | ya vienen partidas en tramos | ya vienen partidas en tramos | tramos cortos, y se avisa | tramos cortos, y se avisa | tramos cortos (al reconstruir) |
 | Geometría | exacta | exacta | exacta | exacta | **aproximada** |
 
 ## Qué familia de patrón admite cada uno
 
-| Familia | `.fold` | `.cp` | `.svg` | `.pdf` | `.png` |
+| Familia | `.fold` | `.cp` | `.svg` | `.pdf` | imagen |
 | --- | :--: | :--: | :--: | :--: | :--: |
 | Box pleating en rejilla | ✅ | ✅ | ✅ | ✅ | ✅ |
-| 22,5° | ✅ | ✅ | ✅ | ✅ | ❌ |
-| Método del árbol (Lang) | ✅ | ✅ | ✅ | ✅ | ❌ |
-| Teselaciones | ✅ | ✅ | ✅ | ✅ | ⚠️ solo si caen en rejilla |
-| Pliegue curvo | ❌ | ❌ | ❌ | ❌ | ❌ |
+| 22,5° | ✅ | ✅ | ✅ | ✅ | ⚠️ al reconstruir |
+| Método del árbol (Lang) | ✅ | ✅ | ✅ | ✅ | ⚠️ borrador para revisar |
+| Teselaciones | ✅ | ✅ | ✅ | ✅ | ✅ en rejilla, ⚠️ al reconstruir |
+| Pliegue curvo | ⚠️ solo simula | ⚠️ solo simula | ⚠️ solo simula | ⚠️ solo simula | ⚠️ solo simula |
 | Kirigami (con cortes) | ✅ | ❌ | ❌ | ❌ | ❌ |
 
-**El `.png` es el único que impone una familia.** Los demás aceptan cualquier
-geometría.
+**La lectura directa del `.png` es la única que impone una familia**: rejilla, y
+limpia. «Reconstruir» lee cualquier ángulo y también JPG y WebP, pero lo que da
+es un borrador. Los formatos vectoriales aceptan cualquier geometría.
 
 ---
 
 ## Dos matices que se confunden a menudo
 
-**El pliegue curvo no lo limita el importador, sino el MOTOR.** `engine` pliega
-segmentos rectos. Aunque leyéramos la curva, no habría nada que plegar. Por eso
-una curva se reporta y se descarta en vez de aplanarse: aplanarla inventaría
-pliegues que el autor no dibujó.
+**Un pliegue curvo se importa, pero no pliega plano.** `engine` trabaja con
+segmentos rectos, así que una curva entra como una cadena de tramos cortos (48
+por vuelta) con un vértice en cada línea que la toca o la cruza
+(`formats/src/curves.rs`). Con eso la física la simula en 3D; plana no queda
+nunca, porque no puede. Las curvas diminutas (la marca de un vértice) y las
+negras sueltas (un logotipo) no entran, y se avisa de cuántas eran.
+
+**Un anillo con radios no es un pliegue curvo**, aunque el dibujo parezca hecho
+de círculos: si es un polígono con un vértice en cada radio, pliega plano.
 
 **Que un patrón a 22,5° «no tenga rejilla» no significa que no importe.** Importa
 perfectamente. Lo que ocurre es que `editor_core::grid_inference` devuelve
@@ -108,7 +114,9 @@ distintas: una es **leer** el patrón, otra es la **ayuda de dibujo**.
 - **Para plegar**: `.fold` o `.cp`. La asignación es explícita, no inferida.
 - **Para traer un patrón publicado**: `.pdf`. Es lo que usa la comunidad —Robert
   Lang publica **solo** PDF, sin imagen— y la geometría es exacta.
-- **`.png`**: último recurso, y solo con box pleating limpio.
+- **Una imagen** (`.png`, `.jpg`, `.webp`): último recurso. En rejilla y limpia se lee
+  tal cual; con cualquier otra la app ofrece «Reconstruir», que da un borrador para revisar
+  (medidas y límites en `docs/plan-importar-imagen.md`).
 
 ## Escritorio y navegador
 

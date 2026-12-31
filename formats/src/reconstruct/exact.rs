@@ -136,15 +136,23 @@ pub(super) fn settle(graph: &mut Graph, sheet: &mut Sheet) {
             }
         }
     }
+    let edges: Vec<(usize, usize)> = graph.edges.iter().map(|e| (e.a, e.b)).collect();
+    let folds = |k: usize| edges.iter().filter(|&&(a, b)| a == k || b == k).count();
     let mut points = Points {
         start: graph.nodes.iter().map(|n| n.at).collect(),
-        // Una curva no se mueve.
-        place: (graph.nodes.iter()).map(|n| if n.bend { Place::Corner } else { n.place }).collect(),
+        // Una curva no se mueve. Donde la cruza otro pliegue sí, lo justo para que ese pliegue cuadre
+        // en su otra punta.
+        place: (graph.nodes.iter().enumerate())
+            .map(|(k, n)| match n.place {
+                Place::Inside if n.bend && folds(k) > 2 => Place::Loose,
+                _ if n.bend => Place::Corner,
+                place => place,
+            })
+            .collect(),
         sides: sheet.sides().collect(),
         round: sheet.round,
         folded: None,
     };
-    let edges: Vec<(usize, usize)> = graph.edges.iter().map(|e| (e.a, e.b)).collect();
     let mut left_out = 0;
     let mut wants = angle_rules(&points, &edges, &mut left_out);
     wants.extend(direction_rules(&points.start, &edges));
@@ -327,6 +335,15 @@ fn satisfy(points: &mut Points, wants: &mut Vec<Want>) -> (Vec<P>, usize) {
     for (p, &q) in at.iter_mut().zip(&points.start) {
         if !(p.0.is_finite() && p.1.is_finite() && dist(*p, q) <= MAX_MOVE) {
             *p = q;
+        }
+    }
+    // Los extremos, en su lado: unas décimas más allá ya es fuera del papel.
+    for (p, place) in at.iter_mut().zip(&points.place) {
+        if let Place::Side(s) = *place {
+            let (a, b) = points.sides[s];
+            let l = dist(a, b).max(1e-9);
+            let u = ((b.0 - a.0) / l, (b.1 - a.1) / l);
+            *p = along(a, u, dot(sub(*p, a), u).clamp(0.0, l));
         }
     }
     let unmet = wants.iter().filter(|w| w.vital() && w.off(points, &at).abs() > MET).count();

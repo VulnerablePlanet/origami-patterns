@@ -107,6 +107,7 @@ impl Graph {
         for _ in 0..2 {
             graph.fill_missing(ink, sheet, width, gap, &mut seen);
         }
+        graph.drop_ghosts(width);
         graph.tidy();
         graph
     }
@@ -432,6 +433,27 @@ impl Graph {
                         || (!angles.is_empty() && (sum - std::f64::consts::PI).abs() > 0.15))
             })
             .collect()
+    }
+
+    /// Fuera los vértices que no existen: donde dos trazos cortos se cruzan al prolongarlos, pegados
+    /// a la línea que de verdad une a sus vecinos. Pasa en los anillos pequeños.
+    fn drop_ghosts(&mut self, width: f64) {
+        let mut near: Vec<Vec<usize>> = vec![Vec::new(); self.nodes.len()];
+        for e in &self.edges {
+            near[e.a].push(e.b);
+            near[e.b].push(e.a);
+        }
+        let ghost: Vec<bool> = (self.nodes.iter().zip(&near))
+            .map(|(n, around)| {
+                let [a, b] = around[..] else { return false };
+                n.place == Place::Inside
+                    && !n.bend
+                    && near[a].contains(&b)
+                    && super::sheet::from_segment(n.at, self.nodes[a].at, self.nodes[b].at)
+                        <= 2.0 * width + 4.0
+            })
+            .collect();
+        self.edges.retain(|e| !ghost[e.a] && !ghost[e.b]);
     }
 
     /// Fuera los pliegues que mueren en el papel y los nudos por los que solo pasa una línea.

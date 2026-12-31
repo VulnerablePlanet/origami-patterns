@@ -6,7 +6,7 @@
 
 use super::evidence::Ink;
 use super::sheet::{from_segment, simplify_between};
-use super::trace::{along, center, cross, dist, dot, normal, sub, Stroke, P};
+use super::trace::{along, center, cross, dist, dot, fitted, normal, sub, Stroke, P};
 use std::f64::consts::{PI, TAU};
 
 /// Lados con los que se dibuja un óvalo entero.
@@ -55,6 +55,7 @@ const SOLID_GAP: f64 = 2.5;
 /// Las curvas del dibujo. Quita de `strokes` los trocitos que eran suyos.
 pub(super) fn find(ink: &Ink, strokes: &mut Vec<Stroke>, width: f64) -> Vec<Curve> {
     let mut curves: Vec<Curve> = Vec::new();
+    let mut sides: Vec<Stroke> = Vec::new();
     strokes.sort_by(|a, b| b.len().total_cmp(&a.len()));
     // Primero las continuas; si quedan muchos trozos cortos, puede haberlas a rayas.
     for gap in [SOLID_GAP, 2.5 * width + 6.0] {
@@ -65,6 +66,7 @@ pub(super) fn find(ink: &Ink, strokes: &mut Vec<Stroke>, width: f64) -> Vec<Curv
         // Con pocos trocitos no se distingue un arco de dos o tres rectas seguidas.
         let enough = if gap > SOLID_GAP { 8 } else { 4 };
         let mut tried = vec![false; strokes.len()];
+        let mut gone = vec![false; strokes.len()];
         for i in 0..strokes.len() {
             let s = &strokes[i];
             if tried[i] || s.len() < width + 3.0 || curves.iter().any(|c| covers(c, s, width)) {
@@ -86,7 +88,17 @@ pub(super) fn find(ink: &Ink, strokes: &mut Vec<Stroke>, width: f64) -> Vec<Curv
             if own.len() < enough || inked <= 0.45 * length {
                 continue;
             }
-            if gap > SOLID_GAP && !curve.is_even() {
+            let uneven = gap > SOLID_GAP && !curve.is_even();
+            if uneven && !curve.closed {
+                continue;
+            }
+            let others = (0..strokes.len()).filter(|j| !own.contains(j)).map(|j| &strokes[j]);
+            if let Some(straight) = facets(ink, &curve, others, width) {
+                sides.extend(straight);
+                own.iter().for_each(|&j| gone[j] = true);
+                continue;
+            }
+            if uneven {
                 continue;
             }
             // De dos caminos por la misma tinta se queda el más largo.
@@ -99,10 +111,144 @@ pub(super) fn find(ink: &Ink, strokes: &mut Vec<Stroke>, width: f64) -> Vec<Curv
                 curves.push(curve);
             }
         }
-        strokes.retain(|s| !curves.iter().any(|c| covers(c, s, width)));
+        let mut gone = gone.into_iter();
+        strokes.retain(|s| {
+            !gone.next().unwrap_or(false) && !curves.iter().any(|c| covers(c, s, width))
+        });
     }
+    strokes.extend(sides);
     curves
 }
+
+/// Los lados rectos de lo que parecía una curva y es un polígono con un vértice en cada línea que
+/// lo cruza, como los anillos de un patrón de radios. `None` = es una curva de verdad.
+fn facets<'a>(
+    ink: &Ink,
+    curve: &Curve,
+    others: impl Iterator<Item = &'a Stroke>,
+    width: f64,
+) -> Option<Vec<Stroke>> {
+    // Dónde la cruza algo, en orden.
+    let long: Vec<&'a Stroke> = others.filter(|s| s.len() >= 4.0 * width + 8.0).collect();
+    let mut cuts: Vec<(f64, Knot<'a>)> = Vec::new();
+    for (i, (a, b)) in curve.sides().enumerate() {
+        let d = sub(b, a);
+        for &s in &long {
+            let sine = cross(d, s.dir);
+            if sine.abs() < 0.3 * d.0.hypot(d.1) {
+                continue;
+            }
+            let r = sub(s.at, a);
+            let (t, u) = (cross(r, s.dir) / sine, cross(r, d) / sine);
+            let slack = 2.0 * width + 3.0;
+            if (0.0..1.0).contains(&t) && u >= s.from - slack && u <= s.to + slack {
+                cuts.push((i as f64 + t, (along(a, d, t), Some(s))));
+            }
+        }
+    }
+    cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut knots: Vec<Knot<'a>> = cuts.into_iter().map(|c| c.1).collect();
+    if let (false, Some(&tip), Some(&end)) =
+        (curve.closed, curve.points.first(), curve.points.last())
+    {
+        knots.insert(0, (tip, None));
+        knots.push((end, None));
+    }
+    knots.dedup_by(|a, b| dist(a.0, b.0) <= 3.0);
+    if curve.closed && knots.len() > 1 && dist(knots[0].0, knots[knots.len() - 1].0) <= 3.0 {
+        knots.pop();
+    }
+    let m = knots.len();
+    if m < 3 {
+        return None;
+    }
+    let chords: Vec<(P, P)> = (0..if curve.closed { m } else { m - 1 })
+        .map(|i| (knots[i].0, knots[(i + 1) % m].0))
+        .collect();
+    let n = chords.len();
+    let turn = |i: usize, j: usize| {
+        let (u, v) = (sub(chords[i].1, chords[i].0), sub(chords[j].1, chords[j].0));
+        cross(u, v).atan2(dot(u, v)).abs()
+    };
+    let (mut straight, mut round) = (0, 0);
+    let mut lines: Vec<Stroke> = Vec::new();
+    for (i, &(p, q)) in chords.iter().enumerate() {
+        let l = dist(p, q);
+        let u = ((q.0 - p.0) / l, (q.1 - p.1) / l);
+        // Lo que se abombaría un arco que gira lo mismo.
+        let around = [i.checked_sub(1).or(curve.closed.then_some(n - 1)), Some((i + 1) % n)];
+        let around = around.into_iter().flatten().filter(|&j| curve.closed || j.abs_diff(i) == 1);
+        let bends: Vec<f64> = around.map(|j| turn(i, j)).collect();
+        let bulge = l * bends.iter().sum::<f64>() / bends.len().max(1) as f64 / 8.0;
+        let trim = (width / 2.0 + 1.5).min(0.25 * l);
+        let steps = (l - 2.0 * trim).ceil().max(4.0) as usize;
+        let seen: Vec<P> = (0..=steps)
+            .filter_map(|k| {
+                let at = along(p, u, trim + (l - 2.0 * trim) * k as f64 / steps as f64);
+                match center(ink, width, at, normal(u)) {
+                    Some((d, true)) => Some(along(at, normal(u), d)),
+                    _ => None,
+                }
+            })
+            .collect();
+        let middle = along(p, u, l / 2.0);
+        let in_middle = seen.iter().filter(|s| dist(**s, middle) < l / 5.0).count();
+        if bulge >= CLEAR_BULGE {
+            let bent = parabola(&seen, middle, u).map(|(_, _, c)| c.abs() * l * l / 4.0);
+            let flat = in_middle > 0 && bent.is_some_and(|b| b < 0.4 * bulge);
+            *(if flat { &mut straight } else { &mut round }) += 1;
+        }
+        let (at, dir) = if seen.len() >= 4 { fitted(&seen, u) } else { (middle, u) };
+        lines.push(Stroke { at, dir, from: -l / 2.0, to: l / 2.0 });
+    }
+    if straight < 4 * round {
+        return None;
+    }
+    // Los dos lados de un vértice y la línea que lo cruza pasan por el mismo punto.
+    let corner = |k: usize| {
+        let (p, across) = knots[k];
+        let before = k.checked_sub(1).or(curve.closed.then_some(m - 1));
+        let beside = [before, Some(k)].into_iter().flatten().filter_map(|i| lines.get(i));
+        let at: Vec<P> = beside
+            .filter_map(|side| match across {
+                Some(s) => crossing(side, s),
+                None => Some(side.point(side.locate(p).0)),
+            })
+            .filter(|&q| dist(q, p) <= width + 4.0)
+            .collect();
+        let sum = at.iter().fold((0.0, 0.0), |s, q| (s.0 + q.0, s.1 + q.1));
+        let n = at.len() as f64;
+        if at.is_empty() {
+            p
+        } else {
+            (sum.0 / n, sum.1 / n)
+        }
+    };
+    let corners: Vec<P> = (0..m).map(corner).collect();
+    let side = |i: usize| {
+        let (a, b) = (corners[i], corners[(i + 1) % m]);
+        let l = dist(a, b);
+        (l > 1.0).then(|| Stroke {
+            at: a,
+            dir: ((b.0 - a.0) / l, (b.1 - a.1) / l),
+            from: 0.0,
+            to: l,
+        })
+    };
+    Some((0..n).filter_map(side).collect())
+}
+
+/// Un vértice de un polígono: dónde está y la línea que lo cruza.
+type Knot<'a> = (P, Option<&'a Stroke>);
+
+/// Donde se cortan las rectas de dos trazos.
+fn crossing(s: &Stroke, o: &Stroke) -> Option<P> {
+    let sine = cross(s.dir, o.dir);
+    (sine.abs() > 0.1).then(|| s.point(cross(sub(o.at, s.at), o.dir) / sine))
+}
+
+/// Lo que tiene que abombarse un arco, en píxeles, para distinguirlo de una recta.
+const CLEAR_BULGE: f64 = 0.6;
 
 /// ¿Va el trazo por la curva de punta a punta? Un trocito recto se aparta de ella hasta salirse de
 /// la tinta.

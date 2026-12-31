@@ -2420,7 +2420,7 @@ mod tests {
         </svg>"##;
         let (_doc, _prefs, note) = parse_incoming(svg, IncomingKind::Pattern).expect("entra");
         let n = note.expect("hay avisos que dar");
-        assert!(n.contains("curva"), "la curva descartada se dice: {n}");
+        assert!(n.contains("curvo"), "que hay un pliegue curvo se dice: {n}");
     }
 
     /// GARANTIZA que NINGÚN aviso del import se traga por el camino. Las

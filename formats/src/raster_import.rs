@@ -310,9 +310,8 @@ impl std::fmt::Display for RasterError {
                 }
                 write!(
                     f,
-                    ". Se admiten patrones en rejilla (lineas rectas y diagonales a 45 grados) \
-                     con las montanas en rojo y los valles en azul; los patrones a 22,5 grados o \
-                     de metodo del arbol, las fotos y los escaneos no estan soportados"
+                    ". La lectura directa solo admite patrones en rejilla (lineas rectas y \
+                     diagonales a 45 grados) con las montanas en rojo y los valles en azul"
                 )
             }
         }
@@ -359,6 +358,16 @@ pub fn angled_degree_two(cp: &CreasePattern) -> Vec<(f64, f64)> {
         }
     }
     out
+}
+
+/// ¿Muere algun pliegue en mitad del papel?
+fn has_loose_ends(cp: &CreasePattern) -> bool {
+    let mut degree = vec![0usize; cp.vertices.len()];
+    for c in &cp.creases {
+        degree[c.v0] += 1;
+        degree[c.v1] += 1;
+    }
+    cp.vertices.iter().zip(degree).any(|(v, d)| d == 1 && !v.is_boundary)
 }
 
 /// Lo que la asignacion montana/valle de un patron planar dice de su plegabilidad.
@@ -788,7 +797,8 @@ pub fn parse_image(image: &Image) -> Result<RasterOutcome, RasterError> {
     ));
     let step_x = ancho / divs_x;
     let step_y = alto / divs_y;
-    if step_x < MIN_RELIABLE_PITCH || step_y < MIN_RELIABLE_PITCH {
+    let too_fine = step_x < MIN_RELIABLE_PITCH || step_y < MIN_RELIABLE_PITCH;
+    if too_fine {
         notes.push(RasterNote::PitchTooFine { pitch: step_x.min(step_y) });
     }
 
@@ -951,6 +961,11 @@ pub fn parse_image(image: &Image) -> Result<RasterOutcome, RasterError> {
     }
 
     let cp = CreasePattern { vertices, creases, faces: Vec::new() };
+    // Casi cualquier dibujo cabe en una rejilla de celdas de unos pocos pixeles. Si ademas quedan
+    // pliegues que mueren en el papel, la rejilla es inventada y lo leido no es el patron.
+    if too_fine && has_loose_ends(&cp) {
+        return Err(RasterError::NoLattice);
+    }
     let atascados = angled_degree_two(&cp);
     if !atascados.is_empty() {
         notes.push(RasterNote::AngledDegreeTwo { positions: atascados });

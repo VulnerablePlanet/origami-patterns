@@ -172,13 +172,19 @@ estilos × 4 patrones (`-- --ignored --nocapture patrones_libres`):
 | Papel | Todas las líneas | Pliega |
 |---|---|---|
 | Cuadrado | 72/72 | 66/72 |
-| Redondo | 44/72 | 52/72 |
-| Hexágono | 72/72 | 65/72 |
+| Redondo | 44/72 | 53/72 |
+| Hexágono | 72/72 | 66/72 |
 | Apaisado | 71/72 | 67/72 |
-| **Total** | **259/288** | **250/288** |
+| **Total** | **259/288** | **252/288** |
 
 Los curvos no se cuentan ahí, porque no pliegan planos: 8 dibujos (óvalos, círculos concéntricos,
 arcos, una ola) × 6 estilos se leen enteros y con sus colores.
+
+**Un anillo con radios parece un círculo y no lo es:** es un polígono con un vértice en cada radio, y
+pliega plano. Se probaron 36 dibujos (3 anillos con 8, 16 o 32 radios, en papel cuadrado y redondo,
+× 6 estilos). Con 8 y 16 radios pliegan los 24. Con 32 se leen todos los pliegues en línea continua,
+pero en 6 de los 12 (dibujo pequeño, apagado en JPEG o a rayas) algún vértice no queda en su sitio y
+hay que revisarlo.
 
 **Los 15 patrones reales de antes:** ahora se leen todos, entre 0,2 y 6,6 s cada uno, y a ojo la
 lectura es buena. **Ninguno pliega plano tal como se lee**: en unos faltan líneas auxiliares en gris

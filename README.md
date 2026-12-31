@@ -137,7 +137,8 @@ dibujo con snapping, el editor ofrece:
   **concéntricos** con monte y valle alternos (panel *Simetría radial, círculos y
   óvalos*). Con la pluma de corte, el óvalo recorta la hoja. Una curva no pliega
   plana, así que no se marca como error: se simula en 3D con física, de forma
-  aproximada. Un óvalo cerrado en una hoja entera apenas se levanta.
+  aproximada. Un óvalo cerrado en una hoja entera apenas se levanta. Un anillo de
+  tramos rectos con un vértice en cada radio, en cambio, sí pliega plano.
 - **Rejilla de construcción por familias** (Fase 7): H/V y **diagonales 45°**;
   cada cruce es un vértice virtual snapeable (nodos y centros de celda), con
   DivNum ×2/÷2. **Ctrl** snapea a cualquier punto de la línea más cercana (como
@@ -164,7 +165,8 @@ dibujo con snapping, el editor ofrece:
   puede leer tal cual, la app ofrece un **borrador** para revisar. Lee pliegues en
   cualquier ángulo, discontinuos y curvos, en papel cuadrado, rectangular, redondo
   o de otra forma. No lee fotos en perspectiva. Medidas y límites en
-  [`docs/plan-importar-imagen.md`](docs/plan-importar-imagen.md).
+  [`docs/plan-importar-imagen.md`](docs/plan-importar-imagen.md). Para probarlo a mano:
+  [`docs/qa-importacion.md`](docs/qa-importacion.md).
 - **Proyectos y I/O**: proyecto `.origami`, import/export FOLD 1.2, export SVG,
   autoguardado con recuperación (nativo: archivo; web: `localStorage`).
 - **«Simular en 3D»** (`Enter`): valida el patrón (Kawasaki/Maekawa/rigidez),
