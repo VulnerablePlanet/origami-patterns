@@ -31,7 +31,11 @@ tiny-skia = "0.12"
 roxmltree = "0.21.1"
 png = "0.18.1"
 flate2 = "1.1.10"
+# Las imagenes que se reconstruyen (`reconstruct`) llegan casi siempre en JPEG o WebP. Rust puro
+# los dos, y ya estaban en el arbol por `client`.
+zune-jpeg = "0.5"
+zune-core = "0.5"
+image-webp = "0.2"
 
 [dev-dependencies]
 jpeg-encoder = "0.7.1"
-zune-jpeg = "0.5"

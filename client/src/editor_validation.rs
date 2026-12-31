@@ -65,6 +65,8 @@ pub struct VertexMarker {
     /// CPs de este proyecto son rígidamente plegables, no necesariamente
     /// plano-plegados).
     pub flat_fold_ok: bool,
+    /// Es un punto de un pliegue curvo: no pliega plano, pero no es un error que señalar.
+    pub curve: bool,
 }
 
 impl VertexMarker {
@@ -179,6 +181,7 @@ pub fn live_validation(doc: &EditorDocument) -> LiveValidation {
         Ok(()) => Vec::new(),
         Err(violations) => violations.into_iter().map(|v| v.vertex).collect(),
     };
+    let curve = engine::curves::curve_points(&cp);
     let markers = cp
         .interior_vertices()
         .map(|v| VertexMarker {
@@ -186,6 +189,7 @@ pub fn live_validation(doc: &EditorDocument) -> LiveValidation {
             kawasaki_ok: !kawasaki_bad.contains(&v),
             maekawa_ok: !maekawa_bad.contains(&v),
             flat_fold_ok: !flat_fold_bad.contains(&v),
+            curve: curve[v],
         })
         .collect();
     // El borde se diagnostica aparte (ningún validador local lo ve): solo lo que FALLA.
@@ -218,6 +222,24 @@ mod tests {
         assert_eq!(state, LiveValidation::default());
         assert!(state.markers().is_empty());
         assert!(state.local_checks_pass());
+    }
+
+    /// GARANTIZA que los puntos de un óvalo se reconocen como curva, y que eso no da el patrón por
+    /// plegable en plano.
+    #[test]
+    fn an_oval_is_a_curve_and_still_does_not_fold_flat() {
+        let mut s = doc();
+        let at = |k: usize| {
+            let a = std::f64::consts::TAU * (k % 24) as f64 / 24.0;
+            (1.0 + 0.8 * a.cos(), 1.0 + 0.5 * a.sin())
+        };
+        for k in 0..24 {
+            s.add_crease(at(k), at(k + 1), SegmentAssignment::Mountain).unwrap().unwrap();
+        }
+        let state = live_validation(&s);
+        assert_eq!(state.markers().len(), 24);
+        assert!(state.markers().iter().all(|m| m.curve));
+        assert!(!state.local_checks_pass());
     }
 
     /// GARANTIZA el caso del enunciado de 4.2: en la cruz montaña/valle el

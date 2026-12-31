@@ -399,8 +399,7 @@ mod tests {
     fn reconstruir_entrega_la_oferta_y_cierra_su_alerta() {
         let oferta = crate::reconstruct_ui::Rebuild {
             bytes: vec![1],
-            cells: (2, 2),
-            candidates: 9,
+            cells: Some((2, 2)),
             name: None,
             replaces: false,
         };

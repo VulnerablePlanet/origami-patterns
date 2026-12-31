@@ -1827,8 +1827,11 @@ impl EditorDocument {
     /// vista, no de la geometría); las referencias y guías jamás entran. El
     /// resultado aún debe pasar `validate_crease_pattern` (puerta del camino
     /// documento-nuevo del adaptador).
+    ///
+    /// Un dibujo cerrado que no toca el resto (un óvalo en medio de la hoja) se une a lo que lo
+    /// rodea con tramos `Flat`: ver [`engine::islands`].
     pub fn to_crease_pattern(&self) -> Result<CreasePattern, PlanarError> {
-        let segments: Vec<Segment> = self
+        let mut segments: Vec<Segment> = self
             .elements
             .iter()
             .filter_map(|e| match e.kind {
@@ -1845,10 +1848,18 @@ impl EditorDocument {
                 ElementKind::Reference { .. } => None,
             })
             .collect();
-        match &self.paper {
-            Paper::Square { size } => planarize(*size, &segments),
-            Paper::Rect { .. } => planarize_with_border(&self.paper.outline(), &segments),
-            Paper::Polygon { outline } => planarize_with_border(outline, &segments),
+        let planar = |segments: &[Segment]| match &self.paper {
+            Paper::Square { size } => planarize(*size, segments),
+            Paper::Rect { .. } => planarize_with_border(&self.paper.outline(), segments),
+            Paper::Polygon { outline } => planarize_with_border(outline, segments),
+        };
+        match planar(&segments) {
+            Err(PlanarError::Disconnected) => {
+                let links = engine::islands::island_links(&self.paper.outline(), &segments);
+                segments.extend(links);
+                planar(&segments)
+            }
+            done => done,
         }
     }
 

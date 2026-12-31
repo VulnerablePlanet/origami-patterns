@@ -1,7 +1,8 @@
 //! «Reconstruir»: cuando una imagen de un patrón no se puede leer con el importador, se ofrece
 //! calcularlo como BORRADOR (`formats::reconstruct`).
 //!
-//! * La oferta sale solo si en la imagen se reconoce una rejilla ([`Rebuild::probe`]).
+//! * La oferta sale si la imagen tiene tinta que leer ([`Rebuild::probe`]). Con rejilla o sin ella
+//!   lo decide el lector; si al final no distingue líneas, se dice y no se abre nada.
 //! * El cálculo no bloquea la ventana: se avanza a trozos de [`FRAME_BUDGET_MS`] por fotograma,
 //!   igual en escritorio y web, con una ventana modal que muestra el progreso y deja cancelar.
 //! * Cancelar no deja nada a medias: hasta el final no se toca ningún documento.
@@ -9,22 +10,23 @@
 use bevy::prelude::*;
 use bevy_egui::egui;
 use bevy_egui::EguiContexts;
-use formats::reconstruct::{image_from_file, ReconstructJob, ReconstructStatus, Reconstruction};
+use formats::reconstruct::{
+    image_from_file, ReconstructError, ReconstructJob, ReconstructStatus, Reconstruction,
+};
 
 pub const TITLE: &str = "Reconstruyendo el patrón";
 pub const CANCEL: &str = "Cancelar";
 /// Tiempo de cálculo por fotograma (ms), como el de «Montes y valles».
 pub const FRAME_BUDGET_MS: f64 = 12.0;
-/// Hasta aquí se midió cuánto tarda (`banco_imagenes_test`); por encima no se promete nada.
+/// Hasta aquí se midió cuánto tarda (`banco_imagenes_test`); por encima no se promete.
 const MEASURED_CELLS: u32 = 60;
 
 /// Una imagen que se puede reconstruir.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Rebuild {
     pub bytes: Vec<u8>,
-    pub cells: (u32, u32),
-    /// Tramos de la rejilla que hay que mirar.
-    pub candidates: usize,
+    /// Los cuadros de su rejilla, si parece tenerla.
+    pub cells: Option<(u32, u32)>,
     /// Nombre del archivo, si se conoce.
     pub name: Option<String>,
     /// Entró por «Importar» del editor: el borrador sustituye al documento abierto, como ese
@@ -33,10 +35,10 @@ pub struct Rebuild {
 }
 
 impl Rebuild {
-    /// La oferta para `bytes`, o `None` si no es una imagen con rejilla reconocible.
+    /// La oferta para `bytes`, o `None` si no es una imagen con algo dibujado.
     pub fn probe(bytes: &[u8]) -> Option<Rebuild> {
-        let (cells, candidates) = Self::job(bytes)?.size();
-        Some(Rebuild { bytes: bytes.to_vec(), cells, candidates, name: None, replaces: false })
+        let cells = Self::job(bytes)?.cells();
+        Some(Rebuild { bytes: bytes.to_vec(), cells, name: None, replaces: false })
     }
 
     fn job(bytes: &[u8]) -> Option<ReconstructJob> {
@@ -45,11 +47,15 @@ impl Rebuild {
 
     /// Lo que se le dice al usuario antes de empezar.
     pub fn summary(&self) -> String {
-        let (nx, ny) = self.cells;
+        let Some((nx, ny)) = self.cells else {
+            return "No parece tener rejilla: se siguen las líneas una a una. Suele tardar menos \
+                    de un minuto."
+                .to_string();
+        };
         let tiempo = if nx.max(ny) <= MEASURED_CELLS {
             "Suele tardar menos de un minuto."
         } else {
-            "No está medido cuánto tarda con una rejilla tan fina: pueden ser varios minutos."
+            "Con una rejilla tan fina puede tardar más de un minuto."
         };
         format!("Rejilla de {nx} × {ny} cuadros. {tiempo}")
     }
@@ -61,17 +67,19 @@ struct Running {
     status: ReconstructStatus,
 }
 
+pub type Outcome = Result<Reconstruction, ReconstructError>;
+
 /// El cálculo en marcha y su resultado sin recoger.
 #[derive(Resource, Default)]
 pub struct ReconstructRes {
     running: Option<Running>,
-    finished: Option<(Rebuild, Reconstruction)>,
+    finished: Option<(Rebuild, Outcome)>,
 }
 
 impl ReconstructRes {
     pub fn start(&mut self, offer: Rebuild) {
         let Some(job) = Rebuild::job(&offer.bytes) else { return };
-        let status = ReconstructStatus::Reading { done: 0, total: offer.candidates };
+        let status = ReconstructStatus::Reading { done: 0, total: 1 };
         self.running = Some(Running { job, offer, status });
     }
 
@@ -100,12 +108,12 @@ impl ReconstructRes {
         }
         if running.status == ReconstructStatus::Done {
             let Running { job, offer, .. } = self.running.take().expect("en marcha");
-            self.finished = job.into_outcome().map(|out| (offer, out));
+            self.finished = Some((offer, job.into_outcome()));
         }
     }
 
     /// El resultado, una sola vez y solo para su destino (ver [`Rebuild::replaces`]).
-    pub fn take_finished(&mut self, replaces: bool) -> Option<(Rebuild, Reconstruction)> {
+    pub fn take_finished(&mut self, replaces: bool) -> Option<(Rebuild, Outcome)> {
         self.finished.take_if(|(offer, _)| offer.replaces == replaces)
     }
 }
@@ -209,25 +217,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn se_ofrece_solo_si_hay_rejilla() {
+    fn se_ofrece_solo_si_hay_algo_dibujado() {
         let oferta = Rebuild::probe(&cruz_palida()).expect("hay rejilla");
-        assert_eq!(oferta.cells, (2, 2));
+        assert_eq!(oferta.cells, Some((2, 2)));
         assert!(oferta.summary().contains("2 × 2"), "{}", oferta.summary());
         assert!(Rebuild::probe(b"esto no es una imagen").is_none());
     }
 
     #[test]
     fn la_estimacion_solo_promete_lo_medido() {
-        let chica = Rebuild {
-            bytes: Vec::new(),
-            cells: (48, 48),
-            candidates: 1,
-            name: None,
-            replaces: false,
-        };
-        let grande = Rebuild { cells: (96, 96), ..chica.clone() };
+        let chica =
+            Rebuild { bytes: Vec::new(), cells: Some((48, 48)), name: None, replaces: false };
+        let grande = Rebuild { cells: Some((96, 96)), ..chica.clone() };
         assert!(chica.summary().contains("menos de un minuto"));
-        assert!(grande.summary().contains("No está medido"));
+        assert!(grande.summary().contains("más de un minuto"));
+        let libre = Rebuild { cells: None, ..chica };
+        assert!(libre.summary().contains("No parece tener rejilla"));
     }
 
     #[test]
@@ -243,7 +248,7 @@ mod tests {
         }
         assert!(fotogramas > 1, "no se troceó");
         let (_, out) = res.take_finished(false).expect("hay resultado");
-        assert_eq!(out.folds, Some(true));
+        assert_eq!(out.expect("se lee").folds, Some(true));
         assert!(res.take_finished(false).is_none(), "se entrega una vez");
     }
 

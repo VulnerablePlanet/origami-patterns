@@ -1345,7 +1345,8 @@ fn vertex_marker_style(
     unassigned: bool,
     marks_visible: bool,
 ) -> Option<(f32, Color)> {
-    if !marks_visible {
+    // Un pliegue curvo no pliega plano, pero no hay nada que corregir en él.
+    if !marks_visible || marker.curve {
         return None;
     }
     if !marker.kawasaki_ok {
@@ -2831,13 +2832,13 @@ pub fn draw_editor(
     if let Some(g) = gesture.0 {
         let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
         if let Some(pending) = round_ui::pending(&document.0, tool.0, pen.0, &round, g, ctrl) {
-            let color = match pen.0 {
-                SegmentAssignment::Mountain => ink(p.preview(p.mountain)),
-                SegmentAssignment::Valley => ink(p.preview(p.valley)),
-                SegmentAssignment::Cut => ink(p.preview(p.cut)),
-                SegmentAssignment::Unfolded => ink(p.reference),
-            };
-            for (a, b) in pending.strokes {
+            for ((a, b), pen) in pending.strokes {
+                let color = match pen {
+                    SegmentAssignment::Mountain => ink(p.preview(p.mountain)),
+                    SegmentAssignment::Valley => ink(p.preview(p.valley)),
+                    SegmentAssignment::Cut => ink(p.preview(p.cut)),
+                    SegmentAssignment::Unfolded => ink(p.reference),
+                };
                 let (a, b) = (editor::paper_point_to_render(a), editor::paper_point_to_render(b));
                 gizmos.line(a, b, color);
             }
@@ -3818,7 +3819,7 @@ mod marker_style_tests {
     use crate::editor_validation::VertexMarker;
 
     fn marker(kawasaki_ok: bool, maekawa_ok: bool, flat_fold_ok: bool) -> VertexMarker {
-        VertexMarker { position: (0.5, 0.5), kawasaki_ok, maekawa_ok, flat_fold_ok }
+        VertexMarker { position: (0.5, 0.5), kawasaki_ok, maekawa_ok, flat_fold_ok, curve: false }
     }
 
     /// GARANTIZA (#20/#12): un patrón SIN montes y valles no enseña los vértices ámbar de Maekawa
@@ -3832,6 +3833,8 @@ mod marker_style_tests {
         assert!(vertex_marker_style(&ambar, true, true).is_none(), "sin asignar: oculto");
         assert!(vertex_marker_style(&rojo, true, true).is_some(), "Kawasaki es geometría");
         assert!(vertex_marker_style(&verde, true, true).is_some());
+        let curva = VertexMarker { curve: true, ..rojo };
+        assert!(vertex_marker_style(&curva, false, true).is_none(), "una curva no es un error");
     }
 
     /// GARANTIZA (3.8): el borde se pinta como «no pliega» y «Ver marcas» apagado lo oculta; una

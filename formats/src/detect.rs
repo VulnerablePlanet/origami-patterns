@@ -238,12 +238,16 @@ fn texts(kind: UnsupportedKind) -> (&'static str, &'static str) {
             "imprime o exporta el patrón de pliegues como PDF vectorial y abre ese PDF",
         ),
         Jpeg => (
-            "la compresión con pérdida mezcla los colores de montaña y valle en los bordes; leerla es una fase posterior",
+            "la compresión con pérdida mezcla los colores de montaña y valle en los bordes y no se puede leer con exactitud",
             "exporta el patrón como PNG (sin pérdida) o, mejor, como FOLD, .cp, SVG o PDF",
         ),
-        Gif | Webp | Bmp | Tiff | HeifAvif => (
-            "de las imágenes solo se lee el PNG en rejilla",
-            "si es un patrón en rejilla, conviértelo a PNG; una foto de un patrón no se puede importar",
+        Webp => (
+            "de las imágenes solo se lee con exactitud el PNG en rejilla",
+            "exporta el patrón como PNG (sin pérdida) o, mejor, como FOLD, .cp, SVG o PDF",
+        ),
+        Gif | Bmp | Tiff | HeifAvif => (
+            "de las imágenes solo se lee con exactitud el PNG en rejilla",
+            "conviértela a PNG, JPG o WebP para poder reconstruir el patrón; una foto hecha en perspectiva no se puede importar",
         ),
         PostScript => (
             "no se interpreta PostScript",

@@ -408,7 +408,7 @@ mod tests {
     fn the_rigid_model_lifts_every_crease_of_the_miura_on_the_front() {
         let mut model = crate::fold_model::FoldModel::from_json(crate::fold_model::MIURA_3X3_JSON)
             .expect("el Miura resuelve");
-        let tris = crate::fold_model::triangulate_fan(&model.cp);
+        let tris = crate::fold_model::triangulate(&model.cp);
         let lines = PatternLines::new(&tris, &model.cp);
         assert!(lines.lift() > 0.0 && lines.lift().is_finite());
         for t in &tris {

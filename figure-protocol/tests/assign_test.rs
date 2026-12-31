@@ -529,10 +529,10 @@ fn roles_siguen_permutacion_canonica() {
 }
 
 #[test]
-fn protocol_es_9_y_veredictos_serializan() {
+fn protocol_es_10_y_veredictos_serializan() {
     // 7 fue el salto del calculo por roles; el 8 (construir 3D en el worker) y el 9 (pista rapida) lo
     // conservan todo.
-    assert_eq!(PROTOCOL, 9, "el salto de protocolo de la pista rapida");
+    assert_eq!(PROTOCOL, 10, "el salto de protocolo de los pliegues curvos");
     // La peticion con roles y la promocion de referencias hace ida y vuelta, bit a bit.
     let (cp, roles) = papel_con_bisagra();
     let req = AssignRequest {

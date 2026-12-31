@@ -43,6 +43,8 @@ pub fn engine_to_render(p: &Point3<f64>) -> Vec3 {
 /// Modelo cargado: patrón, trayectoria de plegado y estado actual.
 pub struct FoldModel {
     pub cp: CreasePattern,
+    /// Las caras de `cp` en triángulos ([`triangulate`]).
+    pub triangles: Vec<[usize; 3]>,
     /// De qué hojas es cada pliegue y cuánto se levanta su línea sobre ellas (derivado de `cp`,
     /// que no se reemplaza: cada patrón nuevo es un modelo nuevo).
     pub pattern_lines: PatternLines,
@@ -109,9 +111,11 @@ impl FoldModel {
         let driving_crease = driving_crease_of(&trajectory);
         let state = trajectory.frames[0].state.clone();
         // Las hojas de cada pliegue y el grosor del papel: una vez por modelo, no por fotograma.
-        let pattern_lines = PatternLines::new(&triangulate_fan(&cp), &cp);
+        let triangles = triangulate(&cp);
+        let pattern_lines = PatternLines::new(&triangles, &cp);
         Ok(Self {
             cp,
+            triangles,
             pattern_lines,
             trajectory,
             position: 0.0,
@@ -277,16 +281,10 @@ fn driving_crease_of(trajectory: &FoldTrajectory) -> usize {
         .unwrap_or(0)
 }
 
-/// Triangulación en abanico de las caras (los polígonos del CP son convexos y
-/// CCW por contrato del formato; ver `docs/cp-format.md`).
-pub fn triangulate_fan(cp: &CreasePattern) -> Vec<[usize; 3]> {
-    let mut triangles = Vec::new();
-    for face in &cp.faces {
-        for i in 1..face.vertices.len().saturating_sub(1) {
-            triangles.push([face.vertices[0], face.vertices[i], face.vertices[i + 1]]);
-        }
-    }
-    triangles
+/// Los triángulos de las caras, los mismos que usa la física. Una cara puede ser cóncava: la que
+/// queda entre dos óvalos, por ejemplo.
+pub fn triangulate(cp: &CreasePattern) -> Vec<[usize; 3]> {
+    cp.faces.iter().flat_map(|face| cp.triangulate_face(&face.vertices)).collect()
 }
 
 /// Buffers listos para volcar en un `Mesh` de Bevy (sombreado plano:
@@ -648,7 +646,7 @@ mod tests {
     #[test]
     fn mesh_buffers_are_consistent() {
         let model = FoldModel::from_json(MIURA_3X3_JSON).unwrap();
-        let triangles = triangulate_fan(&model.cp);
+        let triangles = triangulate(&model.cp);
         assert!(!triangles.is_empty());
         for tri in &triangles {
             assert!(tri.iter().all(|&v| v < model.cp.vertices.len()), "índice fuera de rango");

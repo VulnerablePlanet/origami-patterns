@@ -96,7 +96,9 @@ pub use wire::{decode, encode, fingerprint, WireError};
 /// 9: pista rapida. `FoldTrackParams` y `TrackMetrics` ganan `quick` (al final) y
 /// `WorkerMsg::TrackPreview` (al final) entrega una pista que ya se puede recorrer mientras la
 /// fisica calcula la definitiva.
-pub const PROTOCOL: u32 = 9;
+///
+/// 10: `CulpritCause` gana `Curve` (al final): los puntos de un pliegue curvo.
+pub const PROTOCOL: u32 = 10;
 
 /// Peticion de una figura.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -328,6 +330,8 @@ pub enum CulpritCause {
     /// Tira rota del borde: dos pliegues perpendiculares seguidos en el mismo lado, con la misma
     /// M/V y un tramo entre ellos mas corto que sus dos vecinos.
     BorderStrip,
+    /// Punto de un pliegue curvo: ahi el papel se curva, no se aplana. No es un error del dibujo.
+    Curve,
 }
 
 /// Un culpable: la causa, un texto para la persona y su geometria en el PAPEL.

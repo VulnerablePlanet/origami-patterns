@@ -398,7 +398,7 @@ mod tests {
             .iter()
             .map(|v| fold_model::engine_to_render(&Point3::new(v.position.x, v.position.y, 0.0)))
             .collect();
-        let tris = fold_model::triangulate_fan(&cp);
+        let tris = fold_model::triangulate(&cp);
         let b = fold_model::build_mesh_buffers(&tris, &positions);
         assert!(!b.normals.is_empty());
         for n in &b.normals {

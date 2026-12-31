@@ -7,6 +7,7 @@ use crate::{
     MeshStats, PhaseTag, TrackRequest,
 };
 use engine::cp::CreasePattern;
+use engine::curves::curve_points;
 use engine::flat_diagnosis::{
     diagnose_flat, DiagnoseConfig, FlatDiagnosis, FlatIssue, MalformedKind,
 };
@@ -582,6 +583,16 @@ fn mv_counts(cp: &CreasePattern) -> Vec<(u32, u32)> {
     counts
 }
 
+/// ¿El hallazgo es de un punto de un pliegue curvo? `curve` sale de [`curve_points`].
+fn on_curve(issue: &FlatIssue, curve: &[bool]) -> bool {
+    match issue {
+        FlatIssue::LocalFlatFold { vertex, .. } | FlatIssue::VertexHolonomy { vertex, .. } => {
+            curve.get(*vertex) == Some(&true)
+        }
+        _ => false,
+    }
+}
+
 /// Las cuentas de monte/valle solo si hay algun fallo local que clasificar.
 fn mv_counts_if_local(issues: &[FlatIssue], cp: &CreasePattern) -> Vec<(u32, u32)> {
     if issues.iter().any(|i| matches!(i, FlatIssue::LocalFlatFold { .. })) {
@@ -612,9 +623,11 @@ fn local_class(kind: &FlatFoldViolationKind, mv: (u32, u32)) -> LocalClass {
 
 /// Gravedad de un hallazgo (menor = antes) y su magnitud (a igualdad, el mayor primero): primero
 /// lo estructural, despues el grado impar y Maekawa, luego Kawasaki por residuo descendente, los
-/// demas fallos locales y, al final, la holonomia (que suele ser la consecuencia de lo anterior).
-fn severity(issue: &FlatIssue, mv: &[(u32, u32)]) -> (u8, f64) {
+/// demas fallos locales, la holonomia (que suele ser la consecuencia de lo anterior) y, al final,
+/// los pliegues curvos, que no son un error.
+fn severity(issue: &FlatIssue, mv: &[(u32, u32)], curve: &[bool]) -> (u8, f64) {
     match issue {
+        _ if on_curve(issue, curve) => (6, 0.0),
         FlatIssue::LocalFlatFold { vertex, kind } => match local_class(kind, mv_at(mv, *vertex)) {
             LocalClass::Structural => (0, 0.0),
             LocalClass::OddDegree => (1, 0.0),
@@ -633,6 +646,7 @@ fn severity(issue: &FlatIssue, mv: &[(u32, u32)]) -> (u8, f64) {
 /// estable, asi que con la numeracion canonica el resultado no depende de la de entrada.
 pub(crate) fn prioritize(issues: &[FlatIssue], cp: &CreasePattern) -> Vec<FlatIssue> {
     let mv = mv_counts_if_local(issues, cp);
+    let curve = curve_points(cp);
     let explained: std::collections::BTreeSet<usize> = issues
         .iter()
         .filter_map(|i| match i {
@@ -653,7 +667,7 @@ pub(crate) fn prioritize(issues: &[FlatIssue], cp: &CreasePattern) -> Vec<FlatIs
         .cloned()
         .collect();
     out.sort_by(|a, b| {
-        let ((ra, ma), (rb, mb)) = (severity(a, &mv), severity(b, &mv));
+        let ((ra, ma), (rb, mb)) = (severity(a, &mv, &curve), severity(b, &mv, &curve));
         ra.cmp(&rb).then(mb.total_cmp(&ma))
     });
     out
@@ -663,9 +677,19 @@ pub(crate) fn prioritize(issues: &[FlatIssue], cp: &CreasePattern) -> Vec<FlatIs
 /// el que se hizo el diagnostico (el convexificado si se pudo convexificar; si no, el original).
 pub(crate) fn issues_culprits(issues: &[FlatIssue], cp: &CreasePattern) -> Vec<Culprit> {
     let mv = mv_counts_if_local(issues, cp);
+    let curve = curve_points(cp);
     issues
         .iter()
         .map(|issue| match issue {
+            FlatIssue::LocalFlatFold { vertex, .. } | FlatIssue::VertexHolonomy { vertex, .. }
+                if on_curve(issue, &curve) =>
+            {
+                Culprit {
+                    cause: CulpritCause::Curve,
+                    text: format!("vertice {vertex}: punto de un pliegue curvo"),
+                    geom: vertex_geom(cp, *vertex),
+                }
+            }
             FlatIssue::MalformedCp(kind) => match *kind {
                 MalformedKind::VertexOutOfRange { vertex } => Culprit {
                     cause: CulpritCause::Malformed,

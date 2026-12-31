@@ -195,7 +195,7 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
     ButtonSpec { label: "Dibujar (D)", action: UiAction::ToolDraw, surface: Surface::EditorPanel },
     ButtonSpec { label: "Axiomas (A)", action: UiAction::ToolAxiom, surface: Surface::EditorPanel },
     ButtonSpec {
-        label: "Círculo (O)",
+        label: "Círculo u óvalo (O)",
         action: UiAction::ToolCircle,
         surface: Surface::EditorPanel,
     },

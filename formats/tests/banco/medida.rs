@@ -69,7 +69,6 @@ fn cubierto(a: &[Pliegue], b: &[Pliegue]) -> (f64, f64, f64) {
 /// El patrón planarizado y cuántos pliegues colgantes hubo que quitar para poder hacerlo.
 /// `None` = ni así forma un patrón (por ejemplo, una isla suelta).
 fn planarizado(patron: &Patron) -> Option<(CreasePattern, usize)> {
-    let l = patron.lado as f64;
     let mut pliegues = patron.pliegues.clone();
     let mut colgantes = 0;
     loop {
@@ -80,7 +79,7 @@ fn planarizado(patron: &Patron) -> Option<(CreasePattern, usize)> {
                 _ => Segment::valley(p.a, p.b),
             })
             .collect();
-        match planarize_with_border(&[(0.0, 0.0), (l, 0.0), (l, l), (0.0, l)], &segmentos) {
+        match planarize_with_border(&patron.papel, &segmentos) {
             Ok(cp) => return Some((cp, colgantes)),
             Err(PlanarError::DanglingCrease { x, y }) => {
                 let antes = pliegues.len();

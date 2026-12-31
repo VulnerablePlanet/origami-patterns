@@ -1,4 +1,5 @@
-//! Herramientas para patrones REDONDOS: repetir alrededor del centro lo que se dibuja, y círculos.
+//! Herramientas para patrones REDONDOS: repetir alrededor del centro lo que se dibuja, y círculos y
+//! óvalos en cualquier hoja.
 //!
 //! La geometría es de `editor_core::round`; aquí está lo que el usuario elige y qué trazos deja un
 //! gesto. Lo que se previsualiza y lo que se guarda salen de la misma cuenta ([`pending`]).
@@ -6,7 +7,7 @@
 use bevy::prelude::Resource;
 use bevy_egui::egui;
 use editor_core::document::{segment_lies_on_border, EditorDocument, ElementId};
-use editor_core::round::{inside_paper, ring, Circle, Radial, Stroke, CIRCLE_SIDES};
+use editor_core::round::{inside_paper, oval, ring, Circle, Radial, Stroke, CIRCLE_SIDES};
 use editor_core::snapping::SnapKind;
 use engine::planar::SegmentAssignment;
 
@@ -19,13 +20,17 @@ pub struct RoundToolsRes {
     pub repeat: bool,
     pub copies: u32,
     pub mirror: bool,
-    /// Lados de los círculos que se dibujan.
+    /// Con la herramienta Círculo: un óvalo en vez de un círculo.
+    pub oval: bool,
+    /// Lados de los círculos y óvalos que se dibujan.
     pub sides: u32,
+    /// Cuántos se dibujan, uno dentro de otro, alternando montaña y valle.
+    pub nested: u32,
 }
 
 impl Default for RoundToolsRes {
     fn default() -> Self {
-        RoundToolsRes { repeat: false, copies: 8, mirror: false, sides: 16 }
+        RoundToolsRes { repeat: false, copies: 8, mirror: false, oval: false, sides: 16, nested: 1 }
     }
 }
 
@@ -51,8 +56,35 @@ pub struct Pending {
     pub from: (f64, f64),
     pub to: (f64, f64),
     pub snap: SnapKind,
-    /// Los trazos, copias incluidas y recortados al papel.
-    pub strokes: Vec<Stroke>,
+    /// Los trazos, copias incluidas y recortados al papel, y con qué pluma sale cada uno.
+    pub strokes: Vec<(Stroke, SegmentAssignment)>,
+}
+
+/// La otra pluma de plegado.
+fn opposite(pen: SegmentAssignment) -> SegmentAssignment {
+    match pen {
+        SegmentAssignment::Mountain => SegmentAssignment::Valley,
+        SegmentAssignment::Valley => SegmentAssignment::Mountain,
+        other => other,
+    }
+}
+
+/// Los círculos u óvalos de un arrastre del centro hacia fuera, sin copias y sin recortar.
+fn nested_rings(round: &RoundToolsRes, (center, to): Stroke) -> Vec<Vec<Stroke>> {
+    let sides = round.sides as usize;
+    let n = round.nested.max(1);
+    (1..=n)
+        .rev()
+        .map(|k| {
+            let k = f64::from(k) / f64::from(n);
+            let to = (center.0 + k * (to.0 - center.0), center.1 + k * (to.1 - center.1));
+            if round.oval {
+                oval(center, to, sides)
+            } else {
+                ring(center, to, sides)
+            }
+        })
+        .collect()
 }
 
 /// Los trazos de un gesto de dibujo. `None` si soltarlo ahora no haría nada.
@@ -67,43 +99,63 @@ pub fn pending(
     let (from, to, snap) = snapped_stroke(document, gesture, ctrl)?;
     let outline = document.paper_outline();
     let radial = round.radial(document);
+    let plain = |strokes: Vec<Stroke>| strokes.into_iter().map(|s| (s, pen)).collect::<Vec<_>>();
     let strokes = match (tool, pen) {
         // Las tijeras cortan una vez, por donde se arrastra.
-        (EditorTool::Circle, SegmentAssignment::Cut) => ring(from, to, CIRCLE_SIDES),
-        (_, SegmentAssignment::Cut) => vec![(from, to)],
+        (EditorTool::Circle, SegmentAssignment::Cut) if round.oval => {
+            plain(oval(from, to, CIRCLE_SIDES))
+        }
+        (EditorTool::Circle, SegmentAssignment::Cut) => plain(ring(from, to, CIRCLE_SIDES)),
+        (_, SegmentAssignment::Cut) => plain(vec![(from, to)]),
         (EditorTool::Circle, _) => {
-            let mut circles = vec![(from, to)];
-            if round.repeat {
-                let tolerance = 1e-7 * document.paper_size();
-                for (center, through) in radial.copies_of(from, to) {
-                    // Un círculo centrado en el eje es su propia copia.
-                    let same =
-                        |c: &Stroke| (c.0 .0 - center.0).hypot(c.0 .1 - center.1) <= tolerance;
-                    if !circles.iter().any(same) {
-                        circles.push((center, through));
+            let tolerance = 1e-7 * document.paper_size();
+            let mut out: Vec<(Stroke, SegmentAssignment)> = Vec::new();
+            // Un círculo centrado en el centro de simetría, o en su eje, es su propia copia.
+            let mut centers: Vec<(f64, f64)> = Vec::new();
+            let copies = if round.repeat { radial.copies_of(from, to) } else { vec![(from, to)] };
+            for (i, (center, _)) in copies.into_iter().enumerate() {
+                let near = |c: &(f64, f64)| (c.0 - center.0).hypot(c.1 - center.1) <= tolerance;
+                if !round.oval && centers.iter().any(near) {
+                    continue;
+                }
+                centers.push(center);
+                for (k, ring) in nested_rings(round, (from, to)).into_iter().enumerate() {
+                    let pen = if k % 2 == 0 { pen } else { opposite(pen) };
+                    // La copia de un óvalo es el óvalo girado: se gira trazo a trazo.
+                    let copy = ring.into_iter().map(|(a, b)| match i {
+                        0 => (a, b),
+                        i => radial.copies_of(a, b)[i],
+                    });
+                    for piece in copy.flat_map(|(a, b)| inside_paper(&outline, a, b)) {
+                        if !out.iter().any(|&(s, _)| same(s, piece, tolerance)) {
+                            out.push((piece, pen));
+                        }
                     }
                 }
             }
-            circles
-                .into_iter()
-                .flat_map(|(center, through)| ring(center, through, round.sides as usize))
-                .flat_map(|(a, b)| inside_paper(&outline, a, b))
-                .collect()
+            out
         }
-        _ => inside_paper(&outline, from, to)
-            .into_iter()
-            .flat_map(
-                |(a, b)| {
-                    if round.repeat {
-                        radial.strokes(&outline, a, b)
-                    } else {
-                        vec![(a, b)]
-                    }
-                },
+        _ => {
+            plain(
+                inside_paper(&outline, from, to)
+                    .into_iter()
+                    .flat_map(|(a, b)| {
+                        if round.repeat {
+                            radial.strokes(&outline, a, b)
+                        } else {
+                            vec![(a, b)]
+                        }
+                    })
+                    .collect(),
             )
-            .collect(),
+        }
     };
     Some(Pending { from, to, snap, strokes })
+}
+
+fn same(s: Stroke, t: Stroke, tolerance: f64) -> bool {
+    let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1) <= tolerance;
+    (near(s.0, t.0) && near(s.1, t.1)) || (near(s.0, t.1) && near(s.1, t.0))
 }
 
 /// Aplica al documento un gesto de dibujo ya soltado. `None`: no había nada que hacer. `Err`: lo
@@ -122,7 +174,11 @@ pub fn finish(
     if pen == SegmentAssignment::Cut {
         if tool == EditorTool::Circle {
             let radius = (to.0 - from.0).hypot(to.1 - from.1);
-            let cut = document.cut_to_circle(Circle { center: from, radius });
+            let cut = if round.oval {
+                document.cut_to_oval(from, to)
+            } else {
+                document.cut_to_circle(Circle { center: from, radius })
+            };
             return Some(cut.map_err(|e| format!("Corte inválido: {e}")));
         }
         return Some(document.cut_paper(from, to).map_err(|e| {
@@ -150,8 +206,11 @@ pub fn finish(
     if strokes.is_empty() {
         return Some(Err("Eso queda fuera del papel".to_string()));
     }
-    let added = document.add_creases(&strokes, pen).ok()?;
-    (!added.is_empty()).then_some(Ok(()))
+    let mut added = 0;
+    for (stroke, pen) in strokes {
+        added += document.add_creases(&[stroke], pen).ok()?.len();
+    }
+    (added > 0).then_some(Ok(()))
 }
 
 /// La ventanita de la barra.
@@ -164,10 +223,20 @@ pub fn panel(ui: &mut egui::Ui, round: &mut RoundToolsRes) {
             .on_hover_text("Cada copia, además, reflejada: pétalos simétricos");
     });
     ui.separator();
-    ui.label("Círculos (O)");
+    ui.horizontal(|ui| {
+        ui.label("Con la tecla O");
+        ui.selectable_value(&mut round.oval, false, "Círculo");
+        ui.selectable_value(&mut round.oval, true, "Óvalo");
+    });
     let sides = 3..=CIRCLE_SIDES as u32;
-    number_with_presets(ui, "Lados", &mut round.sides, sides, &[6, 8, 12, 16, 24]);
-    ui.weak("Arrastra desde el centro. Con la pluma de corte, recorta la hoja en redondo.");
+    number_with_presets(ui, "Lados", &mut round.sides, sides, &[6, 8, 12, 16, 24, 48]);
+    number_with_presets(ui, "Concéntricos", &mut round.nested, 1..=32, &[1, 3, 5, 8]);
+    ui.weak(if round.oval {
+        "Arrastra del centro a la esquina de la caja del óvalo. Con la pluma de corte, recorta la \
+         hoja."
+    } else {
+        "Arrastra desde el centro. Con la pluma de corte, recorta la hoja en redondo."
+    });
 }
 
 fn number_with_presets(
@@ -268,11 +337,42 @@ mod tests {
         let r = RoundToolsRes { sides: 12, ..con_copias(8, true) };
         arrastrar(&mut d, EditorTool::Circle, Valley, &r, ((1.0, 1.0), (1.0, 1.5)));
         assert_eq!(d.len(), 12);
-        assert_eq!(d.to_crease_pattern().map(|cp| cp.faces.len()).ok(), None, "isla suelta");
+        assert_eq!(d.to_crease_pattern().unwrap().faces.len(), 3, "se une solo al papel");
         // Fuera del centro, uno por copia; en el eje del espejo no salen dos encima.
         let mut d = redondo();
         arrastrar(&mut d, EditorTool::Circle, Valley, &r, ((1.0, 1.5), (1.0, 1.625)));
         assert_eq!(d.len(), 8 * 12);
+    }
+
+    /// Óvalos uno dentro de otro en una hoja rectangular: alternan montaña y valle y, aunque no
+    /// tocan el borde, forman un patrón.
+    #[test]
+    fn ovalos_concentricos_en_una_hoja_rectangular() {
+        let mut d = EditorDocument::with_rect_paper(3.0, 2.0, 8).unwrap();
+        let r = RoundToolsRes { oval: true, nested: 3, sides: 24, ..Default::default() };
+        let caja = ((1.5, 1.0), (2.625, 1.75));
+        assert_eq!(arrastrar(&mut d, EditorTool::Circle, Mountain, &r, caja), Some(Ok(())));
+        assert_eq!(d.len(), 3 * 24);
+        let montes = d.elements().iter().filter(|e| {
+            matches!(
+                e.kind,
+                editor_core::document::ElementKind::Crease { assignment: Mountain, .. }
+            )
+        });
+        assert_eq!(montes.count(), 2 * 24, "el de fuera y el de dentro");
+        assert_eq!(d.to_crease_pattern().unwrap().faces.len(), 7);
+    }
+
+    /// Un óvalo centrado se repite girado, como una flor; en un arrastre recto no hay óvalo.
+    #[test]
+    fn los_ovalos_se_repiten_girados() {
+        let mut d = redondo();
+        let r = RoundToolsRes { oval: true, sides: 16, ..con_copias(4, false) };
+        arrastrar(&mut d, EditorTool::Circle, Valley, &r, ((1.0, 1.0), (1.75, 1.25)));
+        // A 180 grados es él mismo: quedan dos óvalos cruzados.
+        assert_eq!(d.len(), 2 * 16);
+        let plano = arrastrar(&mut d, EditorTool::Circle, Valley, &r, ((1.0, 1.0), (1.75, 1.0)));
+        assert!(plano.is_none_or(|r| r.is_err()));
     }
 
     #[test]
@@ -282,6 +382,11 @@ mod tests {
         let cabe = ((1.0, 1.0), (1.0, 1.75));
         assert_eq!(arrastrar(&mut d, EditorTool::Circle, Cut, &r, cabe), Some(Ok(())));
         assert!((d.round_paper().unwrap().radius - 0.75).abs() < 1e-9);
+        let mut d = EditorDocument::default();
+        let oval = RoundToolsRes { oval: true, ..r };
+        let ancho = ((1.0, 1.0), (1.75, 1.5));
+        assert_eq!(arrastrar(&mut d, EditorTool::Circle, Cut, &oval, ancho), Some(Ok(())));
+        assert_eq!(d.paper_extent(), (1.5, 1.0));
         let mut d = EditorDocument::default();
         let sale = ((0.25, 0.25), (1.0, 0.25));
         assert!(arrastrar(&mut d, EditorTool::Circle, Cut, &r, sale).unwrap().is_err());

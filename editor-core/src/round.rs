@@ -1,4 +1,4 @@
-//! Papel REDONDO, rejilla radial y simetría alrededor del centro.
+//! Papel REDONDO, círculos y óvalos, rejilla radial y simetría alrededor del centro.
 //!
 //! El motor solo conoce polígonos, así que un papel redondo es un polígono regular de
 //! [`CIRCLE_SIDES`] lados: se ve redondo y todo lo demás (validar, plegar, exportar) funciona sin
@@ -149,6 +149,26 @@ pub fn ring(center: Point, through: Point, sides: usize) -> Vec<Stroke> {
         k => at_angle(center, r, a0 + TAU * k as f64 / sides as f64),
     };
     (0..sides).map(|k| (vertice(k), vertice(k + 1))).collect()
+}
+
+/// Un óvalo (elipse) de `sides` lados centrado en `center` y metido en la caja que tiene una
+/// esquina en `corner`, lado a lado.
+pub fn oval(center: Point, corner: Point, sides: usize) -> Vec<Stroke> {
+    let points = oval_outline(center, corner, sides);
+    (0..points.len()).map(|k| (points[k], points[(k + 1) % points.len()])).collect()
+}
+
+/// Los vértices de [`oval`], en sentido antihorario desde arriba. Vacío si la caja es plana.
+fn oval_outline(center: Point, corner: Point, sides: usize) -> Vec<Point> {
+    let half = ((corner.0 - center.0).abs(), (corner.1 - center.1).abs());
+    let flat = !(half.0.is_finite() && half.1.is_finite()) || half.0 <= 0.0 || half.1 <= 0.0;
+    if sides < 3 || flat {
+        return Vec::new();
+    }
+    (0..sides)
+        .map(|k| at_angle((0.0, 0.0), 1.0, TAU * k as f64 / sides as f64))
+        .map(|u| (center.0 + half.0 * u.0, center.1 + half.1 * u.1))
+        .collect()
 }
 
 /// Repetir alrededor de un centro: `copies` giros y, con `mirror`, además su espejo respecto al
@@ -336,6 +356,34 @@ impl EditorDocument {
         Ok(())
     }
 
+    /// Recorta el papel en el óvalo centrado en `center` y metido en la caja que tiene una
+    /// esquina en `corner`. Tiene que caber en la hoja.
+    pub fn cut_to_oval(&mut self, center: Point, corner: Point) -> Result<(), String> {
+        let half = ((corner.0 - center.0).abs(), (corner.1 - center.1).abs());
+        let size = self.paper_size();
+        let tolerance = SAME_POINT * size;
+        if (half.0 - half.1).abs() <= tolerance {
+            return self.cut_to_circle(Circle { center, radius: half.0 });
+        }
+        let least = half.0.min(half.1);
+        if least.is_nan() || least <= tolerance {
+            return Err("el óvalo es demasiado estrecho".to_string());
+        }
+        let outline = self.paper_outline();
+        let cut = oval_outline(center, corner, CIRCLE_SIDES);
+        let inside = |p: Point| point_in_polygon(&outline, p) || on_outline(&outline, p, tolerance);
+        if !cut.iter().all(|&p| inside(p)) {
+            return Err("el óvalo se sale del papel".to_string());
+        }
+        let origin = (center.0 - half.0, center.1 - half.1);
+        self.crop_to(&cut);
+        self.map_geometry(1.0, origin);
+        let outline =
+            cut.iter().map(|p| ((p.0 - origin.0).max(0.0), (p.1 - origin.1).max(0.0))).collect();
+        self.set_polar_grid(None);
+        self.set_paper(Paper::Polygon { outline })
+    }
+
     /// Distancia de un punto del papel a su borde (0 si está fuera).
     fn room_around(&self, p: Point) -> f64 {
         let outline = self.paper_outline();
@@ -350,12 +398,21 @@ impl EditorDocument {
             .fold(f64::INFINITY, f64::min)
     }
 
-    /// Un papel cuadrado del tamaño del redondo. El dibujo no se toca.
+    /// Un papel cuadrado del tamaño del que hay. El dibujo no se toca.
     pub fn make_square(&mut self) -> Result<(), String> {
         if self.round_paper().is_some() {
             self.set_polar_grid(None);
         }
         self.set_paper(Paper::Square { size: self.paper_size() })
+    }
+
+    /// Un papel rectangular con el ancho y el alto del que hay, para cambiarlos por separado.
+    pub fn make_rect(&mut self) -> Result<(), String> {
+        if self.round_paper().is_some() {
+            self.set_polar_grid(None);
+        }
+        let (width, height) = self.paper_extent();
+        self.set_paper(Paper::Rect { width, height })
     }
 
     /// Cambia el diámetro de un papel redondo, y con él todo el dibujo: si solo cambiara el
@@ -795,6 +852,59 @@ mod tests {
         d.cut_to_circle(Circle { center: (0.6, 0.6), radius: 0.5 }).unwrap();
         assert!((d.round_paper().unwrap().radius - 0.5).abs() < 1e-9);
         assert_eq!(d.to_crease_pattern().unwrap().faces.len(), 2);
+    }
+
+    /// Un óvalo solo, en una hoja rectangular: no toca el borde y aun así es un patrón.
+    #[test]
+    fn un_ovalo_suelto_en_un_rectangulo_es_un_patron() {
+        let mut d = EditorDocument::with_rect_paper(3.0, 2.0, 8).unwrap();
+        for k in 1..=3 {
+            let k = f64::from(k) / 3.0;
+            let anillo = oval((1.5, 1.0), (1.5 + 1.2 * k, 1.0 + 0.7 * k), 24);
+            assert_eq!(anillo.len(), 24);
+            d.add_creases(&anillo, Mountain).unwrap();
+        }
+        let cp = d.to_crease_pattern().expect("se une solo");
+        assert_eq!(cp.faces.len(), 1 + 2 * 3);
+        assert_eq!(cp.creases.iter().filter(|c| c.assignment.is_fold()).count(), 3 * 24);
+        assert_eq!(d.len(), 3 * 24, "los tramos auxiliares no son del dibujo");
+    }
+
+    #[test]
+    fn el_ovalo_llena_su_caja() {
+        let anillo = oval((1.0, 1.0), (1.8, 0.5), 32);
+        let puntos: Vec<Point> = anillo.iter().map(|s| s.0).collect();
+        let (lo, hi) = bounds(&puntos);
+        assert!(cerca(lo, (0.2, 0.5)) && cerca(hi, (1.8, 1.5)), "{lo:?} {hi:?}");
+        assert!(anillo.windows(2).all(|w| w[0].1 == w[1].0), "sin saltos");
+        // Aplastado no es un óvalo.
+        assert!(oval((1.0, 1.0), (1.8, 1.0), 32).is_empty());
+    }
+
+    #[test]
+    fn cortar_un_ovalo_deja_una_hoja_ovalada() {
+        let mut d = EditorDocument::with_rect_paper(3.0, 2.0, 8).unwrap();
+        d.add_crease((0.0, 1.0), (3.0, 1.0), Mountain).unwrap();
+        let antes = d.clone();
+        assert!(d.cut_to_oval((1.5, 1.0), (3.5, 1.5)).is_err());
+        assert_eq!(d, antes, "si no cabe no se toca nada");
+        d.cut_to_oval((1.5, 1.0), (2.75, 1.75)).unwrap();
+        let (w, h) = d.paper_extent();
+        assert!((w - 2.5).abs() < 1e-9 && (h - 1.5).abs() < 1e-9, "{w} x {h}");
+        assert_eq!(d.to_crease_pattern().unwrap().faces.len(), 2, "el pliegue llega a los bordes");
+        // En una caja cuadrada es un círculo, con su rejilla.
+        let mut d = EditorDocument::default();
+        d.cut_to_oval((1.0, 1.0), (1.5, 1.5)).unwrap();
+        assert!(d.round_paper().is_some() && d.polar_grid().is_some());
+    }
+
+    #[test]
+    fn de_redondo_a_rectangular_se_conserva_el_dibujo() {
+        let mut d = redondo();
+        d.add_crease((1.0, 0.0), (1.0, 2.0), Mountain).unwrap();
+        d.make_rect().unwrap();
+        assert!(matches!(d.paper(), Paper::Rect { .. }) && d.polar_grid().is_none());
+        assert_eq!((d.paper_extent(), d.len()), ((2.0, 2.0), 1));
     }
 
     #[test]

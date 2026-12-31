@@ -264,6 +264,15 @@ impl FigureFailure {
 pub fn failure_of_verdict(verdict: &FigureVerdict) -> Option<FigureFailure> {
     match verdict {
         FigureVerdict::Figure(_) => None,
+        FigureVerdict::NotFlat { culprits }
+            if !culprits.is_empty() && culprits.iter().all(on_curve) =>
+        {
+            Some(FigureFailure {
+                blame: Blame::Engine,
+                summary: CURVES_HEAD.to_string(),
+                items: Vec::new(),
+            })
+        }
         FigureVerdict::NotFlat { culprits } => Some(pattern_failure(
             culprits,
             &explained_head("El patrón tiene un error: no se puede plegar plano.", culprits, None),
@@ -436,7 +445,8 @@ fn explained_head(
 /// Un aviso por culpa del patrón: el resumen y, si el motor no localizó nada, la nota que lo
 /// explica en vez de un aviso mudo.
 fn pattern_failure(culprits: &[Culprit], summary: &str, unlocated_note: &str) -> FigureFailure {
-    let items: Vec<FailureItem> = culprits.iter().map(item_of).collect();
+    // Los puntos de una curva no hay que corregirlos.
+    let items: Vec<FailureItem> = culprits.iter().filter(|c| !on_curve(c)).map(item_of).collect();
     let located = items.iter().filter(|i| i.focus_point().is_some()).count();
     let summary = match (items.len(), located) {
         (0, _) => format!("{summary} {unlocated_note}"),
@@ -450,6 +460,15 @@ fn pattern_failure(culprits: &[Culprit], summary: &str, unlocated_note: &str) ->
 /// Frase con que se avisa de que NO hay plegado completo por un límite nuestro (no del dibujo).
 pub const APPROXIMATE_HEAD: &str = "El plegado completo de este patrón todavía no está \
      disponible; la barra muestra una aproximación.";
+
+/// El patrón solo tiene de particular que lleva pliegues curvos.
+const CURVES_HEAD: &str =
+    "Los pliegues curvos no se pueden plegar planos: el papel se curva a los \
+     dos lados. No es un error de tu dibujo; la barra muestra una aproximación.";
+
+fn on_curve(c: &Culprit) -> bool {
+    c.cause == CulpritCause::Curve
+}
 
 fn engine_failure(why: &str) -> FigureFailure {
     FigureFailure {
@@ -497,6 +516,9 @@ fn item_of(c: &Culprit) -> FailureItem {
              papel."
         }
         CulpritCause::PinchFace => "El papel se pellizca aquí: las capas se atravesarían.",
+        CulpritCause::Curve => {
+            "Punto de un pliegue curvo: aquí el papel se curva en vez de aplastarse."
+        }
         // El borde no tiene la regla de Maekawa (no se cierra un ciclo alrededor): sus textos
         // dicen lo que el motor midió, no «deben diferir en 2».
         CulpritCause::BorderStrip => {
@@ -1493,6 +1515,23 @@ mod tests {
             assert!(f.summary.contains("no es un error de tu dibujo"), "{}", f.summary);
             assert!(f.items.is_empty(), "el motor no da ubicacion en estos casos");
         }
+    }
+
+    /// GARANTIZA que un patrón cuyo único «fallo» son sus pliegues curvos no se anuncia como error
+    /// del dibujo; si además hay uno de verdad, sí, y solo se señala ese.
+    #[test]
+    fn curved_creases_alone_are_not_an_error_of_the_drawing() {
+        let culprit =
+            |cause, x| Culprit { cause, text: String::new(), geom: CulpritGeom::Point([x, 0.0]) };
+        let curves = vec![culprit(CulpritCause::Curve, 0.0), culprit(CulpritCause::Curve, 1.0)];
+        let f = failure_of_verdict(&FigureVerdict::NotFlat { culprits: curves.clone() }).unwrap();
+        assert_eq!((f.blame, f.items.len()), (Blame::Engine, 0));
+        assert!(f.summary.contains("pliegues curvos"), "{}", f.summary);
+        let mut mixed = vec![culprit(CulpritCause::Maekawa, 2.0)];
+        mixed.extend(curves);
+        let f = failure_of_verdict(&FigureVerdict::NotFlat { culprits: mixed }).unwrap();
+        assert_eq!((f.blame, f.items.len()), (Blame::Pattern, 1));
+        assert!(f.summary.contains("1 sitio(s)"), "{}", f.summary);
     }
 
     /// GARANTIZA (S1): si el worker NO PUEDE ARRANCAR, el aviso dice en llano que el cálculo

@@ -84,6 +84,7 @@ fn gravedad(cause: CulpritCause) -> u8 {
         CulpritCause::Kawasaki => 3,
         CulpritCause::LocalFlatFold => 4,
         CulpritCause::Holonomy => 5,
+        CulpritCause::Curve => 6,
         _ => 0,
     }
 }
@@ -121,6 +122,34 @@ fn miura_con_tres_defectos() -> (CreasePattern, [usize; 3]) {
     cp.vertices[kawasaki].position.x += 0.013;
     cp.vertices[kawasaki].position.y -= 0.007;
     (cp, [impar, maekawa, kawasaki])
+}
+
+/// Los pliegues curvos se nombran como tales, y detrás de lo que sí hay que corregir.
+#[test]
+fn un_ovalo_no_es_un_error_del_dibujo() {
+    use editor_core::document::EditorDocument;
+    use engine::planar::SegmentAssignment::{Mountain, Valley};
+    let mut doc = EditorDocument::new(4.0, 8).unwrap();
+    let en = |k: usize| {
+        let a = std::f64::consts::TAU * (k % 24) as f64 / 24.0;
+        (1.3 + a.cos(), 2.0 + 1.6 * a.sin())
+    };
+    for k in 0..24 {
+        doc.add_crease(en(k), en(k + 1), Mountain).unwrap().unwrap();
+    }
+    let causas = |doc: &EditorDocument| -> Vec<CulpritCause> {
+        let report = report_of(doc.to_crease_pattern().unwrap());
+        let FigureVerdict::NotFlat { culprits } = report.verdict else {
+            panic!("debia ser NotFlat: {:?}", report.verdict)
+        };
+        culprits.iter().map(|c| c.cause).collect()
+    };
+    assert_eq!(causas(&doc), vec![CulpritCause::Curve; 24]);
+    doc.add_crease((3.0, 0.0), (3.0, 4.0), Mountain).unwrap().unwrap();
+    doc.add_crease((3.0, 2.0), (4.0, 2.0), Valley).unwrap().unwrap();
+    let con_error = causas(&doc);
+    assert_ne!(con_error[0], CulpritCause::Curve, "{con_error:?}");
+    assert_eq!(con_error.iter().filter(|&&c| c == CulpritCause::Curve).count(), 24);
 }
 
 #[test]

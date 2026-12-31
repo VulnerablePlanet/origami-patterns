@@ -2764,7 +2764,7 @@ mod tests {
         let (mut state, mut c) = (ProjectsScreenRes::default(), client());
         let png = crate::reconstruct_ui::cruz_palida_para_tests();
         let image = formats::reconstruct::image_from_file(&png).unwrap();
-        let out = formats::reconstruct::reconstruct(image, Default::default()).unwrap();
+        let out = formats::reconstruct::reconstruct(image, Default::default());
         let pattern = crate::file_io::reconstructed_pattern(&out).map(|(p, _)| p);
         state.import_pattern("cruz.png".to_string(), pattern, &mut c);
         pump(&mut state, &mut c);

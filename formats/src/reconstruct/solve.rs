@@ -1,13 +1,11 @@
 //! Montes y valles: lo que dice la imagen, comprobado y completado por el motor.
 
-use super::evidence::Segment;
-use super::grid::Grid;
-use super::Reconstruction;
 use engine::cp::{Crease, CreaseAssignment, CreasePattern, Vertex};
-use engine::flat_fold::local_flat_foldability_check;
+use engine::flat_fold::{local_flat_foldability_check, FlatFoldViolationKind};
 use engine::flat_layers::job::{FlatLayerJob, FlatLayers, JobStatus, LayerParams};
+use engine::islands::island_links;
 use engine::mv_assign::{AssignOutcome, AssignParams, AssignStatus, MvAssignJob};
-use engine::planar::{self, planarize_with_border};
+use engine::planar::{self, planarize_with_border, PlanarError};
 
 enum State {
     /// Comprobando que lo leído pliega tal cual.
@@ -17,8 +15,27 @@ enum State {
     Done,
 }
 
+/// Una línea leída, en las unidades de quien la lee.
+#[derive(Clone, Copy)]
+pub(super) struct Line {
+    pub a: (f64, f64),
+    pub b: (f64, f64),
+    /// `None` = el color no dice si es monte o valle.
+    pub kind: Option<CreaseAssignment>,
+    pub weak: bool,
+    /// Es un trozo de un pliegue curvo.
+    pub curved: bool,
+}
+
+/// El patrón terminado, en las unidades en que se leyó.
+pub(super) struct Solved {
+    pub cp: CreasePattern,
+    pub computed: usize,
+    pub folds: Option<bool>,
+    pub curved: bool,
+}
+
 pub(super) struct Solve {
-    /// El patrón en medias celdas.
     cp: CreasePattern,
     /// Pliegues sin color (no tienen más remedio que calcularse) y de color dudoso.
     unknown: Vec<bool>,
@@ -26,40 +43,50 @@ pub(super) struct Solve {
     free: Vec<bool>,
     computed: usize,
     folds: Option<bool>,
+    curved: bool,
     state: State,
 }
 
 impl Solve {
-    pub fn new(grid: &Grid, segments: Vec<Segment>) -> Solve {
-        let punto = |p: (i32, i32)| (p.0 as f64, p.1 as f64);
-        let (w, h) = (2.0 * grid.nx as f64, 2.0 * grid.ny as f64);
-        let trazos: Vec<planar::Segment> = segments
+    /// `border` es el contorno del papel, en sentido antihorario.
+    pub fn new(border: &[(f64, f64)], lines: &[Line]) -> Solve {
+        let mut trazos: Vec<planar::Segment> = lines
             .iter()
             .map(|s| match s.kind {
-                Some(CreaseAssignment::Mountain) => {
-                    planar::Segment::mountain(punto(s.a), punto(s.b))
-                }
-                _ => planar::Segment::valley(punto(s.a), punto(s.b)),
+                Some(CreaseAssignment::Mountain) => planar::Segment::mountain(s.a, s.b),
+                _ => planar::Segment::valley(s.a, s.b),
             })
             .collect();
-        let borde = [(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)];
-        let (cp, plano) = match planarize_with_border(&borde, &trazos) {
+        let mut leido = planarize_with_border(border, &trazos);
+        if let Err(PlanarError::Disconnected) = leido {
+            trazos.extend(island_links(border, &trazos));
+            leido = planarize_with_border(border, &trazos);
+        }
+        let (cp, plano) = match leido {
             Ok(cp) => (cp, true),
             // Lo leído no forma un patrón (un pliegue colgante, por ejemplo): se entrega suelto.
-            Err(_) => (suelto(&segments), false),
+            Err(_) => (suelto(border, lines), false),
         };
         // Cada pliegue del patrón hereda la duda del trazo del que sale.
-        let origen: Vec<Option<&Segment>> = cp
+        let origen: Vec<Option<&Line>> = cp
             .creases
             .iter()
             .map(|c| {
                 let (p, q) = (cp.vertices[c.v0].position, cp.vertices[c.v1].position);
                 let medio = ((p.x + q.x) / 2.0, (p.y + q.y) / 2.0);
-                segments.iter().find(|s| c.assignment.is_fold() && holds(s, medio))
+                if !c.assignment.is_fold() {
+                    return None;
+                }
+                lines.iter().min_by(|s, t| detour(s, medio).total_cmp(&detour(t, medio)))
             })
             .collect();
-        let unknown: Vec<bool> =
-            origen.iter().map(|s| s.is_some_and(|s| s.kind.is_none())).collect();
+        // Un pliegue curvo no pliega plano, y Maekawa no dice nada de sus colores.
+        let curved = lines.iter().any(|l| l.curved);
+        let unknown: Vec<bool> = if plano && !curved && colors_mean_nothing(&cp) {
+            origen.iter().map(Option::is_some).collect()
+        } else {
+            origen.iter().map(|s| s.is_some_and(|s| s.kind.is_none())).collect()
+        };
         let weak = origen.iter().map(|s| s.is_some_and(|s| s.weak)).collect();
         let mut solve = Solve {
             free: unknown.clone(),
@@ -68,11 +95,10 @@ impl Solve {
             weak,
             computed: 0,
             folds: None,
+            curved,
             state: State::Done,
         };
-        if plano {
-            solve.free_bad_vertices();
-        }
+        let plano = plano && solve.free_bad_vertices();
         solve.computed = solve.free.iter().filter(|&&f| f).count();
         if !plano {
             solve.folds = Some(false);
@@ -89,8 +115,15 @@ impl Solve {
 
     /// Donde los colores leídos no cuadran en un vértice, alguno está mal: se sueltan todos los
     /// suyos. Solo se miran los vértices sin ningún pliegue ya libre.
-    fn free_bad_vertices(&mut self) {
-        let Err(malos) = local_flat_foldability_check(&self.cp, 1e-6) else { return };
+    ///
+    /// `false` = en alguno el fallo es de la geometría: ningún color lo arregla, y buscarlos por
+    /// todo el patrón sería perder el tiempo.
+    fn free_bad_vertices(&mut self) -> bool {
+        use FlatFoldViolationKind::{DegreeNotFoldable, Kawasaki};
+        let Err(malos) = local_flat_foldability_check(&self.cp, 1e-6) else { return true };
+        if malos.iter().any(|m| matches!(m.kind, DegreeNotFoldable { .. } | Kawasaki { .. })) {
+            return false;
+        }
         for malo in malos {
             let suyos: Vec<usize> = (0..self.cp.creases.len())
                 .filter(|&i| {
@@ -104,6 +137,7 @@ impl Solve {
                 }
             }
         }
+        true
     }
 
     fn assign(&mut self) {
@@ -160,47 +194,58 @@ impl Solve {
         matches!(self.state, State::Done)
     }
 
-    pub fn into_outcome(self, grid: &Grid) -> Option<Reconstruction> {
+    /// El resultado (`None` si no ha terminado).
+    pub fn into_solved(self) -> Option<Solved> {
         if !matches!(self.state, State::Done) {
             return None;
         }
         let mut cp = self.cp;
         cp.faces.clear();
-        for v in &mut cp.vertices {
-            v.position.x = grid.left + v.position.x * grid.step / 2.0;
-            v.position.y = v.position.y * grid.step / 2.0 - grid.bottom;
-        }
-        Some(Reconstruction {
-            cp,
-            cells: (grid.nx, grid.ny),
-            computed: self.computed,
-            folds: self.folds,
-        })
+        let Solve { computed, folds, curved, .. } = self;
+        Some(Solved { cp, computed, folds, curved })
     }
 }
 
-/// `p` cae dentro del trazo (rectas y diagonales: la suma de distancias es exacta).
-fn holds(s: &Segment, p: (f64, f64)) -> bool {
+/// Lo que alarga el camino de punta a punta pasar por `p`: nada, si está en la línea.
+fn detour(s: &Line, p: (f64, f64)) -> f64 {
     let d = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).hypot(a.1 - b.1);
-    let a = (s.a.0 as f64, s.a.1 as f64);
-    let b = (s.b.0 as f64, s.b.1 as f64);
-    d(a, p) + d(p, b) - d(a, b) < 1e-9
+    d(s.a, p) + d(p, s.b) - d(s.a, s.b)
 }
 
-/// Los trazos tal cual, sin partir en los cruces ni añadir contorno.
-fn suelto(segments: &[Segment]) -> CreasePattern {
+/// ¿Dicen algo los colores? Si en la mayoría de los vértices no hay dos montes más que valles, o al
+/// revés (Maekawa), el dibujo los usa para otra cosa, o es todo de un color.
+fn colors_mean_nothing(cp: &CreasePattern) -> bool {
+    let mut around = vec![(0i32, 0i32); cp.vertices.len()];
+    for c in cp.creases.iter().filter(|c| c.assignment.is_fold()) {
+        let up = if c.assignment == CreaseAssignment::Mountain { 1 } else { -1 };
+        for v in [c.v0, c.v1] {
+            around[v].0 += 1;
+            around[v].1 += up;
+        }
+    }
+    let inside = cp.vertices.iter().zip(around).filter(|(v, _)| !v.is_boundary);
+    let even: Vec<i32> =
+        inside.filter(|(_, (n, _))| *n >= 4 && n % 2 == 0).map(|(_, (_, up))| up.abs()).collect();
+    2 * even.iter().filter(|&&up| up != 2).count() > even.len()
+}
+
+/// El contorno y los trazos tal cual, sin partir en los cruces.
+fn suelto(border: &[(f64, f64)], lines: &[Line]) -> CreasePattern {
     let mut vertices: Vec<Vertex> = Vec::new();
     let mut indices = std::collections::BTreeMap::new();
     let mut creases = Vec::new();
-    for s in segments {
-        let [v0, v1] = [s.a, s.b].map(|p| {
-            *indices.entry(p).or_insert_with(|| {
-                let position = nalgebra::Point2::new(p.0 as f64, p.1 as f64);
-                vertices.push(Vertex { position, is_boundary: false });
+    let sides = (0..border.len())
+        .map(|i| (border[i], border[(i + 1) % border.len()], CreaseAssignment::Border));
+    let folds = lines.iter().map(|s| (s.a, s.b, s.kind.unwrap_or(CreaseAssignment::Valley)));
+    for (a, b, assignment) in sides.chain(folds) {
+        let [v0, v1] = [a, b].map(|p| {
+            *indices.entry([p.0, p.1].map(f64::to_bits)).or_insert_with(|| {
+                let position = nalgebra::Point2::new(p.0, p.1);
+                let is_boundary = assignment == CreaseAssignment::Border;
+                vertices.push(Vertex { position, is_boundary });
                 vertices.len() - 1
             })
         });
-        let assignment = s.kind.unwrap_or(CreaseAssignment::Valley);
         creases.push(Crease { v0, v1, assignment, target_fold_angle: 0.0 });
     }
     CreasePattern { vertices, creases, faces: Vec::new() }

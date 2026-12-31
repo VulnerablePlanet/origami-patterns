@@ -424,7 +424,7 @@ impl BarMenu {
             BarMenu::Folds => (icons::FOLDS, "Montes y valles"),
             BarMenu::Paper => (icons::SHEET, "Papel y vista"),
             BarMenu::Grid => (icons::GRID, "Rejilla"),
-            BarMenu::Round => (icons::RADIAL, "Simetría radial y círculos"),
+            BarMenu::Round => (icons::RADIAL, "Simetría radial, círculos y óvalos"),
             BarMenu::Marks => (icons::MARKS, "Colores y marcas"),
         }
     }
@@ -537,7 +537,7 @@ fn pattern_tools(
             icons::CIRCLE,
             "Círculo",
             "O",
-            "Arrastra desde el centro. Con la pluma de corte, recorta la hoja en redondo",
+            "Círculo u óvalo: arrastra desde el centro. Con la pluma de corte, recorta la hoja",
             EditorTool::Circle,
             UiAction::ToolCircle,
         ),
@@ -563,7 +563,7 @@ fn pattern_tools(
         ),
         options(
             BarMenu::Round,
-            "Repite lo que dibujas alrededor del centro, y cuántos lados tienen los círculos",
+            "Repite lo que dibujas alrededor del centro, y cómo son los círculos y óvalos",
             Look::of_switch(switches.repeat),
         ),
         options(
@@ -982,7 +982,7 @@ fn forget_the_old_drawing(
     *view = None;
 }
 
-/// Panel de PAPEL (7.0): forma (cuadrado o redondo) y tamaño. Hacerlo redondo recorta lo dibujado
+/// Panel de PAPEL (7.0): forma (cuadrado, rectangular o redondo) y tamaño. Hacerlo redondo recorta lo dibujado
 /// fuera; cambiar el lado de un cuadrado solo lo limita a la hoja. De un papel recortado a mano se
 /// enseña cuántos lados tiene.
 /// Devuelve si mutó el documento.
@@ -990,13 +990,20 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
     let mut mutated = false;
     let (w, h) = document.paper_extent();
 
-    // Cuadrado o redondo; las demás formas salen de recortar con la pluma de corte (Fase 8).
+    // Las demás formas, la ovalada incluida, salen de recortar con la pluma de corte (Fase 8).
     let round = document.round_paper();
     ui.horizontal(|ui| {
         ui.label("Forma");
         let square = matches!(document.paper(), Paper::Square { .. });
         if ui.selectable_label(square, "Cuadrado").clicked() && !square {
             mutated |= document.make_square().is_ok();
+        }
+        let rect = matches!(document.paper(), Paper::Rect { .. });
+        let button = ui
+            .selectable_label(rect, "Rectangular")
+            .on_hover_text("El ancho y el alto se cambian por separado");
+        if button.clicked() && !rect {
+            mutated |= document.make_rect().is_ok();
         }
         ui.add_enabled_ui(document.can_be_round(), |ui| {
             let button = ui.selectable_label(round.is_some(), "Redondo").on_hover_text(

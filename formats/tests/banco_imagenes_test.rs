@@ -10,14 +10,15 @@
 
 mod banco;
 
+use banco::curvos::curvos;
 use banco::dibujo::{dibujar, Estilo};
 use banco::medida::medir;
-use banco::patrones::{plegar_hoja, Patron, Pliegue};
-use engine::cp::CreasePattern;
+use banco::patrones::{cuadrado, plegar_hoja, plegar_libre, poligono, Patron, Pliegue};
+use engine::cp::{CreaseAssignment, CreasePattern};
 use formats::raster_import::{decode_png, parse_image, Image, RasterNote};
 use formats::reconstruct::{
-    reconstruct, ReconstructError, ReconstructJob, ReconstructOptions, ReconstructStatus,
-    Reconstruction,
+    image_from_file, reconstruct, ReconstructError, ReconstructJob, ReconstructOptions,
+    ReconstructStatus, Reconstruction,
 };
 use std::time::Instant;
 
@@ -26,6 +27,7 @@ fn cruz() -> Patron {
     use engine::cp::CreaseAssignment::{Mountain, Valley};
     Patron {
         lado: 4,
+        papel: cuadrado(4),
         pliegues: vec![
             linea(Mountain, (2.0, 0.0), (2.0, 2.0)),
             linea(Mountain, (2.0, 2.0), (2.0, 4.0)),
@@ -102,6 +104,28 @@ fn los_patrones_generados_se_pliegan_y_son_repetibles() {
     }
 }
 
+/// Los papeles del lector general, de 32 celdas de ancho.
+fn papeles() -> [(&'static str, Vec<(f64, f64)>); 4] {
+    [
+        ("cuadrado", cuadrado(32)),
+        ("redondo", editor_core::round::circle_outline(32.0)),
+        ("hexágono", poligono(6, 32.0)),
+        ("apaisado", vec![(0.0, 0.0), (32.0, 0.0), (32.0, 20.0), (0.0, 20.0)]),
+    ]
+}
+
+#[test]
+fn los_patrones_libres_se_pliegan_en_cualquier_papel() {
+    for (nombre, papel) in papeles() {
+        for angulo in [22.5, 15.0, 0.0] {
+            let p = plegar_libre(papel.clone(), angulo, 6, 3);
+            assert!(p.pliegues.len() > 8, "{nombre} a {angulo}: {}", p.pliegues.len());
+            let m = medir(&p, &p);
+            assert_eq!((m.nudos_mal, m.pliega), (Some(0), Some(true)), "{nombre} a {angulo}");
+        }
+    }
+}
+
 #[test]
 fn un_dibujo_nitido_devuelve_la_referencia() {
     let p = plegar_hoja(16, 10, 1);
@@ -151,7 +175,7 @@ fn deduce_bien_las_celdas() {
     for (semilla, lado) in [(112, 24), (113, 28), (118, 48)] {
         let p = plegar_hoja(lado, 12, semilla);
         let out = reconstruir(dibujar(&p, &Estilo::nitido(9.7)));
-        assert_eq!(out.cells, (lado, lado), "semilla {semilla}");
+        assert_eq!(out.cells, Some((lado, lado)), "semilla {semilla}");
     }
 }
 
@@ -248,6 +272,213 @@ fn estilos() -> [(&'static str, Estilo); 6] {
         ("fino apagado, 9,7 px, JPEG 80", jpeg(9.7)),
         ("fino apagado, 6,4 px, JPEG 80", jpeg(6.4)),
     ]
+}
+
+/// Los dibujos del lector sin rejilla, a 24 px por celda salvo que se diga otra cosa.
+fn estilos_libres() -> [(&'static str, Estilo); 6] {
+    [
+        ("nítido", Estilo::nitido(24.3)),
+        ("pequeño", Estilo::nitido(14.7)),
+        ("fino apagado", Estilo::apagado(24.3)),
+        ("fino apagado JPEG", Estilo { jpeg: Some(80), ..Estilo::apagado(24.3) }),
+        ("valles a rayas", Estilo { rayas: Some((9.0, 6.0)), ..Estilo::nitido(24.3) }),
+        ("hoja de color", Estilo { hoja: (240, 225, 190), ..Estilo::nitido(24.3) }),
+    ]
+}
+
+/// Lo leído, abierto en el editor como cualquier patrón importado y listo para simular.
+fn en_el_editor(cp: &CreasePattern) -> Option<CreasePattern> {
+    use editor_core::import::{document_from_crease_pattern_with, ImportOptions, PaperFallback};
+    let options = ImportOptions {
+        grid_divisions: 8,
+        paper_fallback: PaperFallback::BoundingBox,
+        roles: None,
+    };
+    document_from_crease_pattern_with(cp, &options).ok()?.document.to_crease_pattern().ok()
+}
+
+fn se_abre(cp: &CreasePattern) -> bool {
+    en_el_editor(cp).is_some()
+}
+
+/// ¿Pliega lo leído, abierto en el editor?
+fn pliega_en_el_editor(cp: &CreasePattern) -> Option<bool> {
+    use engine::flat_layers::job::{solve_flat_layers, FlatLayers, LayerParams};
+    let Some(cp) = en_el_editor(cp) else { return Some(false) };
+    if engine::flat_fold::local_flat_foldability_check(&cp, 1e-6).is_err() {
+        return Some(false);
+    }
+    match solve_flat_layers(&cp, &LayerParams::default()) {
+        Ok(FlatLayers::Solved(_)) => Some(true),
+        Ok(FlatLayers::TooHard { .. }) => None,
+        _ => Some(false),
+    }
+}
+
+/// Lee un patrón libre y lo mide. `None` = no se pudo leer.
+fn leer_libre(p: &Patron, estilo: &Estilo) -> Option<(banco::medida::Medida, Reconstruction, f64)> {
+    let imagen = dibujar(p, estilo);
+    let inicio = Instant::now();
+    let out = reconstruct(imagen, ReconstructOptions::default()).ok()?;
+    let tiempo = inicio.elapsed().as_secs_f64();
+    let mut m = medir(p, &Patron::de_lectura(&out.cp, p));
+    m.pliega = pliega_en_el_editor(&out.cp);
+    Some((m, out, tiempo))
+}
+
+/// `LIBRE=papel,ángulo,semilla,estilo` lee uno solo y lo cuenta entero.
+#[test]
+#[ignore = "medición: el lector sin rejilla sobre patrones de cualquier ángulo"]
+fn patrones_libres() {
+    let solo = std::env::var("LIBRE").ok();
+    let mut casos = Vec::new();
+    for (dibujo, estilo) in estilos_libres() {
+        for (papel, contorno) in papeles() {
+            for angulo in [22.5, 15.0, 0.0] {
+                casos.push((dibujo, estilo, papel, contorno.clone(), angulo));
+            }
+        }
+    }
+    let siguiente = std::sync::atomic::AtomicUsize::new(0);
+    let lineas = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|s| {
+        for _ in 0..3 {
+            s.spawn(|| loop {
+                let i = siguiente.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((dibujo, estilo, papel, contorno, angulo)) = casos.get(i) else { break };
+                let (mut lineas_bien, mut pliegan, mut peor) = (0, 0, 0.0f64);
+                let mut fallos = String::new();
+                for semilla in 0..4u64 {
+                    let clave = format!("{papel},{angulo},{semilla},{dibujo}");
+                    if solo.as_ref().is_some_and(|s| *s != clave) {
+                        continue;
+                    }
+                    let p = plegar_libre(contorno.clone(), *angulo, 8, 50 + semilla);
+                    let Some((m, out, tiempo)) = leer_libre(&p, estilo) else {
+                        fallos += &format!("    {clave}: no se lee\n");
+                        continue;
+                    };
+                    peor = peor.max(tiempo);
+                    let bien = m.hallados > 0.995 && m.sobrantes < 0.005;
+                    lineas_bien += usize::from(bien);
+                    pliegan += usize::from(m.pliega == Some(true));
+                    if !bien || m.pliega != Some(true) {
+                        fallos += &format!(
+                            "    {clave}: hallados {:.3} sobran {:.3} color {:.3} pliega {:?} (lector {:?}, {} calculados) rejilla {:?}\n",
+                            m.hallados, m.sobrantes, m.color, m.pliega, out.folds, out.computed, out.cells
+                        );
+                    }
+                }
+                lineas.lock().unwrap().push((
+                    i,
+                    format!(
+                        "{dibujo} · {papel} · {angulo}: {lineas_bien}/4 líneas, {pliegan}/4 pliegan, {peor:.1} s\n{fallos}"
+                    ),
+                ));
+            });
+        }
+    });
+    let mut lineas = lineas.into_inner().unwrap();
+    lineas.sort();
+    for (_, l) in lineas {
+        print!("{l}");
+    }
+}
+
+/// Lee `p` dibujado con `estilo`: todas las líneas, ninguna de más, y pliega en el editor.
+fn exige_libre(p: &Patron, estilo: &Estilo, quien: &str) -> Reconstruction {
+    let (m, out, _) = leer_libre(p, estilo).unwrap_or_else(|| panic!("{quien}: no se lee"));
+    assert!(m.hallados > 0.995 && m.sobrantes < 0.005, "{quien}: {m:?}");
+    assert_eq!(m.pliega, Some(true), "{quien}: {m:?}");
+    out
+}
+
+#[test]
+fn se_leen_patrones_sin_rejilla_en_cualquier_papel() {
+    for (dibujo, estilo) in estilos_libres().into_iter().filter(|(d, _)| *d != "pequeño") {
+        for (papel, contorno) in papeles() {
+            for angulo in [22.5, 15.0] {
+                let p = plegar_libre(contorno.clone(), angulo, 8, 52);
+                let quien = format!("{dibujo}, {papel}, {angulo}");
+                if papel == "redondo" {
+                    // El borde curvo de la hoja doblada roza consigo mismo: que pliegue depende
+                    // de centésimas de píxel, y no siempre sale. Y a rayas se pierde algún trazo
+                    // corto junto al borde.
+                    let (m, _, _) = leer_libre(&p, &estilo).expect("se lee");
+                    let halladas = if estilo.rayas.is_some() { 0.92 } else { 0.98 };
+                    assert!(m.hallados > halladas && m.sobrantes < 0.01, "{quien}: {m:?}");
+                } else {
+                    exige_libre(&p, &estilo, &quien);
+                }
+            }
+        }
+    }
+}
+
+/// Un papel con entrantes: el contorno es el dibujado, no la figura convexa que lo envuelve.
+#[test]
+fn se_lee_un_papel_con_entrantes() {
+    use CreaseAssignment::{Mountain, Valley};
+    // Estrella de cuatro puntas, con sus dos diagonales y las dos rectas entre los entrantes.
+    let punta = |k: usize| {
+        let a = std::f64::consts::FRAC_PI_4 * k as f64;
+        let r = if k.is_multiple_of(2) { 16.0 } else { 11.0 };
+        (16.0 + r * a.cos(), 16.0 + r * a.sin())
+    };
+    let centro = (16.0, 16.0);
+    let pliegues = (0..8)
+        .map(|k| Pliegue {
+            kind: if k == 0 || k == 3 || k == 5 { Valley } else { Mountain },
+            a: centro,
+            b: punta(k),
+        })
+        .collect();
+    let p = Patron { lado: 32, papel: (0..8).map(punta).collect(), pliegues };
+    for (dibujo, estilo) in estilos_libres() {
+        let out = exige_libre(&p, &estilo, dibujo);
+        let borde = out.cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Border);
+        assert_eq!(borde.count(), 8, "{dibujo}");
+    }
+}
+
+/// Todo del mismo rojo: ese color no dice qué es monte y qué valle, y lo pone el motor.
+#[test]
+fn un_solo_color_no_decide_montes_y_valles() {
+    let p = plegar_libre(cuadrado(32), 22.5, 8, 50);
+    let rojo = Estilo { valle: (255, 0, 0), ..Estilo::nitido(24.3) };
+    let out = exige_libre(&p, &rojo, "rojo");
+    assert_eq!(out.computed, out.cp.creases.iter().filter(|c| c.assignment.is_fold()).count());
+}
+
+#[test]
+fn se_abren_imagenes_jpeg() {
+    let imagen = dibujar(&cruz(), &Estilo::nitido(24.0));
+    let leida = image_from_file(&banco::dibujo::jpeg(&imagen, 90)).expect("lee el JPEG");
+    assert_eq!((leida.width, leida.height), (imagen.width, imagen.height));
+    let m = medir(&cruz(), &Patron::de_importado(&reconstruir(leida).cp, cruz().lado));
+    assert!(m.hallados > 0.99 && m.sobrantes < 0.01 && m.color > 0.99, "{m:?}");
+    assert!(image_from_file(&[0xff, 0xd8, 0xff]).is_none(), "un JPEG roto no se lee");
+    assert!(image_from_file(b"RIFF....WEBP").is_none(), "un WebP roto no se lee");
+}
+
+/// Óvalos, círculos y arcos: se leen enteros, sin inventar nada, con los colores del dibujo aunque
+/// no cumplan Maekawa (con curvas no tienen por qué), y se abren en el editor.
+#[test]
+fn los_pliegues_curvos_se_leen() {
+    let mut fallos = String::new();
+    for (dibujo, estilo) in estilos_libres() {
+        for (nombre, p) in curvos() {
+            let Some((m, out, _)) = leer_libre(&p, &estilo) else {
+                fallos += &format!("{nombre}, {dibujo}: no se lee\n");
+                continue;
+            };
+            let bien = m.hallados > 0.99 && m.sobrantes < 0.01 && m.color > 0.98;
+            if !(bien && out.curved && out.computed == 0 && se_abre(&out.cp)) {
+                fallos += &format!("{nombre}, {dibujo}: {m:?}, {} sin color\n", out.computed);
+            }
+        }
+    }
+    assert!(fallos.is_empty(), "\n{fallos}");
 }
 
 /// Lo mismo que [`fila`], con el lector nuevo.

@@ -864,8 +864,7 @@ fn setup(
     let model = FoldModel::from_cp(cp).expect("un candidato validado debe resolver trayectoria");
 
     let positions = model.current_positions();
-    let triangles = fold_model::triangulate_fan(&model.cp);
-    let buffers = fold_model::build_mesh_buffers(&triangles, &positions);
+    let buffers = fold_model::build_mesh_buffers(&model.triangles, &positions);
     let mesh_handle = meshes.add(mesh_from_buffers(&buffers));
 
     // Papel: material doble cara (un CP plegado se ve por ambos lados).
@@ -1710,9 +1709,8 @@ fn sync_paper_mesh(
     if !model.is_changed() && !transition.is_changed() {
         return;
     }
-    let triangles = fold_model::triangulate_fan(&model.0.cp);
     let positions = display_positions(&model.0, &transition.0);
-    let buffers = fold_model::build_mesh_buffers(&triangles, &positions);
+    let buffers = fold_model::build_mesh_buffers(&model.0.triangles, &positions);
     if let Some(mesh) = meshes.get_mut(&paper.0) {
         write_paper(mesh, buffers.positions, buffers.normals, buffers.indices);
     }
@@ -2067,8 +2065,7 @@ fn selected_hinge_arc(
 fn pick_under_cursor(ray: &PickRay, model: &FoldModel) -> Option<PickTarget> {
     let positions = model.current_positions();
     let creases = model.foldable_creases();
-    let triangles = fold_model::triangulate_fan(&model.cp);
-    let scene = PickScene { positions: &positions, creases: &creases, triangles: &triangles };
+    let scene = PickScene { positions: &positions, creases: &creases, triangles: &model.triangles };
     picking::pick(ray, &scene, PICK_RADII)
 }
 

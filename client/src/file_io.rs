@@ -1353,7 +1353,7 @@ fn failure(e: formats::registry::ImportError, bytes: &[u8]) -> ImportFailure {
     }
 }
 
-/// Si lo que no entró es una imagen con rejilla, la alerta ofrece reconstruirla. Un fallo que
+/// Si lo que no entró es una imagen con algo dibujado, la alerta ofrece reconstruirla. Un fallo que
 /// solo iba a la barra de estado pasa a ser alerta, para que la oferta se vea.
 fn offer_rebuild(why: ImportFailure, bytes: &[u8]) -> ImportFailure {
     let Some(offer) = crate::reconstruct_ui::Rebuild::probe(bytes) else { return why };
@@ -1418,18 +1418,26 @@ fn replacing_failure(failure: ImportFailure) -> ImportFailure {
 
 /// Lo reconstruido, como documento y con el aviso de que es un borrador.
 pub(crate) fn reconstructed_pattern(
-    out: &formats::reconstruct::Reconstruction,
+    out: &crate::reconstruct_ui::Outcome,
 ) -> Result<(PatternImport, Option<RejectionInfo>), String> {
-    let (nx, ny) = out.cells;
-    let mut avisos =
-        vec![format!("borrador reconstruido desde la imagen (rejilla {nx} × {ny}): revísalo")];
+    let out = out.as_ref().map_err(|e| format!("No se pudo reconstruir la imagen: {e}"))?;
+    let como = match out.cells {
+        Some((nx, ny)) => format!("rejilla {nx} × {ny}"),
+        None => "sin rejilla".to_string(),
+    };
+    let mut avisos = vec![format!("borrador reconstruido desde la imagen ({como}): revísalo")];
     if out.computed > 0 {
-        avisos.push(format!(
-            "{} montes/valles los puso el cálculo y pueden no ser los del autor",
-            out.computed
-        ));
+        avisos.push(if out.folds == Some(true) {
+            format!(
+                "{} montes/valles los puso el cálculo y pueden no ser los del autor",
+                out.computed
+            )
+        } else {
+            format!("en {} pliegues no se distingue si son monte o valle", out.computed)
+        });
     }
     avisos.push(match out.folds {
+        _ if out.curved => "con pliegues curvos no pliega plano, pero se simula en 3D".to_string(),
         Some(true) => "pliega plano".to_string(),
         Some(false) => "todavía no pliega plano".to_string(),
         None => "no se llegó a comprobar que pliegue".to_string(),
@@ -1890,8 +1898,7 @@ mod tests {
         let out = formats::reconstruct::reconstruct(
             formats::reconstruct::image_from_file(&oferta.bytes).unwrap(),
             Default::default(),
-        )
-        .unwrap();
+        );
         let (pattern, _) = reconstructed_pattern(&out).expect("abre como documento");
         assert!(pattern.document.len() >= 3);
         let nota = pattern.note.expect("con aviso");

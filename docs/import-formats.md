@@ -231,12 +231,12 @@ revise el resultado). Un `.cp` válido abre directo, sin diálogo.
 | Proyecto de Orihime (.orh) | formato interno de Orihime, sin especificación pública | en Orihime, exporta el patrón como .cp o .fold y abre ese archivo |
 | Proyecto de Box Pleating Studio (.bps) | formato de proyecto de Box Pleating Studio, sin especificación pública | Box Pleating Studio exporta FOLD, CP y SVG: usa cualquiera de ellos |
 | Diseño de TreeMaker (.tmd5) | guarda el ÁRBOL del diseño, no un patrón de pliegues legible | imprime o exporta el patrón de pliegues como PDF vectorial y abre ese PDF |
-| Imagen JPG | la compresión con pérdida mezcla los colores de montaña y valle en los bordes; leerla es una fase posterior | exporta el patrón como PNG (sin pérdida) o, mejor, como FOLD, .cp, SVG o PDF |
-| Imagen GIF | de las imágenes solo se lee el PNG en rejilla | si es un patrón en rejilla, conviértelo a PNG; una foto de un patrón no se puede importar |
-| Imagen WebP | de las imágenes solo se lee el PNG en rejilla | si es un patrón en rejilla, conviértelo a PNG; una foto de un patrón no se puede importar |
-| Imagen BMP | de las imágenes solo se lee el PNG en rejilla | si es un patrón en rejilla, conviértelo a PNG; una foto de un patrón no se puede importar |
-| Imagen TIFF | de las imágenes solo se lee el PNG en rejilla | si es un patrón en rejilla, conviértelo a PNG; una foto de un patrón no se puede importar |
-| Imagen HEIC/AVIF | de las imágenes solo se lee el PNG en rejilla | si es un patrón en rejilla, conviértelo a PNG; una foto de un patrón no se puede importar |
+| Imagen JPG | la compresión con pérdida mezcla los colores de montaña y valle en los bordes y no se puede leer con exactitud | exporta el patrón como PNG (sin pérdida) o, mejor, como FOLD, .cp, SVG o PDF |
+| Imagen GIF | de las imágenes solo se lee con exactitud el PNG en rejilla | conviértela a PNG, JPG o WebP para poder reconstruir el patrón; una foto hecha en perspectiva no se puede importar |
+| Imagen WebP | de las imágenes solo se lee con exactitud el PNG en rejilla | exporta el patrón como PNG (sin pérdida) o, mejor, como FOLD, .cp, SVG o PDF |
+| Imagen BMP | de las imágenes solo se lee con exactitud el PNG en rejilla | conviértela a PNG, JPG o WebP para poder reconstruir el patrón; una foto hecha en perspectiva no se puede importar |
+| Imagen TIFF | de las imágenes solo se lee con exactitud el PNG en rejilla | conviértela a PNG, JPG o WebP para poder reconstruir el patrón; una foto hecha en perspectiva no se puede importar |
+| Imagen HEIC/AVIF | de las imágenes solo se lee con exactitud el PNG en rejilla | conviértela a PNG, JPG o WebP para poder reconstruir el patrón; una foto hecha en perspectiva no se puede importar |
 | PostScript / EPS | no se interpreta PostScript | desde Illustrator o Inkscape, guárdalo como SVG o PDF |
 | Dibujo DXF (CAD) | no se lee el formato DXF de los programas CAD | exporta el dibujo a SVG desde tu programa CAD |
 | Documento de Office | es un documento de Word, Excel o PowerPoint, no un patrón | exporta el patrón como PDF o SVG y abre ese archivo |

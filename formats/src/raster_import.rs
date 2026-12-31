@@ -330,7 +330,7 @@ const COLLINEAR_SIN: f64 = 1e-2;
 /// Kawasaki ya lo prohibe. En el Bookman, cuatro de ellos (los de las lineas
 /// fuera de rejilla que no se leian) dejaban el patron PLANO en 3D. Suele
 /// significar un pliegue que falta. Los de borde y los colineales (un pliegue
-/// largo partido en un nudo) no cuentan.
+/// largo partido en un nudo) no cuentan, ni los puntos de un pliegue curvo.
 ///
 /// Solo es exacto sobre un patron PLANAR (donde los cruces ya son vertices):
 /// el del import crudo lo es en los nudos de la rejilla, que son los unicos
@@ -343,9 +343,10 @@ pub fn angled_degree_two(cp: &CreasePattern) -> Vec<(f64, f64)> {
             vecinos[c.v1].push(c.v0);
         }
     }
+    let curva = engine::curves::curve_points(cp);
     let mut out = Vec::new();
     for (i, v) in cp.vertices.iter().enumerate() {
-        if v.is_boundary || vecinos[i].len() != 2 {
+        if v.is_boundary || curva[i] || vecinos[i].len() != 2 {
             continue;
         }
         let dir = |j: usize| {
@@ -1658,6 +1659,24 @@ mod tests {
 
     /// GARANTIZA los limites de la deteccion: ni los vertices de borde ni los
     /// de dos pliegues COLINEALES (un pliegue largo partido en un nudo) cuentan.
+    /// Los puntos de una curva tienen dos pliegues en ángulo, y no falta ninguno.
+    #[test]
+    fn angled_degree_two_ignora_las_curvas() {
+        let punto = |k: usize| {
+            let a = std::f64::consts::TAU * (k % 48) as f64 / 48.0;
+            (6.0 + 4.0 * a.cos(), 5.0 + 3.0 * a.sin())
+        };
+        let mut trazos: Vec<_> =
+            (0..48).map(|k| engine::planar::Segment::mountain(punto(k), punto(k + 1))).collect();
+        let hoja = [(0.0, 0.0), (12.0, 0.0), (12.0, 10.0), (0.0, 10.0)];
+        let ovalo = engine::planar::planarize_with_border(&hoja, &trazos);
+        // Suelto en mitad de la hoja, el óvalo se une al borde con pliegues auxiliares.
+        assert!(ovalo.is_err());
+        trazos.extend(engine::islands::island_links(&hoja, &trazos));
+        let ovalo = engine::planar::planarize_with_border(&hoja, &trazos).expect("planariza");
+        assert_eq!(angled_degree_two(&ovalo), vec![]);
+    }
+
     #[test]
     fn angled_degree_two_ignora_bordes_y_colineales() {
         let v = |x: f64, y: f64, b: bool| Vertex {
