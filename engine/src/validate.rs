@@ -360,7 +360,8 @@ fn blockers_of(cp: &CreasePattern) -> Vec<RigidBlocker> {
 /// entre ellas Möller reportaría `Touching` (legal), pero excluirlas aguas
 /// arriba evita falsos positivos numéricos en la propia bisagra.
 fn frame_has_penetration(cp: &CreasePattern, frame: &FoldFrame, epsilon: f64, go: &Go) -> bool {
-    let triangulations: Vec<Vec<[VertexId; 3]>> = cp.faces.iter().map(fan_triangulate).collect();
+    let triangulations: Vec<Vec<[VertexId; 3]>> =
+        cp.faces.iter().map(|f| cp.triangulate_face(&f.vertices)).collect();
     for i in 0..cp.faces.len() {
         if !go.ok() {
             // Cancelado: el resultado se tira, no importa lo que devuelva.
@@ -382,18 +383,6 @@ fn frame_has_penetration(cp: &CreasePattern, frame: &FoldFrame, epsilon: f64, go
         }
     }
     false
-}
-
-/// Triangulación en abanico de una cara CCW.
-///
-/// No hay helper público de triangulación en el engine (la de barra-bisagra es
-/// interna a ese módulo), así que se triangula aquí. Válido porque las caras
-/// del formato son polígonos simples CCW y las del MVP son convexas (quads del
-/// Miura); si en fases futuras aparecen caras cóncavas habrá que promover un
-/// helper común (ear clipping) a `cp.rs`.
-fn fan_triangulate(face: &Face) -> Vec<[VertexId; 3]> {
-    let v = &face.vertices;
-    (1..v.len().saturating_sub(1)).map(|i| [v[0], v[i], v[i + 1]]).collect()
 }
 
 fn faces_share_vertex(a: &Face, b: &Face) -> bool {

@@ -107,9 +107,10 @@ impl CreasePattern {
     ///
     /// # Qué hace
     ///
-    /// Si el abanico no tiene triángulos planos, devuelve el abanico TAL CUAL:
-    /// los patrones que ya funcionaban no cambian ni un bit. Si tiene alguno,
-    /// recorta OREJAS (un vértice cuyo triángulo con sus vecinos tiene área
+    /// Si el abanico no tiene triángulos planos ni del revés (los hay si la cara
+    /// es cóncava, como la media luna entre dos óvalos: se solapan y se salen),
+    /// devuelve el abanico TAL CUAL: los patrones que ya funcionaban no cambian
+    /// ni un bit. Si tiene alguno, recorta OREJAS (un vértice cuyo triángulo con sus vecinos tiene área
     /// del mismo signo que la cara y no contiene a ningún otro vértice), y
     /// nunca recorta una plana: los vértices alineados siguen en la malla —las
     /// caras vecinas los necesitan— pero unidos por diagonales con área.
@@ -129,9 +130,6 @@ impl CreasePattern {
             .map(|(&a, &b)| (pos(b) - pos(a)).norm())
             .fold(0.0_f64, f64::max);
         let plano = |a2: f64| a2.abs() <= FLAT_TRIANGLE_RATIO * lado * lado;
-        if !fan.iter().any(|t| plano(area2(t[0], t[1], t[2]))) {
-            return fan;
-        }
         // Signo de la cara (shoelace): las orejas tienen que girar igual.
         let n = vertices.len();
         let signo = (0..n)
@@ -141,6 +139,13 @@ impl CreasePattern {
             })
             .sum::<f64>()
             .signum();
+        let sirve = |t: &[VertexId; 3]| {
+            let a2 = area2(t[0], t[1], t[2]);
+            !plano(a2) && a2.signum() == signo
+        };
+        if fan.iter().all(sirve) {
+            return fan;
+        }
         let dentro = |p: Point2<f64>, a: VertexId, b: VertexId, c: VertexId| {
             let (pa, pb, pc) = (pos(a), pos(b), pos(c));
             let cruz = |o: Point2<f64>, u: Point2<f64>, w: Point2<f64>| {

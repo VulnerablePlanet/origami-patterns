@@ -716,9 +716,13 @@ fn pair_split_points(si: &RawSeg, sj: &RawSeg, eps: f64) -> (Vec<Point2<f64>>, V
     let u = cross2(&pq, &r) / cross_rs;
     // Un extremo a menos de una celda del otro segmento ES el contacto. Mirar solo dónde se cruzan
     // las rectas no basta: con ángulos rasantes el cruce se aleja del extremo 1/sen(ángulo) veces.
+    // Lejos de las puntas se admite celda y media: redondear el extremo y el otro segmento puede
+    // separarlos hasta √2 celdas, y el pliegue quedaría colgando.
     let touches = |e: &Point2<f64>, o: &Point2<f64>, d: &Vector2<f64>, l: f64| {
         let along = (e - o).dot(d) / l;
-        point_line_distance(e, o, d, l) <= eps && (-eps..=l + eps).contains(&along)
+        let off = point_line_distance(e, o, d, l);
+        (off <= eps && (-eps..=l + eps).contains(&along))
+            || (off <= 1.5 * eps && (3.0 * eps..=l - 3.0 * eps).contains(&along))
     };
     let contact =
         [(&sj.a, &p, &r, lr), (&sj.b, &p, &r, lr), (&si.a, &q, &s, ls), (&si.b, &q, &s, ls)]
@@ -1482,6 +1486,32 @@ mod tests {
             let cp = planarize_with_border(&lados, &[trazo])
                 .unwrap_or_else(|e| panic!("giro {giro}: {e:?}"));
             assert_eq!(cp.faces.len(), 2, "giro {giro}");
+        }
+    }
+
+    /// Pliegues que acaban en mitad de otro, con coordenadas cualesquiera: ninguno queda colgando.
+    #[test]
+    fn a_crease_ending_on_another_one_always_holds() {
+        let mut seed = 11u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % 1_000_003) as f64 / 1_000_003.0
+        };
+        let border = [(0.0, 0.0), (3.0, 0.0), (3.0, 2.0), (0.0, 2.0)];
+        for round in 0..20_000 {
+            let (a, b) = ((0.0, 2.0 * next()), (3.0, 2.0 * next()));
+            let t = 0.1 + 0.8 * next();
+            let hit = (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1));
+            let from = (3.0 * next(), 0.0);
+            let lines = [Segment::mountain(a, b), Segment::valley(from, hit)];
+            let cp = planarize_with_border(&border, &lines);
+            assert!(
+                cp.as_ref().is_ok_and(|cp| cp.faces.len() == 3),
+                "ronda {round}: {:?}, {lines:?}",
+                cp.err()
+            );
         }
     }
 

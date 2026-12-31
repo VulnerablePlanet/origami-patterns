@@ -113,6 +113,35 @@ fn collinear_vertices_never_make_a_flat_triangle() {
     }
 }
 
+/// GARANTIZA: una cara cóncava (la media luna entre dos óvalos) se cubre sin solapar ni salirse,
+/// empiece por el vértice que empiece. El abanico salía por el hueco con triángulos del revés, y
+/// la física los tomaba por papel.
+#[test]
+fn a_concave_face_is_covered_without_overlaps() {
+    let arco = |r: f64, k: usize| {
+        let a = std::f64::consts::PI * k as f64 / 12.0;
+        (r * a.cos(), 0.6 * r * a.sin())
+    };
+    let puntos: Vec<(f64, f64)> =
+        (0..=12).map(|k| arco(3.0, k)).chain((0..=12).rev().map(|k| arco(2.0, k))).collect();
+    let vertices = puntos.iter().map(|&(x, y)| v(x, y, false)).collect();
+    let cp = CreasePattern { vertices, creases: Vec::new(), faces: Vec::new() };
+    let n = puntos.len();
+    for inicio in 0..n {
+        let cara: Vec<usize> = (0..n).map(|k| (inicio + k) % n).collect();
+        let total = area_poligono(&cp, &cara);
+        let tris = cp.triangulate_face(&cara);
+        assert_eq!(tris.len(), n - 2);
+        let mut suma = 0.0;
+        for &t in &tris {
+            let a = area_con_signo(&cp, t);
+            assert!(a > 1e-9, "desde {inicio}: {t:?} plano o del revés, área {a:e}");
+            suma += a;
+        }
+        assert!((suma - total).abs() < 1e-9, "desde {inicio}: {suma} frente a {total}");
+    }
+}
+
 /// La cara real del GenericMan16 que dejaba un triángulo plano AL FINAL del
 /// recorte de orejas: un trapecio con el borde superior recto, un vértice en
 /// mitad de cada lado diagonal y diez vértices alineados abajo. Elegir la
