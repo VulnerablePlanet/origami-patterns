@@ -21,6 +21,7 @@ use crate::editor_ui::{
     EditorTool, EditorToolPanels, EditorToolRes,
 };
 use crate::icons;
+use crate::round_ui::RoundToolsRes;
 use crate::theme;
 use crate::tool_palette::{self, entry, Entry, Look};
 use crate::ui::UiActionMsg;
@@ -31,6 +32,7 @@ use editor_core::document::{
     Clipboard, EditorDocument, ElementId, ElementKind, EndpointRef, FlipAxis, GridFamilies,
     GridSpec, GuideAxis, Paper,
 };
+use editor_core::round::PolarGrid;
 use editor_core::selection::Selection2D;
 use engine::planar::SegmentAssignment;
 
@@ -175,8 +177,14 @@ pub fn editor_panels(
                     ui.label(format!("{} elementos", selected.len()));
                 }
             }
-            mutated |=
-                bulk_actions(ui, &mut document.0, &mut selection.0, &mut clipboard.0, selected);
+            mutated |= bulk_actions(
+                ui,
+                &mut document.0,
+                &mut selection.0,
+                &mut clipboard.0,
+                &panels.round,
+                selected,
+            );
         });
         if tool.0 == EditorTool::Select {
             icons::section(ui, icons::CONSTRAINTS, "Restricciones", false, |ui| {
@@ -208,7 +216,12 @@ pub fn editor_panels(
     }
 
     let canvas = ctx.available_rect();
-    let entries = pattern_tools(ctx, tool.0, pen.0, panels.grid_view.show, panels.marks.0);
+    let switches = Switches {
+        grid: panels.grid_view.show,
+        marks: panels.marks.0,
+        repeat: panels.round.repeat,
+    };
+    let entries = pattern_tools(ctx, tool.0, pen.0, switches);
     let bar = tool_palette::show(ctx, canvas, true, &entries);
     match bar.pressed {
         Some(BarAction::Tool(action)) => {
@@ -219,7 +232,9 @@ pub fn editor_panels(
         // hacía nada visible.
         Some(BarAction::Pen(which)) if session.allows_edits() => {
             pen.0 = which;
-            writer.write(UiActionMsg(UiAction::ToolDraw));
+            if tool.0 != EditorTool::Circle {
+                writer.write(UiActionMsg(UiAction::ToolDraw));
+            }
         }
         Some(BarAction::Pen(_)) | None => {}
         Some(BarAction::Menu(which)) => {
@@ -267,6 +282,7 @@ pub fn editor_panels(
                         egui::Checkbox::new(&mut panels.grid_view.show, "Verla en el lienzo"),
                     );
                 }
+                BarMenu::Round => crate::round_ui::panel(ui, &mut panels.round),
                 BarMenu::Marks => {
                     ui.checkbox(&mut panels.marks.0, "Ver marcas en el lienzo")
                         .on_hover_text("Los círculos de los vértices, también los verdes, y los sitios de un aviso");
@@ -398,6 +414,7 @@ pub enum BarMenu {
     Folds,
     Paper,
     Grid,
+    Round,
     Marks,
 }
 
@@ -407,6 +424,7 @@ impl BarMenu {
             BarMenu::Folds => (icons::FOLDS, "Montes y valles"),
             BarMenu::Paper => (icons::SHEET, "Papel y vista"),
             BarMenu::Grid => (icons::GRID, "Rejilla"),
+            BarMenu::Round => (icons::RADIAL, "Simetría radial y círculos"),
             BarMenu::Marks => (icons::MARKS, "Colores y marcas"),
         }
     }
@@ -442,13 +460,20 @@ fn clear_warning(document: &EditorDocument) -> String {
     )
 }
 
+/// Los interruptores que la barra enseña encendidos.
+#[derive(Debug, Clone, Copy, Default)]
+struct Switches {
+    grid: bool,
+    marks: bool,
+    repeat: bool,
+}
+
 /// La barra flotante del patrón: herramientas, plumas (con el color de su pliegue) y vista.
 fn pattern_tools(
     ctx: &egui::Context,
     tool: EditorTool,
     pen: SegmentAssignment,
-    grid: bool,
-    marks: bool,
+    switches: Switches,
 ) -> Vec<Entry<BarAction>> {
     let p = theme::of(ctx);
     let lent = (ctx.input(|i| i.key_down(egui::Key::Space)) && !ctx.wants_keyboard_input())
@@ -467,13 +492,14 @@ fn pattern_tools(
         let (icon, name) = which.label();
         tool_palette::menu(icon, name, hint, look, BarAction::Menu(which))
     };
+    let draws = matches!(tool, EditorTool::Draw | EditorTool::Circle);
     let pen_entry = |icon, name, key, which, tint| Entry::Button {
         icon,
         name,
         key,
         hint: "Pluma: elegirla activa Dibujar",
         // La pluma solo está en uso mientras se dibuja; con otra herramienta, espera.
-        look: match (pen == which, tool == EditorTool::Draw && lent.is_none()) {
+        look: match (pen == which, draws && lent.is_none()) {
             (true, true) => Look::InUse,
             (true, false) => Look::Waiting,
             _ => Look::Idle,
@@ -508,6 +534,14 @@ fn pattern_tools(
             UiAction::ToolAxiom,
         ),
         tool_entry(
+            icons::CIRCLE,
+            "Círculo",
+            "O",
+            "Arrastra desde el centro. Con la pluma de corte, recorta la hoja en redondo",
+            EditorTool::Circle,
+            UiAction::ToolCircle,
+        ),
+        tool_entry(
             icons::HAND,
             "Mano",
             "H",
@@ -521,12 +555,21 @@ fn pattern_tools(
         pen_entry(icons::CUT, "Corte", "X", SegmentAssignment::Cut, p.cut),
         Entry::Separator,
         options(BarMenu::Folds, "Calcular, invertir y revisar la asignación", Look::Idle),
-        options(BarMenu::Paper, "Tamaño, voltear y girar la vista", Look::Idle),
-        options(BarMenu::Grid, "Divisiones, diagonales y si se ve", Look::of_switch(grid)),
+        options(BarMenu::Paper, "Cuadrado o redondo, tamaño, voltear y girar la vista", Look::Idle),
+        options(
+            BarMenu::Grid,
+            "Divisiones, diagonales, radial y si se ve",
+            Look::of_switch(switches.grid),
+        ),
+        options(
+            BarMenu::Round,
+            "Repite lo que dibujas alrededor del centro, y cuántos lados tienen los círculos",
+            Look::of_switch(switches.repeat),
+        ),
         options(
             BarMenu::Marks,
             "Qué significa cada color y si se ven las marcas",
-            Look::of_switch(marks),
+            Look::of_switch(switches.marks),
         ),
         Entry::Separator,
         entry(icons::FIT, "Encuadrar el papel", "F", "", Look::Idle, BarAction::Fit),
@@ -939,18 +982,31 @@ fn forget_the_old_drawing(
     *view = None;
 }
 
-/// Panel de PAPEL (7.0): forma (cuadrado/rectángulo) y tamaño. Aplicar recorta
-/// la geometría al nuevo bbox (nunca la borra). Un papel poligonal importado se
-/// muestra de solo lectura, con la opción de reemplazarlo por cuadrado/rect.
+/// Panel de PAPEL (7.0): forma (cuadrado o redondo) y tamaño. Hacerlo redondo recorta lo dibujado
+/// fuera; cambiar el lado de un cuadrado solo lo limita a la hoja. De un papel recortado a mano se
+/// enseña cuántos lados tiene.
 /// Devuelve si mutó el documento.
 fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
     let mut mutated = false;
     let (w, h) = document.paper_extent();
 
-    // SIN selector cuadrado/rectángulo (Fase 8): la FORMA del papel no es un
-    // ajuste, es el resultado de lo que el usuario recorte con la pluma de corte
-    // — un rombo, un octógono o lo que quiera. Aquí solo se fija el TAMAÑO de
-    // partida, que es cuadrado porque es lo que se usa en el 99 % del origami.
+    // Cuadrado o redondo; las demás formas salen de recortar con la pluma de corte (Fase 8).
+    let round = document.round_paper();
+    ui.horizontal(|ui| {
+        ui.label("Forma");
+        let square = matches!(document.paper(), Paper::Square { .. });
+        if ui.selectable_label(square, "Cuadrado").clicked() && !square {
+            mutated |= document.make_square().is_ok();
+        }
+        ui.add_enabled_ui(document.can_be_round(), |ui| {
+            let button = ui.selectable_label(round.is_some(), "Redondo").on_hover_text(
+                "Recorta la hoja en el mayor círculo que cabe, con lo dibujado fuera (Ctrl+Z lo deshace)",
+            );
+            if button.clicked() && round.is_none() {
+                mutated |= document.make_round().is_ok();
+            }
+        });
+    });
     match document.paper() {
         Paper::Square { size } => {
             let mut s = *size;
@@ -996,6 +1052,22 @@ fn paper_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
             if changed && document.set_paper(Paper::Rect { width: nw, height: nh }).is_ok() {
                 mutated = true;
             }
+        }
+        Paper::Polygon { .. } if round.is_some() => {
+            let mut diameter = round.map_or(0.0, |c| 2.0 * c.radius);
+            ui.horizontal(|ui| {
+                ui.label("Diámetro");
+                let changed = ui
+                    .add(
+                        egui::DragValue::new(&mut diameter)
+                            .speed(0.05)
+                            .range(PAPER_SIDE_RANGE)
+                            .clamp_existing_to_range(false),
+                    )
+                    .on_hover_text("El dibujo crece y encoge con el papel")
+                    .changed();
+                mutated |= changed && document.resize_round(diameter).is_ok();
+            });
         }
         Paper::Polygon { outline } => {
             ui.weak(format!("Recortado: {} lados ({w:.2} x {h:.2})", outline.len()));
@@ -1093,6 +1165,7 @@ fn grid_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
     }
     let off = !on;
     ui.add_enabled_ui(!off, |ui| {
+        mutated |= polar_grid_controls(ui, document);
         // PRESETS: las mallas habituales del diseño de patrones. 8 y sus múltiplos
         // son las del box-pleating; tenerlas a un clic evita teclear lo de siempre.
         ui.horizontal(|ui| {
@@ -1136,6 +1209,29 @@ fn grid_panel(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
         }
     });
     mutated
+}
+
+/// La rejilla radial: radios desde el centro y circunferencias. Convive con la cuadrada.
+fn polar_grid_controls(ui: &mut egui::Ui, document: &mut EditorDocument) -> bool {
+    let before = document.polar_grid();
+    let mut on = before.is_some();
+    let mut grid = before.unwrap_or_default();
+    ui.horizontal(|ui| {
+        ui.checkbox(&mut on, "Radial");
+        ui.add_enabled_ui(on, |ui| {
+            ui.label("Sectores");
+            ui.add(egui::DragValue::new(&mut grid.sectors).range(0..=PolarGrid::MAX_SECTORS))
+                .on_hover_text("radios desde el centro; 0 = ninguno");
+            ui.label("Anillos");
+            ui.add(egui::DragValue::new(&mut grid.rings).range(0..=PolarGrid::MAX_RINGS))
+                .on_hover_text("circunferencias; 0 = ninguna");
+        });
+    });
+    let after = on.then_some(grid);
+    if after != before {
+        document.set_polar_grid(after);
+    }
+    after != before
 }
 
 /// El `GridSpec` resultante de (des)marcar «Usar rejilla» (tarea 5.7): apagar
@@ -1204,6 +1300,7 @@ fn bulk_actions(
     document: &mut EditorDocument,
     selection: &mut Selection2D,
     clipboard: &mut Clipboard,
+    round: &RoundToolsRes,
     ids: Vec<ElementId>,
 ) -> bool {
     let mut mutated = false;
@@ -1234,6 +1331,11 @@ fn bulk_actions(
             mutated |= icons::button(ui, icons::FLIP_VERTICAL, "Espejo arriba-abajo", false)
                 .clicked()
                 && document.mirror_elements(&ids, GuideAxis::Horizontal, center.1) > 0;
+        }
+        let repeat = format!("Repetir {} veces alrededor del centro del papel", round.copies);
+        if icons::button(ui, icons::RADIAL, &repeat, false).clicked() {
+            let radial = round.radial(document);
+            mutated |= document.repeat_around(&ids, &radial).is_ok_and(|new| !new.is_empty());
         }
         mutated |= icons::button(ui, icons::GROUP, "Agrupar", false).clicked()
             && document.group(&ids).is_some();
@@ -1483,12 +1585,18 @@ mod pattern_tools_tests {
     fn the_bar_tells_the_tool_the_pen_and_the_switches_apart() {
         let ctx = egui::Context::default();
         let mountain = SegmentAssignment::Mountain;
-        let draw = pattern_tools(&ctx, EditorTool::Draw, mountain, true, false);
+        let on = Switches { grid: true, ..Default::default() };
+        let draw = pattern_tools(&ctx, EditorTool::Draw, mountain, on);
         assert_eq!(look(&draw, BarAction::Tool(UiAction::ToolDraw)), Look::InUse);
         assert_eq!(look(&draw, BarAction::Pen(mountain)), Look::InUse);
         assert_eq!(look(&draw, BarAction::Menu(BarMenu::Grid)), Look::On);
         assert_eq!(look(&draw, BarAction::Menu(BarMenu::Marks)), Look::Idle);
-        let select = pattern_tools(&ctx, EditorTool::Select, mountain, true, true);
+        let on = Switches { grid: true, marks: true, repeat: true };
+        let select = pattern_tools(&ctx, EditorTool::Select, mountain, on);
+        assert_eq!(look(&select, BarAction::Menu(BarMenu::Round)), Look::On);
+        // El círculo también dibuja con la pluma.
+        let circle = pattern_tools(&ctx, EditorTool::Circle, mountain, on);
+        assert_eq!(look(&circle, BarAction::Pen(mountain)), Look::InUse);
         assert_eq!(look(&select, BarAction::Pen(mountain)), Look::Waiting);
         assert_eq!(look(&select, BarAction::Menu(BarMenu::Marks)), Look::On);
     }

@@ -127,6 +127,11 @@ dibujo con snapping, el editor ofrece:
 
 - **Papel configurable** (Fase 7): cuadrado o rectángulo, tamaño ajustable;
   redimensionar recorta la geometría al nuevo borde sin borrarla.
+- **Papel redondo**: en *Papel y vista*, o recortando la hoja con el círculo y la
+  pluma de corte. Trae su **rejilla radial** (sectores y anillos), **simetría
+  alrededor del centro** (lo que se dibuja, borra o cambia con `C` se repite en
+  todas las copias, también en espejo) y la herramienta **Círculo** (`O`). Por
+  dentro es un polígono de 96 lados: valida, pliega y se exporta como cualquiera.
 - **Rejilla de construcción por familias** (Fase 7): H/V y **diagonales 45°**;
   cada cruce es un vértice virtual snapeable (nodos y centros de celda), con
   DivNum ×2/÷2. **Ctrl** snapea a cualquier punto de la línea más cercana (como
@@ -148,7 +153,7 @@ dibujo con snapping, el editor ofrece:
   coincidencia y simetría, con solver de mínimos cuadrados amortiguados;
   arrastrar re-resuelve fijando lo movido.
 - **Generadores** (menú *Insertar*): Miura, acordeón box-pleating, TreeMaker
-  (estrella) y waterbomb, insertados como geometría **editable**.
+  (estrella), waterbomb y, en papel redondo, estrella radial y giro, insertados como geometría **editable**.
 - **Proyectos y I/O**: proyecto `.origami`, import/export FOLD 1.2, export SVG,
   autoguardado con recuperación (nativo: archivo; web: `localStorage`).
 - **«Simular en 3D»** (`Enter`): valida el patrón (Kawasaki/Maekawa/rigidez),

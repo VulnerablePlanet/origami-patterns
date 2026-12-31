@@ -142,6 +142,7 @@ macro_rules! for_each_session_resource {
             EditorSelectionRes,
             EditorToolRes,
             EditorAxiomToolRes,
+            crate::round_ui::RoundToolsRes,
             EditorTreeRes,
             TreeDesignRes,
             EditorStageRes,

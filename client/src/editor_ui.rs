@@ -70,6 +70,7 @@ use crate::fold_animation::FoldAnimation;
 use crate::gizmo_arc;
 use crate::history::{History, DEFAULT_CAPACITY};
 use crate::input_map;
+use crate::round_ui::{self, RoundToolsRes};
 use crate::selection::SelectionState;
 use crate::ui::{self, UiActionMsg};
 use crate::ui_panel::UiAction;
@@ -108,7 +109,7 @@ const GRID_DEPTH_RATIO: f32 = 0.002;
 
 /// Tolerancia (fracción del lado) para considerar que un trazo yace SOBRE el
 /// borde del papel y por tanto no es un pliegue.
-const BORDER_OVERLAP_RATIO: f64 = 1e-6;
+pub(crate) const BORDER_OVERLAP_RATIO: f64 = 1e-6;
 /// Pitch con el que se entra al 3D tras plegar: una vista en escorzo, que
 /// enseña el relieve del plegado de un vistazo. Desde que la órbita da la vuelta
 /// entera ya no hay ningún tope del que alejarse; se conserva porque una vista
@@ -251,6 +252,8 @@ pub enum EditorTool {
     Draw,
     Select,
     Axiom,
+    /// CÍRCULO: arrastrar desde el centro. Con la pluma de corte, recorta la hoja en redondo.
+    Circle,
     /// MANO: el botón izquierdo mueve el papel. Ver `input_map::editor_hand_active`.
     Hand,
 }
@@ -262,7 +265,7 @@ pub struct EditorToolRes(pub EditorTool);
 /// crean geometría. No es «cualquier cambio»: las de navegación (la Mano) y
 /// Seleccionar la conservan.
 fn tool_clears_selection(new: EditorTool) -> bool {
-    matches!(new, EditorTool::Draw | EditorTool::Axiom)
+    matches!(new, EditorTool::Draw | EditorTool::Axiom | EditorTool::Circle)
 }
 
 /// Estado de la herramienta de AXIOMAS (6.6): el `AxiomTool` puro en curso
@@ -486,6 +489,8 @@ pub struct EditorToolPanels<'w> {
     /// «Calcular montes y valles».
     pub mv: ResMut<'w, crate::mv_assign_ui::MvAssignRes>,
     pub menus: ResMut<'w, crate::editor_panels::EditorMenusRes>,
+    /// Simetría radial y círculos.
+    pub round: ResMut<'w, RoundToolsRes>,
 }
 
 /// Paneo en curso: posición del cursor EN PANTALLA del fotograma anterior.
@@ -890,6 +895,8 @@ pub fn editor_draw_input(
     pen: Res<EditorPenRes>,
     mut history: ResMut<EditorHistoryRes>,
     mut feedback: ResMut<EditorFeedbackRes>,
+    round: Res<RoundToolsRes>,
+    mut view: ResMut<EditorViewRes>,
 ) {
     // El gesto de guía (6.4) reclama el puntero: mientras exista, esta
     // herramienta no arranca ni continúa nada con el LMB. Lo MISMO vale para el
@@ -899,7 +906,8 @@ pub fn editor_draw_input(
         gesture.0 = None;
         return;
     }
-    if !mode.0 || tool.0 != EditorTool::Draw || !transition.0.is_settled_2d() {
+    let drawing = matches!(tool.0, EditorTool::Draw | EditorTool::Circle);
+    if !mode.0 || !drawing || !transition.0.is_settled_2d() {
         // Un arrastre no puede sobrevivir a un cambio de modo/vista/herramienta.
         if gesture.0.is_some() {
             gesture.0 = None;
@@ -916,7 +924,13 @@ pub fn editor_draw_input(
     // `C`: reasignar el trazo más cercano al cursor (corrección puntual).
     if keys.just_pressed(KeyCode::KeyC) {
         if let Some(p) = cursor {
-            if document.0.toggle_assignment_near(p, radius).is_some() {
+            if let Some(id) = document.0.toggle_assignment_near(p, radius) {
+                if let Some(ElementKind::Crease { assignment, .. }) =
+                    document.0.element(id).map(|e| e.kind)
+                {
+                    let twins = round.with_twins(&document.0, id);
+                    document.0.set_assignment_bulk(&twins, assignment);
+                }
                 history.0.push_if_changed(document.0.clone());
                 feedback.0 = BuildFeedback::Idle;
             }
@@ -927,7 +941,12 @@ pub fn editor_draw_input(
     // UI, igual que en los gestos 3D).
     if buttons.just_pressed(MouseButton::Right) && !over_ui {
         if let Some(p) = cursor {
-            if document.0.remove_near(p, radius).is_some() {
+            let twins = document
+                .0
+                .nearest_editable(p, radius)
+                .map(|id| round.with_twins(&document.0, id))
+                .unwrap_or_default();
+            if document.0.delete_elements(&twins) > 0 {
                 history.0.push_if_changed(document.0.clone());
                 feedback.0 = BuildFeedback::Idle;
             }
@@ -968,64 +987,16 @@ pub fn editor_draw_input(
             // (6.1): el documento recibe coordenadas YA resueltas. Ctrl =
             // «cualquier punto sobre línea» (7.1).
             let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-            if let Some((a, b, _)) = snapped_stroke(&document.0, g, ctrl) {
-                // Pluma de CORTE: convivencia por GEOMETRÍA, sin modos (ADR-0003
-                // + Fase 8). Si el trazo abarca el papel de borde a borde, RECORTA
-                // la hoja (destructivo, conservando el trozo mayor) y el papel
-                // pasa a ser un polígono. Si es una ranura interior, `cut_paper`
-                // devuelve `NotBorderToBorder` y cae al camino de siempre: una
-                // crease `Cut` que el motor convierte en cirugía kirigami al
-                // simular. Deshacer funciona igual: el historial versiona el
-                // documento entero por instantáneas.
-                let reshaped = if pen.0 == SegmentAssignment::Cut {
-                    match document.0.cut_paper(a, b) {
-                        Ok(()) => true,
-                        // Corte que NO abarca el papel: se RECHAZA con un motivo
-                        // legible y sin dejar rastro en el lienzo. La pluma de
-                        // corte son TIJERAS: recorta la hoja de borde a borde y
-                        // nada más. Un trazo interior dejaba antes una línea
-                        // púrpura (ranura kirigami) que se leía como un fallo:
-                        // habías pedido cortar y el papel seguía entero.
-                        Err(editor_core::paper_cut::CutError::NotBorderToBorder) => {
-                            feedback.0 = BuildFeedback::EditNote(
-                                "Corte inválido: solo se corta de borde a borde. Arrastra cruzando el papel de un lado al otro."
-                                    .to_string(),
-                            );
-                            return;
-                        }
-                        Err(err) => {
-                            warn!("corte de papel rechazado: {err}");
-                            feedback.0 = BuildFeedback::EditNote(format!("Corte inválido: {err}"));
-                            return;
-                        }
-                    }
-                } else {
-                    false
-                };
-                if reshaped {
-                    history.0.push_if_changed(document.0.clone());
-                    feedback.0 = BuildFeedback::Idle;
-                } else if editor_core::document::segment_lies_on_border(
-                    &document.0.paper_outline(),
-                    a,
-                    b,
-                    document.0.paper_size() * BORDER_OVERLAP_RATIO,
-                ) {
-                    // Trazo APLASTADO sobre el borde: no es un pliegue, ese tramo
-                    // ya es el canto del papel. Se descarta con aviso en vez de
-                    // dejar que reviente al simular («Mountain sobre Border»),
-                    // que además señalaba un punto aparentemente vacío porque la
-                    // línea quedaba oculta bajo el contorno. Pasa sin buscarlo:
-                    // tanto el snap de borde como la REJILLA llevan los extremos
-                    // al contorno.
-                    feedback.0 = BuildFeedback::EditNote(
-                        "Ese trazo cae sobre el borde del papel: el borde no es un pliegue"
-                            .to_string(),
-                    );
-                } else if document.0.add_crease(a, b, pen.0).ok().flatten().is_some() {
+            let extent = document.0.paper_extent();
+            match round_ui::finish(&mut document.0, tool.0, pen.0, &round, g, ctrl) {
+                None => {}
+                Some(Ok(())) => {
+                    // Un corte puede dejar la hoja más pequeña: se vuelve a encuadrar.
+                    view.0 = view_after_history(view.0, extent, document.0.paper_extent());
                     history.0.push_if_changed(document.0.clone());
                     feedback.0 = BuildFeedback::Idle;
                 }
+                Some(Err(why)) => feedback.0 = BuildFeedback::EditNote(why),
             }
         }
     }
@@ -1433,7 +1404,11 @@ fn draw_snap_config(document: &EditorDocument, ctrl: bool) -> SnapConfig {
 /// Un trazo ya snapeado: sus dos extremos y QUE lo capturo.
 type SnappedStroke = ((f64, f64), (f64, f64), SnapKind);
 
-fn snapped_stroke(document: &EditorDocument, g: DrawGesture, ctrl: bool) -> Option<SnappedStroke> {
+pub(crate) fn snapped_stroke(
+    document: &EditorDocument,
+    g: DrawGesture,
+    ctrl: bool,
+) -> Option<SnappedStroke> {
     let cfg = draw_snap_config(document, ctrl);
     let start = snapping::snap_point(document, g.start, &cfg).point;
     let end = snapping::snap_drag_end(document, start, g.current, &cfg);
@@ -1467,6 +1442,7 @@ pub fn editor_tool_switch(
             UiAction::ToolDraw => requested = Some(EditorTool::Draw),
             UiAction::ToolAxiom => requested = Some(EditorTool::Axiom),
             UiAction::ToolHand => requested = Some(EditorTool::Hand),
+            UiAction::ToolCircle => requested = Some(EditorTool::Circle),
             _ => {}
         }
     }
@@ -1486,6 +1462,9 @@ pub fn editor_tool_switch(
         }
         if on_pattern && keys.just_pressed(KeyCode::KeyA) {
             requested = Some(EditorTool::Axiom);
+        }
+        if on_pattern && keys.just_pressed(KeyCode::KeyO) {
+            requested = Some(EditorTool::Circle);
         }
         if keys.just_pressed(KeyCode::KeyH) {
             requested = Some(EditorTool::Hand);
@@ -1514,7 +1493,10 @@ pub fn editor_tool_switch(
         };
         if let Some(p) = pen_key {
             pen.0 = p;
-            requested = Some(EditorTool::Draw);
+            // El círculo también dibuja con la pluma: no se abandona.
+            if tool.0 != EditorTool::Circle {
+                requested = Some(EditorTool::Draw);
+            }
         }
     }
     if let Some(t) = requested {
@@ -2004,7 +1986,7 @@ pub fn editor_undo_redo(
     }
 }
 
-/// La vista tras deshacer/rehacer: se conserva si el papel restaurado tiene la misma
+/// La vista tras deshacer, rehacer o cortar: se conserva si el papel restaurado tiene la misma
 /// extensión que el actual y, si difiere (p. ej. tras «Empezar de cero»), se SUELTA para que
 /// `editor_camera` la reencuadre al papel nuevo en vez de dejar el zoom del anterior.
 pub(crate) fn view_after_history(
@@ -2600,6 +2582,8 @@ pub struct EditorOverlay<'w> {
     pub marks: Res<'w, crate::final_figure_ui::MarksVisibleRes>,
     /// Los colores del papel, la rejilla y los pliegues.
     pub theme: Res<'w, crate::theme::ThemeRes>,
+    /// Simetría radial: qué copias dejaría el gesto en curso.
+    pub round: Res<'w, RoundToolsRes>,
 }
 
 /// Escena del modo editor con gizmos (mismo camino de render que la vista 2D
@@ -2630,7 +2614,7 @@ pub fn draw_editor(
     mut gizmos: Gizmos,
     stage: Res<EditorStageRes>,
 ) {
-    let EditorOverlay { focus, grid_view, view, mv, marks, theme } = overlay;
+    let EditorOverlay { focus, grid_view, view, mv, marks, theme, round } = overlay;
     let p = theme.palette;
     let ink = crate::theme::scene;
     // Las señales (foco, imán, guías, vértices) son claras: sobre una hoja clara se oscurecen.
@@ -2677,6 +2661,9 @@ pub fn draw_editor(
             for (a, b) in editor::grid_diagonals_layout_extent(extent, sd) {
                 pintar(a, b, ink(p.grid_faint()));
             }
+        }
+        for (a, b) in document.0.polar_grid_lines() {
+            pintar(editor::paper_point_to_render(a), editor::paper_point_to_render(b), ink(p.grid));
         }
     }
     // Contorno del papel (cuadrado o poligonal, 6.1): ámbar informativo si
@@ -2843,17 +2830,20 @@ pub fn draw_editor(
     // usuario ve QUÉ agarró el cursor (extremo, cruce, medio, guía, ángulo).
     if let Some(g) = gesture.0 {
         let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-        if let Some((a, b, kind)) = snapped_stroke(&document.0, g, ctrl) {
+        if let Some(pending) = round_ui::pending(&document.0, tool.0, pen.0, &round, g, ctrl) {
             let color = match pen.0 {
                 SegmentAssignment::Mountain => ink(p.preview(p.mountain)),
                 SegmentAssignment::Valley => ink(p.preview(p.valley)),
                 SegmentAssignment::Cut => ink(p.preview(p.cut)),
                 SegmentAssignment::Unfolded => ink(p.reference),
             };
-            gizmos.line(editor::paper_point_to_render(a), editor::paper_point_to_render(b), color);
-            if !matches!(kind, SnapKind::Grid | SnapKind::Raw) {
+            for (a, b) in pending.strokes {
+                let (a, b) = (editor::paper_point_to_render(a), editor::paper_point_to_render(b));
+                gizmos.line(a, b, color);
+            }
+            if !matches!(pending.snap, SnapKind::Grid | SnapKind::Raw) {
                 gizmos.sphere(
-                    editor::paper_point_to_render(b),
+                    editor::paper_point_to_render(pending.to),
                     SNAP_INDICATOR_RADIUS,
                     mark(SNAP_INDICATOR_COLOR),
                 );

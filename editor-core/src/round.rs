@@ -28,6 +28,9 @@ const SAME_POINT: f64 = 1e-7;
 /// Lo mismo al buscar las copias de un trazo: las que acaban en el borde se ajustan a él.
 const SAME_COPY: f64 = 2e-3;
 
+/// Un trazo por sus dos extremos.
+pub type Stroke = (Point, Point);
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Circle {
     pub center: Point,
@@ -83,22 +86,31 @@ pub fn circle_outline(diameter: f64) -> Vec<Point> {
         .collect()
 }
 
-/// El círculo que dibuja el contorno, si es un polígono regular de muchos lados.
+/// El círculo que dibuja el contorno, si se parece a uno. Vale con otro número de lados y con
+/// vértices de más en ellos: los de los pliegues que llegan al borde.
 pub fn circle_of(outline: &[Point]) -> Option<Circle> {
     let n = outline.len();
-    if n < MIN_ROUND_SIDES {
+    let area = crate::paper_cut::signed_area(outline);
+    if n < MIN_ROUND_SIDES || area == 0.0 {
         return None;
     }
-    let suma = outline.iter().fold((0.0, 0.0), |s, p| (s.0 + p.0, s.1 + p.1));
-    let center = (suma.0 / n as f64, suma.1 / n as f64);
-    let radius = outline.iter().map(|&p| dist(center, p)).sum::<f64>() / n as f64;
-    let lado = 2.0 * radius * (std::f64::consts::PI / n as f64).sin();
-    let regular = (0..n).all(|i| {
+    // Centroide del área: los vértices de más no lo mueven, y a la media de los vértices sí.
+    let origin = outline[0];
+    let mut c = (0.0, 0.0);
+    for i in 0..n {
+        let from = |p: Point| (p.0 - origin.0, p.1 - origin.1);
+        let (p, q) = (from(outline[i]), from(outline[(i + 1) % n]));
+        let cross = p.0 * q.1 - q.0 * p.1;
+        c = (c.0 + (p.0 + q.0) * cross, c.1 + (p.1 + q.1) * cross);
+    }
+    let center = (origin.0 + c.0 / (6.0 * area), origin.1 + c.1 / (6.0 * area));
+    let radius = outline.iter().map(|&p| dist(center, p)).fold(0.0, f64::max);
+    let longest = 2.2 * radius * (std::f64::consts::PI / MIN_ROUND_SIDES as f64).sin();
+    let round = (0..n).all(|i| {
         let (p, q) = (outline[i], outline[(i + 1) % n]);
-        (dist(center, p) - radius).abs() <= ROUND_TOLERANCE * radius
-            && (dist(p, q) - lado).abs() <= 0.25 * lado
+        radius - dist(center, p) <= ROUND_TOLERANCE * radius && dist(p, q) <= longest
     });
-    regular.then_some(Circle { center, radius })
+    round.then_some(Circle { center, radius })
 }
 
 /// Dónde sale del papel la semirrecta `from → toward`. `None` si no toca el contorno.
@@ -127,7 +139,7 @@ pub fn exit_point(outline: &[Point], from: Point, toward: Point) -> Option<Point
 
 /// Un polígono regular de `sides` lados centrado en `center` y con un vértice en `through`, lado
 /// a lado.
-pub fn ring(center: Point, through: Point, sides: usize) -> Vec<(Point, Point)> {
+pub fn ring(center: Point, through: Point, sides: usize) -> Vec<Stroke> {
     let (r, a0) = (dist(center, through), angle_of(center, through));
     if sides < 3 || !r.is_finite() || r <= 0.0 {
         return Vec::new();
@@ -163,14 +175,19 @@ impl Radial {
         })
     }
 
+    /// Las copias de un trazo, él el primero, sin recortar ni quitar las que coinciden.
+    pub fn copies_of(&self, a: Point, b: Point) -> Vec<Stroke> {
+        self.images_of(a).zip(self.images_of(b)).collect()
+    }
+
     /// El trazo y todas sus copias, recortadas al papel y sin repetir las que coinciden. Una copia
     /// de un trazo que llega al borde también llega: si no, sería un pliegue colgante.
-    pub fn strokes(&self, outline: &[Point], a: Point, b: Point) -> Vec<(Point, Point)> {
+    pub fn strokes(&self, outline: &[Point], a: Point, b: Point) -> Vec<Stroke> {
         let size = extent(outline);
         let en_borde = |p: Point| on_outline(outline, p, SAME_POINT * size);
         let (toca_a, toca_b) = (en_borde(a), en_borde(b));
-        let mut out: Vec<(Point, Point)> = vec![(a, b)];
-        for (p, q) in self.images_of(a).zip(self.images_of(b)).skip(1) {
+        let mut out: Vec<Stroke> = vec![(a, b)];
+        for (p, q) in self.copies_of(a, b).into_iter().skip(1) {
             let q = if toca_b { exit_point(outline, p, q).unwrap_or(q) } else { q };
             let p = if toca_a { exit_point(outline, q, p).unwrap_or(p) } else { p };
             for (p, q) in inside_paper(outline, p, q) {
@@ -203,10 +220,13 @@ impl Radial {
 }
 
 /// Lo que queda de un trazo dentro del papel, sin lo que cae sobre el propio borde.
-pub fn inside_paper(outline: &[Point], a: Point, b: Point) -> Vec<(Point, Point)> {
+pub fn inside_paper(outline: &[Point], a: Point, b: Point) -> Vec<Stroke> {
     let tolerance = SAME_POINT * extent(outline);
+    // Recalcular un extremo que ya estaba dentro lo movería un pelo.
+    let exact = |p: Point| [a, b].into_iter().find(|&q| dist(p, q) <= tolerance).unwrap_or(p);
     clip_segment_pieces(outline, a, b)
         .into_iter()
+        .map(|(p, q)| (exact(p), exact(q)))
         .filter(|&(p, q)| dist(p, q) > tolerance)
         .filter(|&(p, q)| !segment_lies_on_border(outline, p, q, tolerance))
         .collect()
@@ -231,7 +251,7 @@ fn on_outline(outline: &[Point], p: Point, tolerance: f64) -> bool {
     })
 }
 
-fn same_stroke(s: (Point, Point), t: (Point, Point), tolerance: f64) -> bool {
+fn same_stroke(s: Stroke, t: Stroke, tolerance: f64) -> bool {
     let igual = |a: Point, b: Point| dist(a, b) <= tolerance;
     (igual(s.0, t.0) && igual(s.1, t.1)) || (igual(s.0, t.1) && igual(s.1, t.0))
 }
@@ -282,17 +302,26 @@ impl EditorDocument {
         if self.round_paper().is_some() {
             return Ok(());
         }
-        let outline = self.paper_outline();
         let center = self.paper_center();
-        if !point_in_polygon(&outline, center) {
-            return Err("el centro del papel está fuera de él: no cabe un círculo".to_string());
+        let radius = self.room_around(center);
+        self.cut_to_circle(Circle { center, radius })
+    }
+
+    /// ¿Cabe un círculo centrado en el papel? Solo falla en uno cóncavo con el centro fuera.
+    pub fn can_be_round(&self) -> bool {
+        self.room_around(self.paper_center()) > 0.0
+    }
+
+    /// Recorta el papel en ese círculo, que tiene que caber en él.
+    pub fn cut_to_circle(&mut self, circle: Circle) -> Result<(), String> {
+        let Circle { center, radius } = circle;
+        let size = self.paper_size();
+        if !radius.is_finite() || radius <= SAME_POINT * size {
+            return Err("el centro está fuera del papel: no cabe un círculo".to_string());
         }
-        let radius = (0..outline.len())
-            .map(|i| {
-                let (a, b) = (outline[i], outline[(i + 1) % outline.len()]);
-                crate::document::point_segment_distance(center, a, b)
-            })
-            .fold(f64::INFINITY, f64::min);
+        if radius > self.room_around(center) + SAME_POINT * size {
+            return Err("el círculo se sale del papel".to_string());
+        }
         let origin = (center.0 - radius, center.1 - radius);
         let redondo: Vec<Point> = circle_outline(2.0 * radius)
             .into_iter()
@@ -305,6 +334,20 @@ impl EditorDocument {
             self.set_polar_grid(Some(PolarGrid::default()));
         }
         Ok(())
+    }
+
+    /// Distancia de un punto del papel a su borde (0 si está fuera).
+    fn room_around(&self, p: Point) -> f64 {
+        let outline = self.paper_outline();
+        if !point_in_polygon(&outline, p) {
+            return 0.0;
+        }
+        (0..outline.len())
+            .map(|i| {
+                let (a, b) = (outline[i], outline[(i + 1) % outline.len()]);
+                crate::document::point_segment_distance(p, a, b)
+            })
+            .fold(f64::INFINITY, f64::min)
     }
 
     /// Un papel cuadrado del tamaño del redondo. El dibujo no se toca.
@@ -338,7 +381,7 @@ impl EditorDocument {
     /// Añade varios pliegues de una vez. Devuelve los que entraron.
     pub fn add_creases(
         &mut self,
-        strokes: &[(Point, Point)],
+        strokes: &[Stroke],
         assignment: SegmentAssignment,
     ) -> Result<Vec<ElementId>, DocumentError> {
         let mut ids = Vec::with_capacity(strokes.len());
@@ -426,8 +469,56 @@ impl EditorDocument {
         exit_point(&self.paper_outline(), center, at_angle(center, radius, angle))
     }
 
+    /// La rejilla radial en la que caen los vértices del dibujo, si el papel es redondo y casi
+    /// todos caen en una. `cp` es el patrón de este documento.
+    pub fn infer_polar_grid(&self, cp: &engine::cp::CreasePattern) -> Option<PolarGrid> {
+        const MOST_SECTORS: u32 = 96;
+        const MOST_RINGS: u32 = 32;
+        const CLOSE: f64 = 2e-3;
+        let Circle { center, radius } = self.round_paper()?;
+        let outline = self.paper_outline();
+        let mut used = vec![false; cp.vertices.len()];
+        for c in cp.creases.iter().filter(|c| c.assignment.is_fold()) {
+            used[c.v0] = true;
+            used[c.v1] = true;
+        }
+        let (border, inner): (Vec<Point>, Vec<Point>) = (cp.vertices.iter().zip(used))
+            .filter(|(_, used)| *used)
+            .map(|(v, _)| (v.position.x, v.position.y))
+            .filter(|&p| dist(center, p) > CLOSE * radius)
+            .partition(|&p| on_outline(&outline, p, CLOSE * radius));
+        // Los del borde no mandan: en un giro, los pliegues llegan a él por donde les toca.
+        let points = if inner.is_empty() { &border } else { &inner };
+        if points.is_empty() {
+            return None;
+        }
+        let nearly_all = |off: &dyn Fn(Point) -> f64| {
+            let close = points.iter().filter(|&&p| off(p) <= CLOSE * radius).count();
+            10 * close >= 9 * points.len()
+        };
+        let sectors = (3..=MOST_SECTORS).find(|&n| {
+            let step = TAU / f64::from(n);
+            nearly_all(&|p| {
+                let turns = angle_of(center, p) / step;
+                (turns - turns.round()).abs() * step * dist(center, p)
+            })
+        })?;
+        let rings = if inner.is_empty() {
+            PolarGrid::default().rings
+        } else {
+            let fits = |n: &u32| {
+                nearly_all(&|p| {
+                    let k = dist(center, p) / radius * f64::from(*n);
+                    (k - k.round()).abs() / f64::from(*n) * radius
+                })
+            };
+            (2..=MOST_RINGS).find(fits).unwrap_or(0)
+        };
+        Some(PolarGrid { sectors, rings })
+    }
+
     /// Las líneas de la rejilla radial, sin recortar al papel.
-    pub fn polar_grid_lines(&self) -> Vec<(Point, Point)> {
+    pub fn polar_grid_lines(&self) -> Vec<Stroke> {
         let Some(grid) = self.polar_grid() else { return Vec::new() };
         let Circle { center, radius } = self.polar_frame();
         let outline = self.paper_outline();
@@ -487,6 +578,14 @@ mod tests {
             .map(|(x, y)| (redondear(x), redondear(y)))
             .collect();
         assert!(circle_of(&ajeno).is_some());
+        // Con los vértices que dejan los pliegues al llegar al borde, todos en el mismo lado.
+        let mut partido = circle_outline(2.0);
+        let (a, b) = (partido[0], partido[1]);
+        for t in [0.8, 0.5, 0.2] {
+            partido.insert(1, (a.0 + t * (b.0 - a.0), a.1 + t * (b.1 - a.1)));
+        }
+        let c = circle_of(&partido).expect("sigue siendo redondo");
+        assert!(cerca(c.center, (1.0, 1.0)) && (c.radius - 1.0).abs() < 1e-9);
         let ovalo: Vec<Point> = ajeno.iter().map(|p| (p.0, p.1 * 1.2)).collect();
         assert!(circle_of(&ovalo).is_none());
     }
@@ -638,6 +737,26 @@ mod tests {
     }
 
     #[test]
+    fn la_rejilla_radial_se_deduce_del_dibujo() {
+        use crate::generators::{radial_star, round_twist};
+        let infer = |d: &EditorDocument| d.infer_polar_grid(&d.to_crease_pattern().unwrap());
+        let star = radial_star(14, 2.0).unwrap();
+        assert_eq!(infer(&star), Some(PolarGrid { sectors: 14, rings: 8 }));
+        let twist = round_twist(6, 0.3, 30.0, 2.0).unwrap();
+        assert_eq!(infer(&twist), Some(PolarGrid { sectors: 6, rings: 10 }));
+        // Una hoja cuadrada no la tiene, y una redonda con vértices en cualquier sitio tampoco.
+        assert_eq!(infer(&EditorDocument::default()), None);
+        let mut suelto = redondo();
+        for (x, y) in [(1.313, 1.171), (0.671, 1.297), (0.533, 0.779), (1.217, 0.623)] {
+            let outline = suelto.paper_outline();
+            let mut lines = inside_paper(&outline, (x, 0.0), (x, 2.0));
+            lines.extend(inside_paper(&outline, (0.0, y), (2.0, y)));
+            suelto.add_creases(&lines, Mountain).unwrap();
+        }
+        assert_eq!(infer(&suelto), None);
+    }
+
+    #[test]
     fn empezar_de_cero_quita_la_rejilla_radial() {
         let mut d = redondo();
         assert!(!d.is_blank_sheet());
@@ -664,5 +783,26 @@ mod tests {
         assert!(engine::flat_fold::local_flat_foldability_check(&cp, 1e-6).is_ok());
         let bordes = cp.creases.iter().filter(|c| c.assignment == CreaseAssignment::Border).count();
         assert_eq!(bordes, CIRCLE_SIDES);
+    }
+
+    #[test]
+    fn cortar_un_circulo_tiene_que_caber() {
+        let mut d = EditorDocument::default();
+        assert!(d.cut_to_circle(Circle { center: (0.3, 0.3), radius: 0.5 }).is_err());
+        assert!(d.cut_to_circle(Circle { center: (5.0, 0.3), radius: 0.5 }).is_err());
+        assert_eq!(d, EditorDocument::default(), "un corte rechazado no toca nada");
+        d.add_crease((0.6, 0.0), (0.6, 2.0), Mountain).unwrap();
+        d.cut_to_circle(Circle { center: (0.6, 0.6), radius: 0.5 }).unwrap();
+        assert!((d.round_paper().unwrap().radius - 0.5).abs() < 1e-9);
+        assert_eq!(d.to_crease_pattern().unwrap().faces.len(), 2);
+    }
+
+    #[test]
+    fn lo_que_ya_esta_dentro_no_se_mueve() {
+        let outline = redondo().paper_outline();
+        let trazo = ((0.7123, 0.9), (1.3, 1.1 / 3.0));
+        assert_eq!(inside_paper(&outline, trazo.0, trazo.1), [trazo]);
+        // Y sobre el borde no queda nada.
+        assert!(inside_paper(&outline, outline[3], outline[4]).is_empty());
     }
 }

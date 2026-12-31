@@ -16,7 +16,6 @@ use crate::editor_ui::{
 };
 use editor_core::generators;
 
-/// Los cuatro generadores v1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GeneratorKind {
     Miura,
@@ -26,6 +25,10 @@ pub enum GeneratorKind {
     /// (`engine::design`), en vez de usar el polígono regular escrito a mano.
     TreeDesign,
     Waterbomb,
+    /// Pliegues iguales desde el centro, en papel redondo.
+    RadialStar,
+    /// Polígono que gira al plegarse, en papel redondo.
+    RoundTwist,
 }
 
 impl GeneratorKind {
@@ -36,6 +39,8 @@ impl GeneratorKind {
             GeneratorKind::TreeStar => "Generar TreeMaker (estrella)",
             GeneratorKind::TreeDesign => "Disenar por empaquetado (arbol -> patron)",
             GeneratorKind::Waterbomb => "Generar waterbomb",
+            GeneratorKind::RadialStar => "Generar estrella radial (papel redondo)",
+            GeneratorKind::RoundTwist => "Generar giro (papel redondo)",
         }
     }
 }
@@ -59,6 +64,12 @@ pub struct GenParams {
     pub design_paper: f64,
     pub wb_cells: usize,
     pub wb_cell: f64,
+    pub radial_creases: u32,
+    pub twist_sides: u32,
+    /// Radio del polígono respecto al del papel.
+    pub twist_size: f64,
+    pub twist_turn: f64,
+    pub diameter: f64,
 }
 
 impl Default for GenParams {
@@ -78,6 +89,11 @@ impl Default for GenParams {
             star_len: 1.0,
             wb_cells: 3,
             wb_cell: 0.7,
+            radial_creases: 16,
+            twist_sides: 6,
+            twist_size: 0.3,
+            twist_turn: 30.0,
+            diameter: 2.0,
         }
     }
 }
@@ -109,6 +125,9 @@ pub fn insert_menu(ui: &mut egui::Ui, generator: &mut EditorGeneratorRes) {
         item(ui, "TreeMaker (estrella)…", GeneratorKind::TreeStar);
         item(ui, "Disenar por empaquetado…", GeneratorKind::TreeDesign);
         item(ui, "Waterbomb…", GeneratorKind::Waterbomb);
+        ui.separator();
+        item(ui, "Estrella radial (papel redondo)…", GeneratorKind::RadialStar);
+        item(ui, "Giro (papel redondo)…", GeneratorKind::RoundTwist);
     });
 }
 
@@ -189,6 +208,41 @@ pub fn generator_dialog(ctx: &egui::Context, generator: &mut EditorGeneratorRes)
                         ui.add(egui::DragValue::new(&mut p.wb_cell).speed(0.01).range(0.1..=2.0));
                     });
                 }
+                GeneratorKind::RadialStar => {
+                    ui.horizontal(|ui| {
+                        ui.label("Pliegues");
+                        // De dos en dos: con un número impar no se puede aplanar.
+                        let mut pairs = p.radial_creases / 2;
+                        ui.add(
+                            egui::DragValue::new(&mut pairs)
+                                .range(2..=32)
+                                .custom_formatter(|n, _| (2.0 * n).to_string())
+                                .custom_parser(|s| s.trim().parse::<f64>().ok().map(|n| n / 2.0)),
+                        );
+                        p.radial_creases = 2 * pairs;
+                    });
+                    diameter_row(ui, &mut p.diameter);
+                }
+                GeneratorKind::RoundTwist => {
+                    u32_row(ui, "Lados", &mut p.twist_sides, 3, 12);
+                    ui.horizontal(|ui| {
+                        ui.label("Tamaño del centro");
+                        ui.add(
+                            egui::DragValue::new(&mut p.twist_size).speed(0.01).range(0.05..=0.5),
+                        );
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Giro");
+                        let most = generators::max_twist_turn(p.twist_sides);
+                        ui.add(
+                            egui::DragValue::new(&mut p.twist_turn)
+                                .speed(0.5)
+                                .range(10.0..=most)
+                                .suffix("°"),
+                        );
+                    });
+                    diameter_row(ui, &mut p.diameter);
+                }
             }
             ui.separator();
             ui.label("Reemplaza el documento actual por el patrón generado (editable).");
@@ -205,6 +259,13 @@ pub fn generator_dialog(ctx: &egui::Context, generator: &mut EditorGeneratorRes)
         generator.open = None;
         generator.status.clear();
     }
+}
+
+fn diameter_row(ui: &mut egui::Ui, diameter: &mut f64) {
+    ui.horizontal(|ui| {
+        ui.label("Diámetro");
+        ui.add(egui::DragValue::new(diameter).speed(0.05).range(0.5..=8.0));
+    });
 }
 
 fn grid_row(ui: &mut egui::Ui, label: &str, value: &mut usize, lo: usize, hi: usize) {
@@ -256,6 +317,10 @@ pub fn handle_generator(
             generators::tree_design(p.star_legs, p.star_len, p.design_paper)
         }
         GeneratorKind::Waterbomb => generators::waterbomb(p.wb_cells, p.wb_cell),
+        GeneratorKind::RadialStar => generators::radial_star(p.radial_creases, p.diameter),
+        GeneratorKind::RoundTwist => {
+            generators::round_twist(p.twist_sides, p.twist_size, p.twist_turn, p.diameter)
+        }
     };
     match result {
         Ok(mut doc) => {
@@ -282,6 +347,15 @@ pub fn handle_generator(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn los_redondos_por_defecto_salen_a_la_primera() {
+        let p = GenParams::default();
+        assert!(generators::radial_star(p.radial_creases, p.diameter).is_ok());
+        assert!(
+            generators::round_twist(p.twist_sides, p.twist_size, p.twist_turn, p.diameter).is_ok()
+        );
+    }
 
     /// 11.0c: el Miura que el diálogo genera con sus valores POR DEFECTO (β 1,2) pliega: ningún
     /// vértice roto. Antes el generador calculaba mal la fase de las filas con β > ~1,107 y el

@@ -512,6 +512,7 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorDocumentRes>()
             .init_resource::<editor_ui::EditorToolRes>()
             .init_resource::<editor_ui::EditorAxiomToolRes>()
+            .init_resource::<crate::round_ui::RoundToolsRes>()
             .init_resource::<crate::tree_view::EditorTreeRes>()
             .init_resource::<crate::tree_design::TreeDesignRes>()
             .init_resource::<editor_ui::EditorStageRes>()

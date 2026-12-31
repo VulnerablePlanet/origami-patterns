@@ -862,7 +862,7 @@ fn ensure_visible_grid(doc: &mut EditorDocument) {
         return;
     }
     let f = doc.grid_families();
-    let visible = f.vertical > 1 || f.horizontal > 1 || f.diag45 > 0;
+    let visible = f.vertical > 1 || f.horizontal > 1 || f.diag45 > 0 || doc.polar_grid().is_some();
     if visible {
         // La division base tambien: un `Off -> Inherit` posterior no puede caer en 1x1.
         if doc.grid_divisions() <= 1 {
@@ -1062,6 +1062,8 @@ fn document_from_pattern_localizando(
             None
         }
     };
+    // En un papel redondo la rejilla suele ser radial: con ella no hace falta la otra.
+    let polar = rebuilt.as_ref().and_then(|cp| doc.infer_polar_grid(cp));
     if let Some(rebuilt) = rebuilt.as_ref() {
         let vertices: Vec<(f64, f64)> =
             rebuilt.vertices.iter().map(|v| (v.position.x, v.position.y)).collect();
@@ -1115,7 +1117,11 @@ fn document_from_pattern_localizando(
             diag45: inferidas.diag45,
         };
         let de_escala = puestas != inferidas;
-        doc.set_grid_families(puestas);
+        if polar.is_some() {
+            doc.set_polar_grid(polar);
+        } else {
+            doc.set_grid_families(puestas);
+        }
 
         if imported
             .notes
@@ -1145,7 +1151,7 @@ fn document_from_pattern_localizando(
         //
         // Una línea por MOTIVO, no una por eje: tres ejes caídos por la
         // misma razón son un aviso, no tres.
-        if !grid_notes.is_empty() {
+        if !grid_notes.is_empty() && polar.is_none() {
             // El razonamiento tecnico (denominadores, tolerancias, ADR) es para quien
             // depura: va al registro, no a la barra del usuario.
             for editor_core::grid_inference::GridNote::NoGridDetected { axis, reason } in
@@ -2094,6 +2100,18 @@ mod tests {
             bajo.contains("escala") && bajo.contains("no es la suya"),
             "el aviso dice que es una ayuda de dibujo, no la rejilla del patron: {n}"
         );
+    }
+
+    #[test]
+    fn un_patron_redondo_se_abre_con_su_rejilla_radial() {
+        let star = editor_core::generators::radial_star(14, 2.0).unwrap();
+        let fold = formats::fold::to_fold(&star.to_crease_pattern().unwrap());
+        let (doc, _, note) = parse_incoming(&fold, IncomingKind::Pattern).expect("importa");
+        assert!(doc.round_paper().is_some());
+        let polar = doc.polar_grid().expect("rejilla radial");
+        assert_eq!(polar.sectors, 14);
+        assert_eq!(doc.grid_families(), editor_core::document::GridFamilies::default());
+        assert!(note.is_none_or(|n| !n.contains("rejilla")), "no hay nada que avisar");
     }
 
     /// GARANTIZA que un patron que NO PLIEGA se abre igualmente.

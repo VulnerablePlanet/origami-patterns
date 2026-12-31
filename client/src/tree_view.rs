@@ -879,10 +879,10 @@ fn panel(
     });
 }
 
-/// La herramienta que rige en el árbol: Axiomas es solo de pliegues y aquí selecciona.
+/// La herramienta que rige en el árbol: Axiomas y Círculo son solo de pliegues y aquí seleccionan.
 fn active_tool(tool: EditorTool) -> EditorTool {
     match tool {
-        EditorTool::Axiom => EditorTool::Select,
+        EditorTool::Axiom | EditorTool::Circle => EditorTool::Select,
         t => t,
     }
 }

@@ -56,6 +56,8 @@ pub enum UiAction {
     /// papel desde cualquier sitio. Sustituye a la manito automática fuera del
     /// papel; ver `input_map::editor_hand_active`.
     ToolHand,
+    /// Herramienta CÍRCULO del editor (tecla `O`): arrastrar desde el centro.
+    ToolCircle,
     /// Ir a la FASE ÁRBOL (tecla `T`, 8.10): describir la FORMA con un muñeco de
     /// palos, del que el motor DERIVA un patrón que pliega por construcción.
     ///
@@ -104,7 +106,7 @@ pub enum UiAction {
 impl UiAction {
     /// Todas las variantes, para poder verificar cobertura del panel en tests
     /// (Rust no genera esta lista sola sin derives externos).
-    pub const ALL: [UiAction; 24] = [
+    pub const ALL: [UiAction; 25] = [
         UiAction::Generate,
         UiAction::CandidatePrev,
         UiAction::CandidateNext,
@@ -117,6 +119,7 @@ impl UiAction {
         UiAction::ToolDraw,
         UiAction::ToolAxiom,
         UiAction::ToolHand,
+        UiAction::ToolCircle,
         UiAction::StageTree,
         UiAction::StagePattern,
         UiAction::DesignFromTree,
@@ -191,6 +194,11 @@ pub const ACTION_CATALOG: &[ButtonSpec] = &[
     },
     ButtonSpec { label: "Dibujar (D)", action: UiAction::ToolDraw, surface: Surface::EditorPanel },
     ButtonSpec { label: "Axiomas (A)", action: UiAction::ToolAxiom, surface: Surface::EditorPanel },
+    ButtonSpec {
+        label: "Círculo (O)",
+        action: UiAction::ToolCircle,
+        surface: Surface::EditorPanel,
+    },
     ButtonSpec { label: "Mano (H)", action: UiAction::ToolHand, surface: Surface::EditorPanel },
     ButtonSpec {
         label: "Generar patrón (Shift+T)",
@@ -378,6 +386,10 @@ pub const HELP: &[HelpRow] = &[
     HelpRow::Section("Editor 2D"),
     HelpRow::Key("E", "Cambia entre la vista 3D y la pestaña de edición en la que estabas"),
     HelpRow::Key("D / S / A", "Herramienta: Dibujar / Seleccionar / Axiomas"),
+    HelpRow::Key(
+        "O",
+        "Herramienta CÍRCULO: arrastra desde el centro. Con la pluma de corte, recorta la hoja en redondo",
+    ),
     HelpRow::Key("T", "Pestaña ÁRBOL: para diseñar la FORMA con un muñeco de palos. Una punta = una solapa."),
     HelpRow::Key("P", "Pestaña PATRÓN 2D: los pliegues sobre el papel"),
     HelpRow::Key("H", "Herramienta MANO: el botón izquierdo mueve el papel desde cualquier sitio"),
@@ -413,6 +425,13 @@ pub const HELP: &[HelpRow] = &[
         "Pluma montaña / valle / corte. Elegir pluma ACTIVA la herramienta Dibujar.",
     ),
     HelpRow::Key("C", "Cambia montaña/valle del trazo cercano"),
+    HelpRow::Key(
+        "Papel redondo",
+        concat!(
+            "En «Papel y vista», forma Redondo: trae una rejilla radial. «Simetría radial» repite ",
+            "alrededor del centro lo que dibujas, borras o cambias con C."
+        ),
+    ),
     HelpRow::Key(
         "Corte",
         concat!(

@@ -24,7 +24,7 @@ use nalgebra::Point2;
 
 use crate::document::EditorDocument;
 use crate::import::document_from_crease_pattern;
-use crate::round::{at_angle, exit_point, ring, PolarGrid, Radial};
+use crate::round::{at_angle, exit_point, ring, PolarGrid, Radial, Stroke};
 use data::grammar::{self, GrammarParams};
 use engine::box_pleating::accordion_strip;
 use engine::cp::{CreaseAssignment, CreasePattern};
@@ -680,7 +680,7 @@ fn round_sheet(diameter: f64, sectors: u32) -> Result<EditorDocument, GeneratorE
 
 fn add(
     doc: &mut EditorDocument,
-    strokes: &[((f64, f64), (f64, f64))],
+    strokes: &[Stroke],
     kind: SegmentAssignment,
 ) -> Result<(), GeneratorError> {
     doc.add_creases(strokes, kind).map(|_| ()).map_err(|e| GeneratorError::Import(format!("{e:?}")))

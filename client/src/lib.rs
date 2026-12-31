@@ -102,6 +102,7 @@ pub mod reconstruct_ui;
 pub mod refinement_policy;
 pub mod rename;
 pub mod report;
+pub mod round_ui;
 pub mod selection;
 pub mod settings;
 #[cfg(test)]
