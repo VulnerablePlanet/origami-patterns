@@ -47,6 +47,8 @@ cargo run --release -p client
 **Importar**
 
 - [ ] Los 13 archivos de [`qa-importacion.md`](qa-importacion.md).
+- [ ] Un PDF curvo publicado (un cuenco de langorigami.com, sin subirlo): entra con montes, valles y
+      papel como en el dibujo, y avisa de lo que ha recompuesto.
 - [ ] Un `.cp` con dos hojas separadas abre la mayor y avisa de la que deja fuera.
 - [ ] Un PDF que solo trae una foto dice por qué no se puede leer.
 

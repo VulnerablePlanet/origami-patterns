@@ -185,6 +185,24 @@ fn pdf_note_text(n: &crate::pdf_import::PdfNote) -> Option<String> {
     let texto = match n {
         PdfNote::CurvedCreases { count } => curved_creases_text(*count),
         PdfNote::CurvesIgnored { count } => curves_ignored_text(*count),
+        PdfNote::JoinedDashes { count } => format!(
+            "{count} línea(s) discontinua(s) recompuestas: venían deshechas en rayas sueltas"
+        ),
+        PdfNote::SolidAsMountain { count } => format!(
+            "el patrón distingue por guion: {count} trazo(s) continuos leídos como monte y los discontinuos como valle"
+        ),
+        PdfNote::GrayAsValley { count } => format!(
+            "el patrón va en negro y gris: {count} trazo(s) grises leídos como valle y los negros como monte"
+        ),
+        PdfNote::PaperFromSilhouette => {
+            "el papel no estaba dibujado: se ha tomado el contorno del dibujo".to_string()
+        }
+        PdfNote::ReachedEdge { count } => format!(
+            "{count} pliegue(s) alargados hasta el borde: acababan justo antes de llegar"
+        ),
+        PdfNote::TrimmedAtEdge { count } => {
+            format!("{count} pliegue(s) cortados en el borde: se pasaban del papel")
+        }
         PdfNote::PrunedAnnotation { count } => format!(
             "{count} trazo(s) sueltos ignorados (firma, pie o anotacion, no son papel)"
         ),

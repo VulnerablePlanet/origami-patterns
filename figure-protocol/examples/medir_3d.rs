@@ -5,11 +5,13 @@
 //! * `<archivo>`: cualquier formato importable (`.fold`, `.cp`, `.svg`, `.png`, `.pdf`).
 //! * `pliegues:46x12`: malla de 46 pliegues verticales cruzados por 12 horizontales, la base de
 //!   una banda de escamas. Sirve para ver como crece el coste con el tamano.
+//! * `--importar`: solo lee el archivo y dice como ha entrado; `--svg=RUTA` lo dibuja tal cual.
 //! * `--pista`: calcula tambien la animacion.
 //! * `--tope=SEGUNDOS`: corta la medicion (60 por defecto) y dice en que fase estaba.
 
 use editor_core::import::{document_from_crease_pattern_with, ImportOptions, PaperFallback};
 use engine::cp::CreasePattern;
+use engine::curved_fold::curved_track;
 use engine::flat_figure::{FinalFigureJob, FinalFigureOutcome, FinalFigureParams, FinalStatus};
 use engine::fold_track::{default_threads, quick_track, FoldTrackJob, FoldTrackParams, TrackStep};
 use engine::planar::{planarize_with_border, Segment};
@@ -28,7 +30,8 @@ fn main() {
         .find_map(|a| a.strip_prefix("--tope=")?.parse().ok())
         .map_or(Duration::from_secs(60), Duration::from_secs);
     let start = Instant::now();
-    let cp = load(source);
+    let svg = args.iter().find_map(|a| a.strip_prefix("--svg="));
+    let cp = load(source, svg);
     println!(
         "{source}: {} pliegues, {} vertices, {} caras (importar {:.2?})",
         cp.creases.len(),
@@ -36,6 +39,19 @@ fn main() {
         cp.faces.len(),
         start.elapsed()
     );
+
+    if args.iter().any(|a| a == "--importar") {
+        let count = |k| cp.creases.iter().filter(|c| c.assignment == k).count();
+        use engine::cp::CreaseAssignment::{Border, Flat, Mountain, Valley};
+        println!(
+            "  {} montes, {} valles, {} de borde, {} sin plegar",
+            count(Mountain),
+            count(Valley),
+            count(Border),
+            count(Flat)
+        );
+        return;
+    }
 
     let start = Instant::now();
     let mut lap = Instant::now();
@@ -107,6 +123,21 @@ fn culprits(cp: &CreasePattern) {
     let cp = cp.clone();
     let req = FigureRequest { protocol: PROTOCOL, job: 0, cp, work_cap: None, thickness: None };
     let report = run_job(&req, |_, _| {}, || true).expect("sin cancelar");
+    let forced = std::env::args().any(|a| a == "--curvo");
+    if let FigureVerdict::NotFlat { culprits } = &report.verdict {
+        let mut causes = std::collections::BTreeMap::new();
+        for c in culprits {
+            *causes.entry(format!("{:?}", c.cause)).or_insert(0) += 1;
+        }
+        println!("CAUSAS: {causes:?}");
+    }
+    if forced || report.verdict == FigureVerdict::Curved {
+        let start = Instant::now();
+        let t = curved_track(&req.cp, &|| true, |_| {}).expect("sin cancelar");
+        println!("PLEGADO CURVO: {:.2?}", start.elapsed());
+        println!("  {:?}\n  {:?}", t.status, t.metrics);
+        return;
+    }
     if let FigureVerdict::NotFlat { culprits }
     | FigureVerdict::Unsatisfiable { culprits, .. }
     | FigureVerdict::Pinch { culprits } = report.verdict
@@ -118,7 +149,7 @@ fn culprits(cp: &CreasePattern) {
     }
 }
 
-fn load(source: &str) -> CreasePattern {
+fn load(source: &str, svg: Option<&str>) -> CreasePattern {
     if let Some((cols, rows)) = source.strip_prefix("pliegues:").and_then(|s| s.split_once('x')) {
         let (cols, rows) = (cols.parse().expect("columnas"), rows.parse().expect("filas"));
         return crossed_pleats(cols, rows);
@@ -136,6 +167,9 @@ fn load(source: &str) -> CreasePattern {
                 roles: p.roles.as_deref(),
             };
             let imported = document_from_crease_pattern_with(&p.cp, &options).expect("documento");
+            if let Some(path) = svg {
+                std::fs::write(path, formats::svg::to_svg(&imported.document)).expect("se escribe");
+            }
             imported.document.to_crease_pattern().expect("patron plegable")
         }
         Ok(_) => panic!("es un proyecto, no un patron"),

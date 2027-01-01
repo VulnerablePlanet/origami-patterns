@@ -49,10 +49,12 @@
 pub mod conventions;
 pub mod cp;
 mod curves;
+mod dashes;
 pub mod detect;
 mod exact_json;
 pub mod fold;
 pub mod importers;
+mod paper_edge;
 pub mod pdf;
 pub mod pdf_import;
 pub mod project;

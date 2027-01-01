@@ -173,6 +173,27 @@ Las tres **dicen lo que hicieron** (`HealedGaps`, `WeldedTJunction`,
 dibujo, y eso no es importar un patrón: es inventárselo. Media línea suelta se
 queda suelta, el importador avisa y el editor la arregla a mano.
 
+### Los patrones curvos publicados
+
+Los cuencos, teselados y torres curvas que se publican en PDF traen trampas que un patrón de
+rectas no trae. Medido con 25 ficheros ajenos (no están en el repositorio): entraban 8 y entran 24.
+
+| Trampa | Qué hace el importador | Aviso |
+| --- | --- | --- |
+| La línea discontinua llega **deshecha en rayas sueltas**, cada una un trazo | `dashes.rs` las une por geometría: misma dirección, hueco menor que una raya, al menos 12 | `JoinedDashes` |
+| El papel **no está dibujado**, o no cierra por un pelo | el papel es la silueta del dibujo (`paper_edge.rs`) | `PaperFromSilhouette` |
+| Los colores no son rojo y azul, pero el fichero **distingue por guion** | continuo es monte, discontinuo es valle | `SolidAsMountain` |
+| Va en **negro y gris** | negro es monte, gris es valle | `GrayAsValley` |
+| Los pliegues acaban **justo antes del borde**, o se pasan un poco | se alargan o se cortan hasta el borde, como mucho un 1,5 % del papel | `ReachedEdge`, `TrimmedAtEdge` |
+| Una curva sale de un vértice **casi en la dirección** de una recta | la recta no se parte por la curva: pondría un monte encima de un valle | — |
+| El mismo vértice dibujado dos o tres veces | es uno solo | `MergedNearbyVertices` |
+| La **página va en varios trozos** (Acrobat), o el negro es un gris de un número (macOS) | se lee seguida; `0 SC` es negro | — |
+
+Lo que no se arregla: un dibujo que deja **abierto el centro**, con los pliegues acabados en un
+hueco sin contorno. Cerrar ese hueco sería inventarse el patrón. Se abre en el editor y se cierra a
+mano. El agujero central de un cuenco, si está dibujado, entra como una cara más: el motor no recorta
+papel por dentro.
+
 ### Un patrón sin rejilla no es un patrón roto
 
 El `dragon_drop` de Lang **no cae en ninguna rejilla y nunca va a caer**: es

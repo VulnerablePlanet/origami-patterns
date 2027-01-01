@@ -35,6 +35,8 @@ use engine::cp::{Crease, CreaseAssignment, CreasePattern, Vertex};
 
 use crate::conventions::{self, Convention, Hue};
 use crate::curves::{self, Cubic, Drawn};
+use crate::dashes::{self, Stroke};
+use crate::paper_edge;
 
 use crate::raster_import::Image;
 use crate::svg_import::Affine;
@@ -108,6 +110,19 @@ pub enum PdfNote {
     /// 4-0 con cualquier lectura. La asignacion queda como estaba, pero se dice
     /// que no es del autor: el fichero solo trae la estructura.
     AssignmentNotMountainValley { degree_four: usize, maekawa_ok: usize },
+    /// `count` lineas discontinuas que venian deshechas en rayas sueltas.
+    JoinedDashes { count: usize },
+    /// Lo discontinuo es valle y no habia ningun monte: `count` trazos continuos que por su color
+    /// serian valle son montes.
+    SolidAsMountain { count: usize },
+    /// Dibujo en negro y gris en el que el negro solo no cierra: `count` trazos grises son valles.
+    GrayAsValley { count: usize },
+    /// El papel no estaba dibujado: es la silueta del dibujo.
+    PaperFromSilhouette,
+    /// `count` puntas de pliegue que el autor acababa justo antes del borde, alargadas hasta el.
+    ReachedEdge { count: usize },
+    /// `count` pliegues dibujados un poco mas alla del papel, cortados en el borde.
+    TrimmedAtEdge { count: usize },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -135,6 +150,8 @@ const LEGEND: &[((f64, f64, f64), CreaseAssignment)] = &[
     ((0.851, 0.251, 0.200), CreaseAssignment::Mountain),
     ((0.0, 0.0, 1.0), CreaseAssignment::Valley),
     ((0.200, 0.451, 0.902), CreaseAssignment::Valley),
+    // El azul de la paleta de fabrica de Illustrator, `#2e3192`.
+    ((0.180, 0.192, 0.573), CreaseAssignment::Valley),
     // El NEGRO es el contorno del papel en la leyenda de ORIPA. Ojo: en un
     // patron de libro en blanco y negro, el negro continuo es una MONTANA —
     // por eso el perfil de Impresion es ambiguo y se avisa aparte.
@@ -152,7 +169,7 @@ type Meaning = (CreaseAssignment, Hue);
 
 /// Estado grafico que nos interesa: la matriz, el color y si el trazo es
 /// discontinuo.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 struct State {
     ctm: Affine,
     color: (f64, f64, f64),
@@ -237,10 +254,80 @@ fn tokenize(text: &str) -> Vec<Token> {
 /// el negro (contorno del papel) y el blanco (invisible).
 fn es_auxiliar(state: &State) -> bool {
     let (r, g, b) = state.color;
-    let (alto, bajo) = (r.max(g).max(b), r.min(g).min(b));
-    let saturacion = alto - bajo;
     let luminosidad = (r + g + b) / 3.0;
-    saturacion <= 0.20 && (0.15..=0.85).contains(&luminosidad)
+    !conventions::is_coloured(state.color) && (0.15..=0.85).contains(&luminosidad)
+}
+
+/// Un trazo y su aspecto: el color y si es discontinuo.
+type Tinta = ((f64, f64, f64), bool);
+
+/// Que significa cada aspecto en ESTE dibujo. El color y el guion dicen casi siempre lo mismo;
+/// donde no, decide lo que tiene sentido para el dibujo entero.
+struct Lectura {
+    /// Hay valles a rayas y ningun monte: lo continuo de color es monte.
+    continuo_es_monte: bool,
+    /// Solo hay negro y gris, y el negro solo no cierra: el gris es valle.
+    gris_es_valle: bool,
+}
+
+impl Lectura {
+    fn de(trazos: &[Stroke<Tinta>]) -> Lectura {
+        let estado = |t: &Tinta| State { ctm: Affine::IDENTITY, color: t.0, dashed: t.1 };
+        let pliegues = || trazos.iter().map(|t| estado(&t.style)).filter(|s| !es_auxiliar(s));
+        let hay = |k: CreaseAssignment, rayas: bool| {
+            pliegues().any(|s| s.dashed == rayas && classify(&s) == k)
+        };
+        use CreaseAssignment::{Mountain, Valley};
+        let continuo_es_monte = hay(Valley, true) && hay(Valley, false) && !hay(Mountain, false);
+        let solo_negro = pliegues().all(|s| !s.dashed && classify(&s) == CreaseAssignment::Border);
+        Lectura { continuo_es_monte, gris_es_valle: solo_negro && negro_en_el_aire(trazos) }
+    }
+
+    /// Lo que significa un trazo; `None` = linea de construccion.
+    fn clase(&self, (color, dashed): Tinta) -> Option<Meaning> {
+        let st = State { ctm: Affine::IDENTITY, color, dashed };
+        if es_auxiliar(&st) {
+            return self.gris_es_valle.then_some((CreaseAssignment::Valley, Hue::Gray));
+        }
+        let kind = match classify(&st) {
+            CreaseAssignment::Valley if self.continuo_es_monte && !dashed => {
+                CreaseAssignment::Mountain
+            }
+            kind => kind,
+        };
+        Some((kind, Hue::from_rgb(color)))
+    }
+}
+
+/// ¿El negro necesita al gris? Un patron dibujado entero en negro cierra por si mismo, y el gris
+/// que lleve es construccion. Si muchas puntas negras acaban justo donde empieza una gris, las dos
+/// son pliegues.
+fn negro_en_el_aire(trazos: &[Stroke<Tinta>]) -> bool {
+    let puntas = |gris: bool| {
+        (trazos.iter())
+            .filter(move |t| {
+                es_auxiliar(&State { ctm: Affine::IDENTITY, color: t.style.0, dashed: t.style.1 })
+                    == gris
+            })
+            .flat_map(|t| {
+                let curvas = t.drawn.curves.iter().flat_map(|c| [c[0][0], c[c.len() - 1][3]]);
+                t.drawn.lines.iter().flat_map(|l| [l.0, l.1]).chain(curvas)
+            })
+    };
+    let (lo, hi) = curves::bounds(puntas(false).chain(puntas(true)));
+    let paso = 1e-3 * (hi.0 - lo.0).max(hi.1 - lo.1);
+    let casilla = |p: (f64, f64)| ((p.0 / paso).round() as i64, (p.1 / paso).round() as i64);
+    let mut negras: std::collections::HashMap<(i64, i64), usize> = Default::default();
+    for p in puntas(false) {
+        *negras.entry(casilla(p)).or_default() += 1;
+    }
+    let grises: std::collections::HashSet<(i64, i64)> = puntas(true)
+        .map(casilla)
+        .flat_map(|(x, y)| (x - 1..=x + 1).flat_map(move |i| (y - 1..=y + 1).map(move |j| (i, j))))
+        .collect();
+    let sueltas: Vec<_> = negras.iter().filter(|(_, n)| **n == 1).map(|(p, _)| p).collect();
+    let en_gris = sueltas.iter().filter(|p| grises.contains(p)).count();
+    sueltas.len() * 4 >= negras.len() && !sueltas.is_empty() && en_gris * 5 >= sueltas.len() * 4
 }
 
 /// Que pliegue representa un trazo: manda el COLOR si cae en la leyenda, y si
@@ -277,8 +364,11 @@ fn classify(state: &State) -> CreaseAssignment {
 /// No se recorre la tabla de referencias cruzadas a proposito: para leer dibujo
 /// basta con barrer los streams, y un `xref` roto —que abunda en ficheros
 /// reales— dejaria fuera un PDF perfectamente legible.
+///
+/// Lo que si se respeta es la pagina partida en varios streams (`/Contents [11 0 R 12 0 R ...]`,
+/// lo que escribe Acrobat): son UNO solo, y el color de uno sigue en el siguiente.
 fn content_streams(bytes: &[u8]) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out: Vec<(Option<u32>, String)> = Vec::new();
     let mut i = 0;
     while let Some(p) = find(bytes, b"stream", i) {
         let mut start = p + b"stream".len();
@@ -290,16 +380,48 @@ fn content_streams(bytes: &[u8]) -> Vec<String> {
         }
         let Some(end) = find(bytes, b"endstream", start) else { break };
         let raw = &bytes[start..end];
+        let objeto = bytes[i..p].windows(4).rposition(|w| w == b" obj").and_then(|k| {
+            let antes = String::from_utf8_lossy(&bytes[(i + k).saturating_sub(24)..i + k]);
+            let mut numeros = antes.rsplit(|c: char| !c.is_ascii_digit());
+            numeros.nth(1)?.parse().ok()
+        });
         let mut inflated = Vec::new();
         let texto = if flate2::read::ZlibDecoder::new(raw).read_to_end(&mut inflated).is_ok() {
             String::from_utf8_lossy(&inflated).into_owned()
         } else {
             String::from_utf8_lossy(raw).into_owned()
         };
-        out.push(texto);
+        out.push((objeto, texto));
         i = end + b"endstream".len();
     }
-    out
+    // El diccionario de la pagina puede ir a la vista o dentro de un stream de objetos.
+    let mut partidas: Vec<Vec<u32>> = paginas_partidas(&String::from_utf8_lossy(bytes));
+    partidas.extend(out.iter().flat_map(|(_, t)| paginas_partidas(t)).collect::<Vec<_>>());
+    for pagina in partidas {
+        let sitio = |n: &u32| out.iter().position(|(o, _)| *o == Some(*n));
+        let partes: Vec<usize> = pagina.iter().filter_map(sitio).collect();
+        let Some(&primera) = partes.iter().min() else { continue };
+        let seguido = partes.iter().map(|&k| out[k].1.as_str()).collect::<Vec<_>>().join("\n");
+        let sobran: Vec<u32> = pagina;
+        out[primera] = (None, seguido);
+        out.retain(|(o, _)| o.is_none_or(|n| !sobran.contains(&n)));
+    }
+    out.into_iter().map(|(_, t)| t).collect()
+}
+
+/// Los objetos de cada `/Contents [ ... ]` con mas de un stream, en su orden.
+fn paginas_partidas(texto: &str) -> Vec<Vec<u32>> {
+    (texto.split("/Contents").skip(1))
+        .filter_map(|resto| {
+            let lista = resto.trim_start().strip_prefix('[')?;
+            let lista = &lista[..lista.find(']')?];
+            let numeros: Vec<&str> = lista.split_whitespace().collect();
+            let objetos: Option<Vec<u32>> = (numeros.chunks(3))
+                .map(|r| if let [n, _, "R"] = r { n.parse().ok() } else { None })
+                .collect();
+            objetos.filter(|o| o.len() > 1)
+        })
+        .collect()
 }
 
 /// Lo mas grande que se lee de una imagen incrustada, en bytes: 40 millones de puntos en color.
@@ -380,6 +502,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     let mut segments: Vec<ColoredSeg> = Vec::new();
     // Las curvas, con lo que significa su trazo; `None` = auxiliar.
     let mut curvas: Vec<(Vec<Cubic>, Option<Meaning>)> = Vec::new();
+    let mut trazos: Vec<Stroke<Tinta>> = Vec::new();
     let mut vio_dibujo = false;
 
     for stream in content_streams(bytes) {
@@ -443,6 +566,9 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                             let v = &nums[nums.len() - 3..];
                             st.color = (v[0], v[1], v[2]);
                         }
+                        // Un solo numero es un gris: asi escribe el negro macOS (`/Cs2 CS 0 SC`).
+                        // `SCN` no: ahi puede ser una tinta, y entonces 1 es lleno y no blanco.
+                        "SC" if nums.len() == 1 => st.color = (nums[0], nums[0], nums[0]),
                         "G" | "g" if !nums.is_empty() => {
                             let g = nums[nums.len() - 1];
                             st.color = (g, g, g);
@@ -516,16 +642,12 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                                     }
                                 }
                             }
-                            let trazo = std::mem::take(&mut pending);
-                            let clase = (!es_auxiliar(&st))
-                                .then(|| (classify(&st), Hue::from_rgb(st.color)));
-                            match clase {
-                                None => auxiliares_segs.extend(trazo.lines),
-                                Some((kind, hue)) => segments.extend(
-                                    trazo.lines.into_iter().map(|(a, b)| (a, b, kind, hue)),
-                                ),
+                            let drawn = std::mem::take(&mut pending);
+                            // Lo BLANCO no se ve: es un fondo o un recuadro de pagina.
+                            let (r, g, b) = st.color;
+                            if r.min(g).min(b) < 0.97 {
+                                trazos.push(Stroke { drawn, style: (st.color, st.dashed) });
                             }
-                            curvas.extend(trazo.curves.into_iter().map(|c| (c, clase)));
                             current = None;
                             start_point = None;
                         }
@@ -546,6 +668,36 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                 }
             }
         }
+    }
+
+    let unidas = dashes::join(&mut trazos);
+    if unidas > 0 {
+        notes.push(PdfNote::JoinedDashes { count: unidas });
+    }
+    let lectura = Lectura::de(&trazos);
+    let (mut a_monte, mut a_valle) = (0, 0);
+    for Stroke { drawn, style } in trazos {
+        let clase = lectura.clase(style);
+        if clase.is_some_and(|c| c.1 == Hue::Gray) {
+            a_valle += 1;
+        } else if lectura.continuo_es_monte
+            && clase.is_some_and(|c| c.0 == CreaseAssignment::Mountain)
+        {
+            a_monte += 1;
+        }
+        match clase {
+            None => auxiliares_segs.extend(drawn.lines),
+            Some((kind, hue)) => {
+                segments.extend(drawn.lines.into_iter().map(|(a, b)| (a, b, kind, hue)))
+            }
+        }
+        curvas.extend(drawn.curves.into_iter().map(|c| (c, clase)));
+    }
+    if a_monte > 0 {
+        notes.push(PdfNote::SolidAsMountain { count: a_monte });
+    }
+    if a_valle > 0 {
+        notes.push(PdfNote::GrayAsValley { count: a_valle });
     }
 
     // Las curvas, cuando ya se sabe que las toca.
@@ -641,7 +793,15 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
             }
             (p, q)
         };
-        segments.retain(|(a, b, _, _)| vistos.insert(clave(a, b)));
+        // Un pliegue repasado encima del contorno no es un pliegue: es el contorno.
+        let contorno: std::collections::HashSet<_> = (segments.iter())
+            .filter(|s| s.2 == CreaseAssignment::Border)
+            .map(|s| clave(&s.0, &s.1))
+            .collect();
+        segments.retain(|(a, b, k, _)| {
+            let c = clave(a, b);
+            (*k == CreaseAssignment::Border || !contorno.contains(&c)) && vistos.insert(c)
+        });
     }
 
     // PODA de anotaciones. Un PDF de patron trae mas cosas que el patron: la
@@ -688,14 +848,46 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     };
     let en_cruce = |p: &(f64, f64)| anclados.contains(&(quantize(p.0), quantize(p.1)));
 
+    // Sin ningun monte y con valles, el negro es a la vez papel y monte: que un trazo negro acabe
+    // en un valle es lo normal. Ahi sobra solo lo que no toca el patron.
+    let hay = |segs: &[ColoredSeg], k: CreaseAssignment| segs.iter().any(|s| s.2 == k);
+    let negro_es_monte =
+        hay(&segments, CreaseAssignment::Valley) && !hay(&segments, CreaseAssignment::Mountain);
+
     let mut podados = 0usize;
-    loop {
+    if negro_es_monte {
+        let rectas: Vec<_> = segments.iter().map(|s| (s.0, s.1)).collect();
+        let pieza = paper_edge::components(&rectas, escala * 2e-4);
+        let con_valle: std::collections::HashSet<usize> = (segments.iter().zip(&pieza))
+            .filter(|(s, _)| s.2 == CreaseAssignment::Valley)
+            .map(|(_, p)| *p)
+            .collect();
+        let antes = segments.len();
+        let mut pieza = pieza.iter();
+        segments.retain(|_| pieza.next().is_some_and(|p| con_valle.contains(p)));
+        podados = antes - segments.len();
+    }
+    let mut sigue = !negro_es_monte;
+    while sigue {
+        // Un contorno que no cierra por un pelo esta cerrado: se cuenta cuantos trazos de borde
+        // acaban a menos de la tolerancia, no cuantos acaban en el mismo punto exacto.
         let mut grado: std::collections::HashMap<(i64, i64), usize> =
             std::collections::HashMap::new();
-        for (a, b, k, _) in segments.iter() {
-            if matches!(k, CreaseAssignment::Border) {
-                *grado.entry((quantize(a.0), quantize(a.1))).or_default() += 1;
-                *grado.entry((quantize(b.0), quantize(b.1))).or_default() += 1;
+        {
+            let cerca = escala * 2e-4;
+            let puntas: Vec<(f64, f64)> = (segments.iter())
+                .filter(|s| s.2 == CreaseAssignment::Border)
+                .flat_map(|s| [s.0, s.1])
+                .collect();
+            let mut orden = puntas.clone();
+            orden.sort_by(|p, q| p.0.total_cmp(&q.0));
+            for p in &puntas {
+                let desde = orden.partition_point(|q| q.0 < p.0 - cerca);
+                let vecinas = (orden[desde..].iter())
+                    .take_while(|q| q.0 <= p.0 + cerca)
+                    .filter(|q| (q.0 - p.0).hypot(q.1 - p.1) <= cerca)
+                    .count();
+                grado.insert((quantize(p.0), quantize(p.1)), vecinas);
             }
         }
         let antes = segments.len();
@@ -708,9 +900,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
             (ga >= 2 || en_cruce(a)) && (gb >= 2 || en_cruce(b))
         });
         podados += antes - segments.len();
-        if segments.len() == antes {
-            break;
-        }
+        sigue = segments.len() < antes;
     }
     if podados > 0 {
         notes.push(PdfNote::PrunedAnnotation { count: podados });
@@ -746,7 +936,7 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
                 && b.1 >= p.1 - margen
                 && b.2 <= p.2 + margen
                 && b.3 >= p.3 - margen;
-            if !contiene {
+            if !contiene && !negro_es_monte {
                 let n = segments
                     .iter()
                     .filter(|(_, _, k, _)| matches!(k, CreaseAssignment::Border))
@@ -769,6 +959,11 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     // distancia cero de ese SEGMENTO y lejos de cualquier vertice.
     let mut curados = 0usize;
     let tolerancia = escala * 2e-4;
+    // Las esquinas que el autor le puso al papel, antes de tocar nada.
+    let esquinas: Vec<(f64, f64)> = (segments.iter())
+        .filter(|s| s.2 == CreaseAssignment::Border)
+        .flat_map(|s| [s.0, s.1])
+        .collect();
     let clave = |p: &(f64, f64)| (quantize(p.0), quantize(p.1));
     let separacion =
         |p: &(f64, f64), q: &(f64, f64)| ((p.0 - q.0).powi(2) + (p.1 - q.1).powi(2)).sqrt();
@@ -956,6 +1151,13 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
         notes.push(PdfNote::TrimmedOvershoot { count: recortados, longest: rabillo_mayor });
     }
 
+    // FASE 3b: LA PUNTA QUE NO LLEGA AL BORDE. Hay quien acaba los pliegues justo antes del papel,
+    // para que se vean mejor. Se alargan en su direccion si lo primero que encuentran es el borde.
+    let alargadas = alargar_hasta_el_borde(&mut segments, escala, tolerancia);
+    if alargadas > 0 {
+        notes.push(PdfNote::ReachedEdge { count: alargadas });
+    }
+
     // SOLDADURA DE ENCUENTROS. Curar el hueco mueve el extremo encima del trazo
     // vecino, pero el ANFITRION sigue de una pieza: el extremo queda apoyado en
     // una linea que nadie ha partido y `planar` lo rechaza por colgante. Su
@@ -1042,6 +1244,42 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
         notes.push(PdfNote::SplitAtNearbyVertex { count: partidos_cerca, longest: mayor_partido });
     }
 
+    // EL PAPEL QUE NO ESTA, o que esta a medias. Si el borde dibujado no es una vuelta cerrada (o
+    // el negro hace tambien de monte), el papel es la silueta del dibujo; ver `paper_edge`.
+    if negro_es_monte || !borde_cerrado(&segments, &clave) {
+        let rectas: Vec<_> = segments.iter().map(|s| (s.0, s.1)).collect();
+        // Donde el borde y un pliegue van uno encima del otro, manda el borde.
+        let de_borde = |i: usize| segments[i].2 == CreaseAssignment::Border;
+        if let Some(s) = paper_edge::silhouette(&rectas, tolerancia, de_borde) {
+            let dibujado = s.drawn_by.iter().all(|&i| de_borde(i));
+            let mut nuevos: Vec<ColoredSeg> = (segments.iter().zip(&s.inside))
+                .flat_map(|(seg, dentro)| dentro.iter().map(|&(a, b)| (a, b, seg.2, seg.3)))
+                .collect();
+            let negros = nuevos.iter().filter(|n| n.2 == CreaseAssignment::Border).count();
+            if negro_es_monte && negros > 0 {
+                for n in nuevos.iter_mut().filter(|n| n.2 == CreaseAssignment::Border) {
+                    n.2 = CreaseAssignment::Mountain;
+                }
+                notes.push(PdfNote::SolidBlackAsMountain { count: negros });
+            }
+            let n = s.corners.len();
+            nuevos.extend((0..n).map(|i| {
+                (s.corners[i], s.corners[(i + 1) % n], CreaseAssignment::Border, Hue::Black)
+            }));
+            segments = nuevos;
+            if !dibujado {
+                notes.push(PdfNote::PaperFromSilhouette);
+            }
+        }
+    }
+    enderezar_borde(&mut segments, &esquinas, escala * TOLERANCIA_VERTICES, &clave);
+    if borde_cerrado(&segments, &clave) {
+        let cortados = recortar_al_borde(&mut segments, escala);
+        if cortados > 0 {
+            notes.push(PdfNote::TrimmedAtEdge { count: cortados });
+        }
+    }
+
     // EL NEGRO CONTINUO DE DENTRO ES UNA MONTANA. Cuando el fichero usa el
     // convenio del guion (hay valles) pero no sale ni una montana, es que sus
     // montanas van en negro continuo — como el `dragon_drop` de Lang, que
@@ -1111,7 +1349,19 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
         // contorno, como el PDF real de Lang— asi que si aqui se usara una
         // tolerancia mas fina, los extremos que mueren en el borde seguirian
         // colgando mientras los de dentro ya estarian curados.
+        // Con un papel dibujado que no es un rectangulo no hay caja que valga: el borde es el suyo.
+        let en_la_caja = |p: &(f64, f64)| {
+            (p.0 - minx).min(maxx - p.0).min(p.1 - miny).min(maxy - p.1) <= tolerancia
+        };
+        let otro_papel = borde_cerrado(&segments, &clave)
+            && !(segments.iter().filter(|s| s.2 == CreaseAssignment::Border)).all(|s| {
+                let medio = ((s.0 .0 + s.1 .0) / 2.0, (s.0 .1 + s.1 .1) / 2.0);
+                en_la_caja(&s.0) && en_la_caja(&s.1) && en_la_caja(&medio)
+            });
         let pegar = |v: &mut f64, lo: f64, hi: f64| {
+            if otro_papel {
+                return;
+            }
             if (*v - lo).abs() <= tolerancia {
                 *v = lo;
             } else if (*v - hi).abs() <= tolerancia {
@@ -1259,6 +1509,182 @@ pub fn parse_pdf(bytes: &[u8]) -> Result<PdfOutcome, PdfError> {
     }
 
     Ok(PdfOutcome { cp, roles, notes })
+}
+
+/// Lo mas lejos del borde, relativo al dibujo, que puede quedarse la punta de un pliegue.
+const CORTA: f64 = 0.015;
+
+/// La casilla de un punto: dos puntos en la misma son el mismo.
+type Clave<'a> = &'a dyn Fn(&(f64, f64)) -> (i64, i64);
+
+/// Alarga las puntas sueltas de pliegue que se quedan a un paso del borde, y dice cuantas.
+fn alargar_hasta_el_borde(segments: &mut [ColoredSeg], escala: f64, tolerancia: f64) -> usize {
+    let copia = segments.to_vec();
+    let mut alargadas = 0;
+    for (i, seg) in segments.iter_mut().enumerate() {
+        if seg.2 == CreaseAssignment::Border {
+            continue;
+        }
+        for final_ in [false, true] {
+            let (p, otro) = if final_ { (seg.1, seg.0) } else { (seg.0, seg.1) };
+            let largo = (p.0 - otro.0).hypot(p.1 - otro.1);
+            let hacia = ((p.0 - otro.0) / largo, (p.1 - otro.1) / largo);
+            let otros = || copia.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, s)| s);
+            if otros().any(|s| curves::from_segment(p, s.0, s.1).0 <= tolerancia) {
+                continue; // no esta suelta
+            }
+            let primero = otros()
+                .filter_map(|s| Some((dashes::ray(p, hacia, s.0, s.1)?, s.2)))
+                .min_by(|a, b| a.0.total_cmp(&b.0));
+            if let Some((d, CreaseAssignment::Border)) = primero {
+                if d <= CORTA * escala {
+                    let q = (p.0 + d * hacia.0, p.1 + d * hacia.1);
+                    *if final_ { &mut seg.1 } else { &mut seg.0 } = q;
+                    alargadas += 1;
+                }
+            }
+        }
+    }
+    alargadas
+}
+
+/// Un pliegue que muere en el borde lo parte por SU punta, que cae a un pelo del lado: el lado
+/// queda doblado y el papel gana esquinas que el autor no le puso. Aqui vuelven al lado recto.
+fn enderezar_borde(
+    segments: &mut Vec<ColoredSeg>,
+    esquinas: &[(f64, f64)],
+    tau: f64,
+    clave: Clave,
+) {
+    if esquinas.is_empty() || !borde_cerrado(segments, clave) {
+        return;
+    }
+    let mut vecinos: std::collections::BTreeMap<(i64, i64), Vec<(f64, f64)>> = Default::default();
+    for (a, b, ..) in segments.iter().filter(|s| s.2 == CreaseAssignment::Border) {
+        vecinos.entry(clave(a)).or_default().push(*b);
+        vecinos.entry(clave(b)).or_default().push(*a);
+    }
+    let puesta = |p: &(f64, f64)| esquinas.iter().any(|q| (p.0 - q.0).hypot(p.1 - q.1) <= tau);
+    let mut destino: std::collections::HashMap<(i64, i64), (f64, f64)> = Default::default();
+    for (ahora, v) in &vecinos {
+        let p = vecinos[&clave(&v[0])].iter().find(|q| clave(q) == *ahora).copied();
+        let Some(p) = p else { continue };
+        // La esquina que se fundio con un pliegue vecino vuelve a su sitio.
+        let lejos = |q: &(f64, f64)| (p.0 - q.0).hypot(p.1 - q.1);
+        let suya = esquinas.iter().min_by(|a, b| lejos(a).total_cmp(&lejos(b)));
+        if let Some(q) = suya.filter(|q| lejos(q) <= tau) {
+            destino.insert(*ahora, *q);
+            continue;
+        }
+        // Hacia cada lado, hasta la primera esquina del autor.
+        let hasta = |mut q: (f64, f64)| {
+            let mut antes = *ahora;
+            while !puesta(&q) && clave(&q) != *ahora {
+                let sigue = vecinos[&clave(&q)].iter().find(|r| clave(r) != antes).copied();
+                antes = clave(&q);
+                q = sigue.unwrap_or(p);
+            }
+            q
+        };
+        let (recto, d) = proyectar(p, hasta(v[0]), hasta(v[1]));
+        if d <= 2.0 * tau {
+            destino.insert(*ahora, recto);
+        }
+    }
+    for (a, b, ..) in segments.iter_mut() {
+        for p in [a, b] {
+            if let Some(q) = destino.get(&clave(p)) {
+                *p = *q;
+            }
+        }
+    }
+    segments.retain(|s| clave(&s.0) != clave(&s.1));
+}
+
+/// Corta en el borde los pliegues que se pasan del papel como mucho `CORTA`, y dice cuantos. Los
+/// que se pasan un pelo solo se apoyan en el.
+fn recortar_al_borde(segments: &mut Vec<ColoredSeg>, escala: f64) -> usize {
+    type Punto = (f64, f64);
+    let borde: Vec<(Punto, Punto)> =
+        (segments.iter()).filter(|s| s.2 == CreaseAssignment::Border).map(|s| (s.0, s.1)).collect();
+    let apoyo = |p: Punto| {
+        (borde.iter().map(|l| proyectar(p, l.0, l.1)))
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap_or((p, 0.0))
+    };
+    let dentro = |p: Punto| {
+        let corta = |l: &&(Punto, Punto)| {
+            let (a, b) = **l;
+            (a.1 > p.1) != (b.1 > p.1) && p.0 < a.0 + (p.1 - a.1) * (b.0 - a.0) / (b.1 - a.1)
+        };
+        borde.iter().filter(corta).count() % 2 == 1
+    };
+    let pelo = escala * TOLERANCIA_VERTICES;
+    // Lo que se sale cada punta; lo que esta a un pelo por fuera se apoya ya en el borde.
+    let asentar = |p: &mut Punto| {
+        if dentro(*p) {
+            return 0.0;
+        }
+        let (q, d) = apoyo(*p);
+        if d <= pelo {
+            *p = q;
+            return 0.0;
+        }
+        d
+    };
+    let mut cortados = 0;
+    segments.retain_mut(|(a, b, k, _)| {
+        if *k == CreaseAssignment::Border {
+            return true;
+        }
+        let (fuera_a, fuera_b) = (asentar(a), asentar(b));
+        if fuera_a.max(fuera_b) == 0.0 {
+            // Tumbado sobre el borde no pliega nada.
+            let medio = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+            return a != b && [*a, medio, *b].iter().any(|p| apoyo(*p).1 > 1e-5 * escala);
+        }
+        if fuera_a.max(fuera_b) > CORTA * escala {
+            return true; // eso no es pasarse un poco: que lo diga el motor
+        }
+        let (queda, sale) = if fuera_a > 0.0 { (*b, a) } else { (*a, b) };
+        if fuera_a.min(fuera_b) > 0.0 {
+            return false;
+        }
+        cortados += 1;
+        let largo = (sale.0 - queda.0).hypot(sale.1 - queda.1);
+        let hacia = ((sale.0 - queda.0) / largo, (sale.1 - queda.1) / largo);
+        let choque = (borde.iter().filter_map(|l| dashes::ray(queda, hacia, l.0, l.1)))
+            .min_by(f64::total_cmp);
+        match choque {
+            Some(d) if d > pelo && dentro(queda) => {
+                *sale = apoyo((queda.0 + d * hacia.0, queda.1 + d * hacia.1)).0;
+                true
+            }
+            _ => false,
+        }
+    });
+    cortados
+}
+
+/// ¿El borde dibujado es una sola vuelta?
+fn borde_cerrado(segments: &[ColoredSeg], clave: Clave) -> bool {
+    let mut vecinos: std::collections::HashMap<(i64, i64), Vec<(i64, i64)>> = Default::default();
+    for (a, b, ..) in segments.iter().filter(|s| s.2 == CreaseAssignment::Border) {
+        vecinos.entry(clave(a)).or_default().push(clave(b));
+        vecinos.entry(clave(b)).or_default().push(clave(a));
+    }
+    let Some(&inicio) = vecinos.keys().min() else { return false };
+    if vecinos.values().any(|v| v.len() != 2) {
+        return false;
+    }
+    let (mut antes, mut ahora, mut pasos) = (inicio, vecinos[&inicio][0], 1);
+    while ahora != inicio {
+        let v = &vecinos[&ahora];
+        let sigue = if v[0] == antes { v[1] } else { v[0] };
+        (antes, ahora) = (ahora, sigue);
+        pasos += 1;
+    }
+    pasos == vecinos.len()
 }
 
 /// `Some((vertices interiores de grado 4, cuantos cumplen Maekawa))` si la asignacion de `cp`
@@ -1456,6 +1882,26 @@ fn curar_vertices_cercanos(
             .collect();
         nudos.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.1.total_cmp(&q.1)));
         nudos.dedup_by(|p, q| clave(p) == clave(q));
+        // Una curva que sale de la punta de un trazo casi en su misma direccion va pegada a el un
+        // rato. No lo cruza: partirlo por ella pondria un monte encima de un valle.
+        let mut vecinos: std::collections::HashMap<(i64, i64), Vec<ColoredSeg>> =
+            std::collections::HashMap::new();
+        for &(a, b, k, h) in segments.iter() {
+            vecinos.entry(clave(&a)).or_default().push((a, b, k, h));
+            vecinos.entry(clave(&b)).or_default().push((b, a, k, h));
+        }
+        let sale_de_la_punta = |a: (f64, f64), b: (f64, f64), k: CreaseAssignment| {
+            let mut rozan = std::collections::HashSet::from([clave(&a), clave(&b)]);
+            let mut pendientes = vec![a, b];
+            while let Some(p) = pendientes.pop() {
+                for (_, q, otro, _) in vecinos.get(&clave(&p)).into_iter().flatten() {
+                    if *otro != k && proyectar(*q, a, b).1 <= tau && rozan.insert(clave(q)) {
+                        pendientes.push(*q);
+                    }
+                }
+            }
+            rozan
+        };
         let mut resultado: Vec<ColoredSeg> = Vec::with_capacity(segments.len());
         for (a, b, k, h) in segments.iter() {
             let (dx, dy) = (b.0 - a.0, b.1 - a.1);
@@ -1467,6 +1913,10 @@ fn curar_vertices_cercanos(
                     continue;
                 }
                 cortes.push((((p.0 - a.0) * dx + (p.1 - a.1) * dy) / l2, *p, d));
+            }
+            if !cortes.is_empty() {
+                let rozan = sale_de_la_punta(*a, *b, *k);
+                cortes.retain(|c| !rozan.contains(&clave(&c.1)));
             }
             if cortes.is_empty() {
                 resultado.push((*a, *b, *k, *h));
@@ -1488,6 +1938,28 @@ fn curar_vertices_cercanos(
             }
         }
         *segments = resultado;
+    }
+
+    // Dos vertices a un pelo unidos a la vez por un monte y por un valle son el mismo, dibujado
+    // mas de una vez: el papel no tiene sitio para dos pliegues contrarios ahi.
+    loop {
+        let mut entre: std::collections::HashMap<_, CreaseAssignment> = Default::default();
+        let doble = segments.iter().find_map(|(a, b, k, _)| {
+            let (p, q) = (clave(a).min(clave(b)), clave(a).max(clave(b)));
+            let antes = *entre.entry((p, q)).or_insert(*k);
+            (antes != *k && dist(a, b) <= 2.0 * tau).then_some((*a, *b))
+        });
+        let Some((a, b)) = doble else { break };
+        for (p, q, ..) in segments.iter_mut() {
+            for punta in [p, q] {
+                if clave(punta) == clave(&b) {
+                    *punta = a;
+                }
+            }
+        }
+        segments.retain(|(p, q, ..)| clave(p) != clave(q));
+        fusionados += 1;
+        mayor_fusion = mayor_fusion.max(dist(&a, &b));
     }
     (fusionados, mayor_fusion, partidos, mayor_partido)
 }

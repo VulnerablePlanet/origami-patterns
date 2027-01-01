@@ -50,7 +50,7 @@ const HUE_RADIUS: f64 = 0.1;
 impl Hue {
     /// Clasifica un color RGB 0..1. El gris y el negro se miran aparte porque no tienen tono.
     pub fn from_rgb((r, g, b): (f64, f64, f64)) -> Hue {
-        if r.max(g).max(b) - r.min(g).min(b) <= 0.20 {
+        if !is_coloured((r, g, b)) {
             let l = (r + g + b) / 3.0;
             if l < 0.15 {
                 return Hue::Black;
@@ -67,6 +67,14 @@ impl Hue {
             .min_by(|x, y| x.1.total_cmp(&y.1))
             .map_or(Hue::Other, |(h, _)| h)
     }
+}
+
+/// ¿Tiene tono? Un azul marino apagado separa poco los canales, pero en proporción a lo oscuro
+/// que es separa mucho: la auxiliar de este proyecto se queda en 0,27 y el `#303161` de un patrón
+/// de Lang llega a 0,5.
+pub(crate) fn is_coloured((r, g, b): (f64, f64, f64)) -> bool {
+    let (high, low) = (r.max(g).max(b), r.min(g).min(b));
+    high - low > 0.20 || (high >= 0.3 && high - low > 0.4 * high)
 }
 
 /// Decide la convención: la asignación leída NO es monte/valle (criterio de Maekawa) Y todos los

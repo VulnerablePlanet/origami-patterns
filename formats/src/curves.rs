@@ -56,6 +56,40 @@ impl Drawn {
         }
     }
 
+    pub fn points(&self) -> impl Iterator<Item = P> + '_ {
+        let curves = self.curves.iter().flatten().flatten().copied();
+        self.lines.iter().flat_map(|l| [l.0, l.1]).chain(curves)
+    }
+
+    /// Los trozos sueltos que miden `limit` o menos, punto a punto, y lo demás como estaba.
+    pub fn split_short(&self, limit: f64) -> (Vec<Vec<P>>, Drawn) {
+        let (mut short, mut long) = (Vec::new(), Drawn::default());
+        let mut from = 0;
+        for i in 1..=self.lines.len() {
+            if i < self.lines.len() && self.lines[i].0 == self.lines[i - 1].1 {
+                continue;
+            }
+            let run = &self.lines[from..i];
+            let whole: f64 = run.iter().map(|l| dist(l.0, l.1)).sum();
+            if whole > limit {
+                long.lines.extend(run);
+            } else if whole > 0.0 {
+                short.push(std::iter::once(run[0].0).chain(run.iter().map(|l| l.1)).collect());
+            }
+            from = i;
+        }
+        for chain in &self.curves {
+            let steps = chain.iter().flat_map(|c| (1..=8).map(|k| bezier(c, k as f64 / 8.0)));
+            let points: Vec<P> = std::iter::once(chain[0][0]).chain(steps).collect();
+            if points.windows(2).map(|w| dist(w[0], w[1])).sum::<f64>() <= limit {
+                short.push(points);
+            } else {
+                long.curves.push(chain.clone());
+            }
+        }
+        (short, long)
+    }
+
     pub fn map(&self, f: impl Fn(P) -> P) -> Drawn {
         Drawn {
             lines: self.lines.iter().map(|&(a, b)| (f(a), f(b))).collect(),
@@ -370,7 +404,7 @@ fn crossings(p: &Path, q: &Path) -> Vec<(f64, f64, P)> {
 }
 
 /// Dónde se cruzan `ab` y `cd`: la fracción de cada uno y el punto, sobre `cd`.
-fn cross_at(a: P, b: P, c: P, d: P) -> Option<(f64, f64, P)> {
+pub(crate) fn cross_at(a: P, b: P, c: P, d: P) -> Option<(f64, f64, P)> {
     let (u, v, w) = (sub(b, a), sub(d, c), sub(c, a));
     let k = u.0 * v.1 - u.1 * v.0;
     if k == 0.0 {
@@ -392,11 +426,11 @@ fn bezier(c: &Cubic, t: f64) -> P {
     (sum(|p| p.0), sum(|p| p.1))
 }
 
-fn sub(a: P, b: P) -> P {
+pub(crate) fn sub(a: P, b: P) -> P {
     (a.0 - b.0, a.1 - b.1)
 }
 
-fn dist(a: P, b: P) -> f64 {
+pub(crate) fn dist(a: P, b: P) -> f64 {
     (a.0 - b.0).hypot(a.1 - b.1)
 }
 
@@ -405,7 +439,7 @@ fn angle(u: P, v: P) -> f64 {
 }
 
 /// Distancia de `p` al segmento `ab`, y en qué fracción.
-fn from_segment(p: P, a: P, b: P) -> (f64, f64) {
+pub(crate) fn from_segment(p: P, a: P, b: P) -> (f64, f64) {
     let d = sub(b, a);
     let l2 = d.0 * d.0 + d.1 * d.1;
     let w = sub(p, a);
@@ -413,7 +447,7 @@ fn from_segment(p: P, a: P, b: P) -> (f64, f64) {
     (dist(p, (a.0 + t * d.0, a.1 + t * d.1)), t)
 }
 
-fn bounds(points: impl IntoIterator<Item = P>) -> (P, P) {
+pub(crate) fn bounds(points: impl IntoIterator<Item = P>) -> (P, P) {
     points.into_iter().fold(
         ((f64::INFINITY, f64::INFINITY), (f64::NEG_INFINITY, f64::NEG_INFINITY)),
         |(lo, hi), p| ((lo.0.min(p.0), lo.1.min(p.1)), (hi.0.max(p.0), hi.1.max(p.1))),
@@ -426,7 +460,7 @@ fn size<const N: usize>(points: [&[P]; N]) -> f64 {
     (hi.0 - lo.0).max(hi.1 - lo.1)
 }
 
-fn meet(a: (P, P), b: (P, P), reach: f64) -> bool {
+pub(crate) fn meet(a: (P, P), b: (P, P), reach: f64) -> bool {
     a.0 .0 <= b.1 .0 + reach
         && b.0 .0 <= a.1 .0 + reach
         && a.0 .1 <= b.1 .1 + reach
