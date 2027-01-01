@@ -66,6 +66,7 @@ use crate::build_task::{
 };
 use crate::editor::{self, BuildFeedback};
 use crate::editor_validation::{self, LiveValidation};
+use crate::final_figure_ui::MarksVisibleRes;
 use crate::fold_animation::FoldAnimation;
 use crate::gizmo_arc;
 use crate::history::{History, DEFAULT_CAPACITY};
@@ -484,7 +485,7 @@ pub struct EditorToolPanels<'w> {
     pub constraints: ResMut<'w, EditorConstraintStateRes>,
     pub grid_view: ResMut<'w, EditorGridViewRes>,
     /// «Ver marcas».
-    pub marks: ResMut<'w, crate::final_figure_ui::MarksVisibleRes>,
+    pub marks: ResMut<'w, MarksVisibleRes>,
     pub view: ResMut<'w, EditorViewRes>,
     /// «Calcular montes y valles».
     pub mv: ResMut<'w, crate::mv_assign_ui::MvAssignRes>,
@@ -1338,15 +1339,15 @@ const PAPER_SURFACE_COLOR: Color = Color::srgb(0.93, 0.91, 0.86);
 /// * Kawasaki es GEOMETRÍA (ángulos): se ve siempre que falle.
 /// * Maekawa / plano-plegabilidad hablan de la ASIGNACIÓN: mientras el patrón parezca no traer
 ///   montes y valles (`unassigned`) no hay nada que juzgar y el ámbar sería ruido.
-/// * Con «Ver marcas» apagado (`marks_visible`) no se pinta ninguno, tampoco el verde de «todo
-///   bien»: en un patrón denso tapa los cruces que se quieren editar.
+/// * Con «Ver marcas» apagado no se pinta ninguno. El verde de «todo bien» se pide aparte: en un
+///   patrón denso tapa los cruces que se quieren editar.
 fn vertex_marker_style(
     marker: &editor_validation::VertexMarker,
     unassigned: bool,
-    marks_visible: bool,
+    marks: MarksVisibleRes,
 ) -> Option<(f32, Color)> {
     // Un pliegue curvo no pliega plano, pero no hay nada que corregir en él.
-    if !marks_visible || marker.curve {
+    if !marks.visible || marker.curve {
         return None;
     }
     if !marker.kawasaki_ok {
@@ -1355,7 +1356,7 @@ fn vertex_marker_style(
     if !marker.maekawa_ok || !marker.flat_fold_ok {
         return (!unassigned).then_some((MARKER_VIOLATION_RADIUS, VERTEX_NOT_FLAT_COLOR));
     }
-    Some((MARKER_OK_RADIUS, VERTEX_LOCAL_OK_COLOR))
+    marks.good.then_some((MARKER_OK_RADIUS, VERTEX_LOCAL_OK_COLOR))
 }
 
 /// Los marcadores del BORDE (franjas y abanicos que no pliegan, ver `editor_validation`): solo
@@ -2580,7 +2581,7 @@ pub struct EditorOverlay<'w> {
     /// «Montes y valles»: de él sale si el patrón parece sin asignar.
     pub mv: Res<'w, crate::mv_assign_ui::MvAssignRes>,
     /// «Ver marcas».
-    pub marks: Res<'w, crate::final_figure_ui::MarksVisibleRes>,
+    pub marks: Res<'w, MarksVisibleRes>,
     /// Los colores del papel, la rejilla y los pliegues.
     pub theme: Res<'w, crate::theme::ThemeRes>,
     /// Simetría radial: qué copias dejaría el gesto en curso.
@@ -2595,7 +2596,7 @@ pub struct EditorOverlay<'w> {
 /// (decisión de UX: sin tecla nueva — el overlay es la razón de ser del
 /// editor, apagarlo solo escondería información; el contrato de 4.4 de "un
 /// camino por acción" no se toca porque no hay acción nueva): un marcador
-/// esférico por vértice interior (verde discreto = checks locales OK, rojo =
+/// esférico por vértice interior (verde discreto = checks locales OK, solo si se pide; rojo =
 /// viola Kawasaki, naranja = viola Maekawa) y contorno ámbar si el trazado no
 /// planariza todavía.
 // Sistema de Bevy: ver la nota de `editor_tool_switch`.
@@ -2695,7 +2696,7 @@ pub fn draw_editor(
     // El aviso «parece sin montes y valles» lo calcula `drive_mv_assign` (una vez por cambio).
     let unassigned = mv.looks_unassigned(document.0.validation_hash()) == Some(true);
     for marker in live.state.markers() {
-        let Some((radius, color)) = vertex_marker_style(marker, unassigned, marks.0) else {
+        let Some((radius, color)) = vertex_marker_style(marker, unassigned, *marks) else {
             continue;
         };
         gizmos.sphere(editor::paper_point_to_render(marker.position), radius, mark(color));
@@ -2703,7 +2704,7 @@ pub fn draw_editor(
     // El borde (franjas y abanicos rotos): una franja es un segmento con un punto en cada
     // extremo; un abanico, un punto. Los pinta el mismo overlay, bajo el mismo interruptor.
     for border in live.state.border_markers() {
-        let Some((radius, color)) = border_marker_style(border, marks.0) else { continue };
+        let Some((radius, color)) = border_marker_style(border, marks.visible) else { continue };
         let color = mark(color);
         let (a, b) =
             (editor::paper_point_to_render(border.from), editor::paper_point_to_render(border.to));
@@ -3829,12 +3830,13 @@ mod marker_style_tests {
         let ambar = marker(true, false, true);
         let rojo = marker(false, false, false);
         let verde = marker(true, true, true);
-        assert!(vertex_marker_style(&ambar, false, true).is_some(), "asignado: se ve");
-        assert!(vertex_marker_style(&ambar, true, true).is_none(), "sin asignar: oculto");
-        assert!(vertex_marker_style(&rojo, true, true).is_some(), "Kawasaki es geometría");
-        assert!(vertex_marker_style(&verde, true, true).is_some());
+        let all = MarksVisibleRes { visible: true, good: true };
+        assert!(vertex_marker_style(&ambar, false, all).is_some(), "asignado: se ve");
+        assert!(vertex_marker_style(&ambar, true, all).is_none(), "sin asignar: oculto");
+        assert!(vertex_marker_style(&rojo, true, all).is_some(), "Kawasaki es geometría");
+        assert!(vertex_marker_style(&verde, true, all).is_some());
         let curva = VertexMarker { curve: true, ..rojo };
-        assert!(vertex_marker_style(&curva, false, true).is_none(), "una curva no es un error");
+        assert!(vertex_marker_style(&curva, false, all).is_none(), "una curva no es un error");
     }
 
     /// GARANTIZA (3.8): el borde se pinta como «no pliega» y «Ver marcas» apagado lo oculta; una
@@ -3857,8 +3859,22 @@ mod marker_style_tests {
     /// fallan ni los que están bien.
     #[test]
     fn hiding_marks_hides_every_vertex() {
-        assert!(vertex_marker_style(&marker(false, true, true), false, false).is_none());
-        assert!(vertex_marker_style(&marker(true, false, true), false, false).is_none());
-        assert!(vertex_marker_style(&marker(true, true, true), false, false).is_none());
+        let off = MarksVisibleRes { visible: false, good: true };
+        assert!(vertex_marker_style(&marker(false, true, true), false, off).is_none());
+        assert!(vertex_marker_style(&marker(true, false, true), false, off).is_none());
+        assert!(vertex_marker_style(&marker(true, true, true), false, off).is_none());
+    }
+
+    /// GARANTIZA: de entrada solo se marca lo que hay que corregir. Un patrón recién generado del
+    /// árbol está todo bien, y con un círculo verde en cada cruce parecía que estaban elegidos.
+    #[test]
+    fn only_what_fails_is_marked_until_the_good_ones_are_asked_for() {
+        let start = MarksVisibleRes::default();
+        let verde = marker(true, true, true);
+        assert!(vertex_marker_style(&verde, false, start).is_none(), "nada que corregir");
+        assert!(vertex_marker_style(&marker(false, true, true), false, start).is_some(), "rojo");
+        assert!(vertex_marker_style(&marker(true, false, true), false, start).is_some(), "ámbar");
+        let asked = MarksVisibleRes { good: true, ..start };
+        assert!(vertex_marker_style(&verde, false, asked).is_some(), "si se piden, se ven");
     }
 }

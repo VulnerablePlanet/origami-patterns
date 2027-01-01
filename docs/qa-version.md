@@ -57,7 +57,8 @@ cargo run --release -p client
 - [ ] Herramienta círculo: un círculo y un óvalo. Con la pluma de corte, recorta la hoja.
 - [ ] Simetría radial: lo dibujado se repite alrededor del centro.
 - [ ] Menú *Insertar*: estrella radial y giro, en papel redondo.
-- [ ] «Ver marcas en el lienzo» oculta todos los círculos de los vértices.
+- [ ] De entrada solo se marcan los cruces que fallan (rojo y naranja). «Ver también los cruces correctos»
+      enseña los verdes, y «Ver marcas en el lienzo» los oculta todos.
 
 **3D**
 

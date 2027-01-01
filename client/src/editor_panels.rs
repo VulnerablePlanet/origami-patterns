@@ -218,7 +218,7 @@ pub fn editor_panels(
     let canvas = ctx.available_rect();
     let switches = Switches {
         grid: panels.grid_view.show,
-        marks: panels.marks.0,
+        marks: panels.marks.visible,
         repeat: panels.round.repeat,
     };
     let entries = pattern_tools(ctx, tool.0, pen.0, switches);
@@ -284,8 +284,15 @@ pub fn editor_panels(
                 }
                 BarMenu::Round => crate::round_ui::panel(ui, &mut panels.round),
                 BarMenu::Marks => {
-                    ui.checkbox(&mut panels.marks.0, "Ver marcas en el lienzo")
-                        .on_hover_text("Los círculos de los vértices, también los verdes, y los sitios de un aviso");
+                    let marks = &mut *panels.marks;
+                    ui.checkbox(&mut marks.visible, "Ver marcas en el lienzo").on_hover_text(
+                        "Los cruces de pliegues que no se aplanan y los sitios de un aviso",
+                    );
+                    ui.add_enabled(
+                        marks.visible,
+                        egui::Checkbox::new(&mut marks.good, "Ver también los cruces correctos"),
+                    )
+                    .on_hover_text("Un punto verde en cada cruce que se aplana bien");
                     ui.add_space(4.0);
                     color_legend(ui);
                 }

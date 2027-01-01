@@ -87,14 +87,20 @@ pub fn marks(figure: &FinalFigureRes) -> Option<(Tone, &[FailureItem])> {
     }
 }
 
-/// «Ver marcas»: si se pintan los marcadores del lienzo 2D, los de fallo y los verdes. Es de VISTA (no viaja con
-/// el proyecto) y nace VISIBLE; se reinicia con la sesión.
-#[derive(Resource)]
-pub struct MarksVisibleRes(pub bool);
+/// Qué marcadores se pintan en el lienzo 2D. Es de VISTA (no viaja con el proyecto) y se reinicia
+/// con la sesión.
+#[derive(Resource, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MarksVisibleRes {
+    /// «Ver marcas»: los sitios que fallan. Nace visible.
+    pub visible: bool,
+    /// «Ver también los cruces correctos»: los verdes. Nacen ocultos: parecen puntos elegidos,
+    /// tapan los cruces que se quieren editar y no piden hacer nada. Solo cuenta con `visible`.
+    pub good: bool,
+}
 
 impl Default for MarksVisibleRes {
     fn default() -> Self {
-        MarksVisibleRes(true)
+        MarksVisibleRes { visible: true, good: false }
     }
 }
 
@@ -328,7 +334,7 @@ pub fn draw_figure_failure_2d(
     if !mode.0 {
         return;
     }
-    let Some((tone, items)) = visible_marks(&figure, visible.0) else {
+    let Some((tone, items)) = visible_marks(&figure, visible.visible) else {
         return;
     };
     paint_marks(
@@ -773,7 +779,7 @@ mod tests {
     fn marks_hidden_paints_nothing() {
         use crate::final_figure::{failure_of_planar, FigureState};
         use engine::planar::PlanarError;
-        assert!(MarksVisibleRes::default().0, "nace visible");
+        assert!(MarksVisibleRes::default().visible, "nace visible");
         let mut figure = FinalFigureRes::default();
         figure.state = FigureState::Failed {
             hash: 7,

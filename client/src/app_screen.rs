@@ -367,7 +367,7 @@ pub(crate) mod tests {
             w.resource_mut::<FileStatusRes>().0 = Some("Cargado A".into());
             w.resource_mut::<NewProjectConfirmRes>().0 = true;
             w.resource_mut::<EditorGridViewRes>().show = false;
-            w.resource_mut::<crate::final_figure_ui::MarksVisibleRes>().0 = false;
+            *w.resource_mut::<MarksVisibleRes>() = MarksVisibleRes { visible: false, good: true };
         }
 
         // Volver NO limpia: quien guarda (L13) aun necesita el documento de A.
@@ -387,7 +387,8 @@ pub(crate) mod tests {
         assert_eq!(w.resource::<FileStatusRes>().0, None, "aviso de A");
         assert!(!w.resource::<NewProjectConfirmRes>().0);
         assert!(w.resource::<EditorGridViewRes>().show, "vuelve al valor de arranque");
-        assert!(w.resource::<crate::final_figure_ui::MarksVisibleRes>().0, "las marcas vuelven");
+        let marks = *w.resource::<MarksVisibleRes>();
+        assert_eq!(marks, MarksVisibleRes::default(), "las marcas vuelven a como nacen");
         assert!(!w.resource::<EditorClipboardRes>().0.is_empty(), "el portapapeles se CONSERVA");
         assert_eq!(w.resource::<AppScreenRes>().screen(), AppScreen::Editor(Some(b)));
     }
