@@ -163,6 +163,33 @@ pub fn editor_panels(
             ui.separator();
         }
 
+        if tool.0 == EditorTool::Curve {
+            icons::section(ui, icons::CURVE, "Curva", true, |ui| {
+                mutated |= crate::curve_ui::panel(
+                    ui,
+                    &mut panels.curve,
+                    &mut document.0,
+                    &mut panels.view.0,
+                    &mut pen.0,
+                    &panels.round,
+                );
+            });
+            ui.separator();
+        }
+
+        if tool.0 == EditorTool::Shape {
+            icons::section(ui, icons::SHAPES, "Formas", true, |ui| {
+                mutated |= crate::shape_ui::panel(
+                    ui,
+                    &mut panels.shape,
+                    &mut document.0,
+                    &mut panels.view.0,
+                    &mut pen.0,
+                );
+            });
+            ui.separator();
+        }
+
         // Lo elegido: medidas y operaciones. Las restricciones paramétricas (6.7) se construyen
         // desde la selección, con la herramienta Seleccionar.
         icons::section(ui, icons::SELECT, "Selección", true, |ui| {
@@ -174,7 +201,22 @@ pub fn editor_panels(
                 }
                 [id] => mutated |= inspector_single(ui, &mut document.0, id),
                 _ => {
-                    ui.label(format!("{} elementos", selected.len()));
+                    // Una curva son muchos tramos, pero para quien la elige es una cosa.
+                    let whole = document.0.curve_of(selected[0]);
+                    let whole = whole.filter(|c| c.pieces().len() == selected.len());
+                    if let Some(c) = whole {
+                        let (name, icon, edit, action) = if c.is_shape() {
+                            ("Una forma", icons::SHAPES, "Retocarla", UiAction::ToolShape)
+                        } else {
+                            ("Una curva", icons::CURVE, "Retocar sus puntos", UiAction::ToolCurve)
+                        };
+                        ui.label(name);
+                        if ui.button(icons::with_text(icon, edit)).clicked() {
+                            writer.write(UiActionMsg(action));
+                        }
+                    } else {
+                        ui.label(format!("{} elementos", selected.len()));
+                    }
                 }
             }
             mutated |= bulk_actions(
@@ -232,7 +274,13 @@ pub fn editor_panels(
         // hacía nada visible.
         Some(BarAction::Pen(which)) if session.allows_edits() => {
             pen.0 = which;
-            if tool.0 != EditorTool::Circle {
+            if tool.0 == EditorTool::Curve && which != SegmentAssignment::Cut {
+                mutated |= panels.curve.set_pen(&mut document.0, which);
+            } else if tool.0 == EditorTool::Shape {
+                if which != SegmentAssignment::Cut {
+                    mutated |= panels.shape.set_pen(&mut document.0, which);
+                }
+            } else {
                 writer.write(UiActionMsg(UiAction::ToolDraw));
             }
         }
@@ -431,7 +479,7 @@ impl BarMenu {
             BarMenu::Folds => (icons::FOLDS, "Montes y valles"),
             BarMenu::Paper => (icons::SHEET, "Papel y vista"),
             BarMenu::Grid => (icons::GRID, "Rejilla"),
-            BarMenu::Round => (icons::RADIAL, "Simetría radial, círculos y óvalos"),
+            BarMenu::Round => (icons::RADIAL, "Simetría radial"),
             BarMenu::Marks => (icons::MARKS, "Colores y marcas"),
         }
     }
@@ -499,7 +547,7 @@ fn pattern_tools(
         let (icon, name) = which.label();
         tool_palette::menu(icon, name, hint, look, BarAction::Menu(which))
     };
-    let draws = matches!(tool, EditorTool::Draw | EditorTool::Circle);
+    let draws = matches!(tool, EditorTool::Draw | EditorTool::Curve | EditorTool::Shape);
     let pen_entry = |icon, name, key, which, tint| Entry::Button {
         icon,
         name,
@@ -541,12 +589,20 @@ fn pattern_tools(
             UiAction::ToolAxiom,
         ),
         tool_entry(
-            icons::CIRCLE,
-            "Círculo",
+            icons::CURVE,
+            "Curva",
             "O",
-            "Círculo u óvalo: arrastra desde el centro. Con la pluma de corte, recorta la hoja",
-            EditorTool::Circle,
-            UiAction::ToolCircle,
+            "Pliegues curvos por puntos, y el borde curvo del papel. Se retocan cuando quieras",
+            EditorTool::Curve,
+            UiAction::ToolCurve,
+        ),
+        tool_entry(
+            icons::SHAPES,
+            "Formas",
+            "U",
+            "Cuadrado, círculo o polígono, arrastrando desde el centro. Se retocan cuando quieras",
+            EditorTool::Shape,
+            UiAction::ToolShape,
         ),
         tool_entry(
             icons::HAND,
@@ -570,7 +626,7 @@ fn pattern_tools(
         ),
         options(
             BarMenu::Round,
-            "Repite lo que dibujas alrededor del centro, y cómo son los círculos y óvalos",
+            "Repite alrededor del centro lo que dibujas",
             Look::of_switch(switches.repeat),
         ),
         options(
@@ -1608,9 +1664,9 @@ mod pattern_tools_tests {
         let on = Switches { grid: true, marks: true, repeat: true };
         let select = pattern_tools(&ctx, EditorTool::Select, mountain, on);
         assert_eq!(look(&select, BarAction::Menu(BarMenu::Round)), Look::On);
-        // El círculo también dibuja con la pluma.
-        let circle = pattern_tools(&ctx, EditorTool::Circle, mountain, on);
-        assert_eq!(look(&circle, BarAction::Pen(mountain)), Look::InUse);
+        // La curva también dibuja con la pluma.
+        let curve = pattern_tools(&ctx, EditorTool::Curve, mountain, on);
+        assert_eq!(look(&curve, BarAction::Pen(mountain)), Look::InUse);
         assert_eq!(look(&select, BarAction::Pen(mountain)), Look::Waiting);
         assert_eq!(look(&select, BarAction::Menu(BarMenu::Marks)), Look::On);
     }

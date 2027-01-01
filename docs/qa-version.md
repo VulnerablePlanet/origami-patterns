@@ -54,7 +54,17 @@ cargo run --release -p client
 
 - [ ] *Papel y vista* → **Rectangular**: el ancho y el alto se cambian por separado.
 - [ ] **Redondo** recorta la hoja, trae rejilla radial, y `Ctrl+Z` lo deshace.
-- [ ] Herramienta círculo: un círculo y un óvalo. Con la pluma de corte, recorta la hoja.
+- [ ] Curva (`O`) → «Curva que se repite» en una hoja en blanco: sale el borde curvo, dos curvas
+      dentro y tres radios. Arrastrar un punto mueve todas sus copias.
+- [ ] En esa curva: cambiar «Se repite», «Hacia dentro», «En espejo», los radios y «Es el borde del
+      papel». `Ctrl+Z` deshace cada cambio.
+- [ ] Curva punto a punto de borde a borde: doble clic o `Intro` la termina. Un clic en ella añade un
+      punto y el doble clic en un punto lo quita.
+- [ ] Formas (`U`): cuadrado en diagonal (derecho) y en recto (rombo), círculo y polígono, pegados a la
+      rejilla. Una esquina los estira, el centro los mueve y «Lado» o «Radio» les pone la medida.
+- [ ] Cuadrado con «Hacia dentro» 3 y «Pliegues a las esquinas»: ningún cruce en rojo salvo el centro.
+- [ ] Formas con la pluma de corte recorta la hoja; con la simetría radial salen todas las copias.
+- [ ] Con Seleccionar, un clic elige la curva entera; se mueve, gira, copia y borra de una pieza.
 - [ ] Simetría radial: lo dibujado se repite alrededor del centro.
 - [ ] Menú *Insertar*: estrella radial y giro, en papel redondo.
 - [ ] De entrada solo se marcan los cruces que fallan (rojo y naranja). «Ver también los cruces correctos»

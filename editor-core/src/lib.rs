@@ -37,6 +37,7 @@ pub mod assign_plan;
 pub mod axiom_tool;
 pub mod axioms;
 pub mod constraints;
+pub mod curve;
 pub mod document;
 pub mod flaps;
 pub mod generators;

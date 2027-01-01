@@ -32,6 +32,7 @@
 //!    parte del estado clonado, así que undo/redo mantiene la estabilidad.
 
 use crate::constraints::Constraint;
+use crate::curve::Curve;
 use crate::flaps::{Flap, FlapMap};
 use crate::round::PolarGrid;
 use crate::tree_sketch::TreeSketch;
@@ -292,15 +293,17 @@ pub enum EndpointRef {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Clipboard {
     items: Vec<(ElementKind, StrokeInfo)>,
+    /// Las curvas copiadas enteras: se pegan como curvas, no como tramos.
+    curves: Vec<Curve>,
 }
 
 impl Clipboard {
     pub fn is_empty(&self) -> bool {
-        self.items.is_empty()
+        self.items.is_empty() && self.curves.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.items.len()
+        self.items.len() + self.curves.len()
     }
 }
 
@@ -393,7 +396,7 @@ pub struct EditorDocument {
     grid_divisions: u32,
     layers: Vec<Layer>,
     active_layer: LayerId,
-    elements: Vec<Element>,
+    pub(crate) elements: Vec<Element>,
     guides: Vec<Guide>,
     /// Restricciones paramétricas (6.7). `serde(default)`: los proyectos v1
     /// anteriores a esta fase (sin el campo) siguen cargando con lista vacía.
@@ -432,6 +435,9 @@ pub struct EditorDocument {
     /// [`EditorDocument::flaps`], que lo ignora cuando los pliegues ya no son aquellos.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     flaps: Option<FlapMap>,
+    /// Las curvas, y qué elementos son sus tramos. Se leen con [`EditorDocument::curves`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) curves: Vec<Curve>,
     next_id: u64,
 }
 
@@ -572,9 +578,14 @@ impl EditorDocument {
         //
         // Los trazos que CRUZAN el corte no se pierden: se recortan al trozo que
         // se queda, que es lo que hacen unas tijeras de verdad.
-        self.crop_to(&keep);
-        self.set_paper(Paper::Polygon { outline: keep })
-            .map_err(|_| crate::paper_cut::CutError::DegenerateResult)
+        self.keeping_curves(
+            |p| p,
+            |doc| {
+                doc.crop_to(&keep);
+                doc.replace_paper(Paper::Polygon { outline: keep })
+                    .map_err(|_| crate::paper_cut::CutError::DegenerateResult)
+            },
+        )
     }
 
     /// Quita lo dibujado fuera de un contorno CONVEXO y recorta lo que lo cruza. No cambia el papel.
@@ -591,6 +602,24 @@ impl EditorDocument {
                 }
             }
         });
+        self.prune_constraints();
+    }
+
+    /// [`Self::crop_to`] para un contorno cualquiera: de un trazo que sale y vuelve a entrar quedan
+    /// sus varios trozos.
+    pub(crate) fn crop_strokes(&mut self, keep: &[(f64, f64)]) {
+        for mut e in std::mem::take(&mut self.elements) {
+            let (a, b) = e.kind.endpoints();
+            for (i, (p, q)) in crate::round::inside_paper(keep, a, b).into_iter().enumerate() {
+                if i > 0 {
+                    e.id = self.fresh_id();
+                }
+                let (ElementKind::Crease { p1, p2, .. } | ElementKind::Reference { p1, p2 }) =
+                    &mut e.kind;
+                (*p1, *p2) = (p, q);
+                self.elements.push(e);
+            }
+        }
         self.prune_constraints();
     }
 
@@ -622,6 +651,11 @@ impl EditorDocument {
     }
 
     pub fn set_paper(&mut self, paper: Paper) -> Result<(), String> {
+        self.keeping_curves(|p| p, |doc| doc.replace_paper(paper))
+    }
+
+    /// [`Self::set_paper`] sin rehacer las curvas: lo hace quien llama.
+    pub(crate) fn replace_paper(&mut self, paper: Paper) -> Result<(), String> {
         let (w, h) = paper.extent();
         if !w.is_finite() || !h.is_finite() || w <= 0.0 || h <= 0.0 {
             return Err(format!("papel con extensión inválida: {w}×{h}"));
@@ -669,6 +703,7 @@ impl EditorDocument {
             polar: None,
             tree: TreeSketch::new(),
             flaps: None,
+            curves: Vec::new(),
             next_id: 1,
         })
     }
@@ -739,6 +774,16 @@ impl EditorDocument {
             FlipAxis::Horizontal => (w - p.0, p.1),
             FlipAxis::Vertical => (p.0, h - p.1),
         };
+        self.keeping_curves(espejo, |doc| doc.flip_strokes(axis, w, h, espejo));
+    }
+
+    fn flip_strokes(
+        &mut self,
+        axis: FlipAxis,
+        w: f64,
+        h: f64,
+        espejo: impl Fn((f64, f64)) -> (f64, f64) + Copy,
+    ) {
         for e in self.elements.iter_mut() {
             match &mut e.kind {
                 ElementKind::Crease { p1, p2, .. } | ElementKind::Reference { p1, p2 } => {
@@ -995,6 +1040,9 @@ impl EditorDocument {
         if self.polar.is_some_and(|p| !p.is_valid()) {
             return Err("rejilla radial inválida".to_string());
         }
+        for c in &self.curves {
+            c.check().map_err(|e| format!("curva {}: {e}", c.id))?;
+        }
         if self.layers.is_empty() {
             return Err("documento sin capas".to_string());
         }
@@ -1031,6 +1079,11 @@ impl EditorDocument {
                     "el elemento {} lleva «sin plegar» dentro de su tipo: ese estado va aparte",
                     e.id
                 ));
+            }
+        }
+        for c in &self.curves {
+            if c.id >= self.next_id || !seen.insert(c.id) {
+                return Err(format!("ID de curva inválido o duplicado: {}", c.id));
             }
         }
         for g in &self.guides {
@@ -1109,7 +1162,7 @@ impl EditorDocument {
         Ok(Some(id))
     }
 
-    fn fresh_id(&mut self) -> u64 {
+    pub(crate) fn fresh_id(&mut self) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
         id
@@ -1337,12 +1390,15 @@ impl EditorDocument {
         ids: &[ElementId],
         f: impl Fn((f64, f64)) -> (f64, f64),
     ) -> usize {
-        let editable: Vec<ElementId> = ids
+        let mut editable: Vec<ElementId> = ids
             .iter()
             .copied()
             .filter(|id| self.element(*id).is_some_and(|e| self.element_editable(e)))
             .collect();
-        let mut moved = 0usize;
+        // Un tramo no se mueve solo: va la curva entera.
+        let curved = self.transform_curves(&editable, &f);
+        let mut moved = editable.iter().filter(|id| curved.contains(id)).count();
+        editable.retain(|id| !curved.contains(id));
         let (w, h) = self.paper.extent();
         let clamp = |p: (f64, f64)| -> Option<(f64, f64)> {
             if !p.0.is_finite() || !p.1.is_finite() {
@@ -1537,12 +1593,18 @@ impl EditorDocument {
         ids: &[ElementId],
         assignment: SegmentAssignment,
     ) -> usize {
-        let editable: Vec<ElementId> = ids
+        let mut editable: Vec<ElementId> = ids
             .iter()
             .copied()
             .filter(|id| self.element(*id).is_some_and(|e| self.element_editable(e)))
             .collect();
         let mut changed = 0usize;
+        if matches!(assignment, SegmentAssignment::Mountain | SegmentAssignment::Valley) {
+            let before = self.elements.clone();
+            let curved = self.paint_curves(&editable, assignment);
+            editable.retain(|id| !curved.contains(id));
+            changed += before.iter().filter(|e| self.element(e.id) != Some(e)).count();
+        }
         for el in self.elements.iter_mut().filter(|e| editable.contains(&e.id)) {
             if let ElementKind::Crease { assignment: a, .. } = &mut el.kind {
                 if *a != assignment {
@@ -1587,6 +1649,7 @@ impl EditorDocument {
                 invertidos += 1;
             }
         }
+        self.invert_curves();
         Ok(invertidos)
     }
 
@@ -1613,13 +1676,15 @@ impl EditorDocument {
     /// Copia las geometrías de los elementos de `ids` (existentes y VISIBLES:
     /// se copia lo que se ve; el bloqueo no impide copiar, solo editar).
     pub fn copy_elements(&self, ids: &[ElementId]) -> Clipboard {
+        let curves = self.copied_curves(ids);
         let items = ids
             .iter()
+            .filter(|id| !curves.iter().any(|c| c.pieces().contains(id)))
             .filter_map(|&id| self.element(id))
             .filter(|e| self.element_visible(e))
             .map(|e| (e.kind, e.info))
             .collect();
-        Clipboard { items }
+        Clipboard { items, curves }
     }
 
     /// Pega el portapapeles desplazado por `offset` en la CAPA ACTIVA.
@@ -1645,6 +1710,9 @@ impl EditorDocument {
                 }
                 new_ids.push(id);
             }
+        }
+        for curve in &clipboard.curves {
+            new_ids.extend(self.paste_curve(curve, offset));
         }
         Ok(new_ids)
     }

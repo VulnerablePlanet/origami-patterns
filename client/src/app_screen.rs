@@ -143,6 +143,8 @@ macro_rules! for_each_session_resource {
             EditorToolRes,
             EditorAxiomToolRes,
             crate::round_ui::RoundToolsRes,
+            crate::curve_ui::CurveToolRes,
+            crate::shape_ui::ShapeToolRes,
             EditorTreeRes,
             TreeDesignRes,
             EditorStageRes,

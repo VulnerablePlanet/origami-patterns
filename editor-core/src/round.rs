@@ -1,4 +1,4 @@
-//! Papel REDONDO, círculos y óvalos, rejilla radial y simetría alrededor del centro.
+//! Papel REDONDO, rejilla radial y simetría alrededor del centro.
 //!
 //! El motor solo conoce polígonos, así que un papel redondo es un polígono regular de
 //! [`CIRCLE_SIDES`] lados: se ve redondo y todo lo demás (validar, plegar, exportar) funciona sin
@@ -151,26 +151,6 @@ pub fn ring(center: Point, through: Point, sides: usize) -> Vec<Stroke> {
     (0..sides).map(|k| (vertice(k), vertice(k + 1))).collect()
 }
 
-/// Un óvalo (elipse) de `sides` lados centrado en `center` y metido en la caja que tiene una
-/// esquina en `corner`, lado a lado.
-pub fn oval(center: Point, corner: Point, sides: usize) -> Vec<Stroke> {
-    let points = oval_outline(center, corner, sides);
-    (0..points.len()).map(|k| (points[k], points[(k + 1) % points.len()])).collect()
-}
-
-/// Los vértices de [`oval`], en sentido antihorario desde arriba. Vacío si la caja es plana.
-fn oval_outline(center: Point, corner: Point, sides: usize) -> Vec<Point> {
-    let half = ((corner.0 - center.0).abs(), (corner.1 - center.1).abs());
-    let flat = !(half.0.is_finite() && half.1.is_finite()) || half.0 <= 0.0 || half.1 <= 0.0;
-    if sides < 3 || flat {
-        return Vec::new();
-    }
-    (0..sides)
-        .map(|k| at_angle((0.0, 0.0), 1.0, TAU * k as f64 / sides as f64))
-        .map(|u| (center.0 + half.0 * u.0, center.1 + half.1 * u.1))
-        .collect()
-}
-
 /// Repetir alrededor de un centro: `copies` giros y, con `mirror`, además su espejo respecto al
 /// eje vertical que pasa por él.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -298,8 +278,11 @@ impl EditorDocument {
         }
     }
 
-    /// El centro del papel: el del círculo o el de la caja que ocupa.
+    /// El centro del papel: el de la curva que lo bordea, el del círculo o el de la caja que ocupa.
     pub fn paper_center(&self) -> Point {
+        if let Some(center) = self.edge_center() {
+            return center;
+        }
         self.round_paper().map_or_else(
             || {
                 let (lo, hi) = bounds(&self.paper_outline());
@@ -333,7 +316,7 @@ impl EditorDocument {
     }
 
     /// Recorta el papel en ese círculo, que tiene que caber en él.
-    pub fn cut_to_circle(&mut self, circle: Circle) -> Result<(), String> {
+    fn cut_to_circle(&mut self, circle: Circle) -> Result<(), String> {
         let Circle { center, radius } = circle;
         let size = self.paper_size();
         if !radius.is_finite() || radius <= SAME_POINT * size {
@@ -347,41 +330,18 @@ impl EditorDocument {
             .into_iter()
             .map(|p| (p.0 + origin.0, p.1 + origin.1))
             .collect();
-        self.crop_to(&redondo);
-        self.map_geometry(1.0, origin);
-        self.set_paper(Paper::Polygon { outline: circle_outline(2.0 * radius) })?;
+        self.keeping_curves(
+            |p| (p.0 - origin.0, p.1 - origin.1),
+            |doc| {
+                doc.crop_to(&redondo);
+                doc.map_geometry(1.0, origin);
+                doc.replace_paper(Paper::Polygon { outline: circle_outline(2.0 * radius) })
+            },
+        )?;
         if self.polar_grid().is_none() {
             self.set_polar_grid(Some(PolarGrid::default()));
         }
         Ok(())
-    }
-
-    /// Recorta el papel en el óvalo centrado en `center` y metido en la caja que tiene una
-    /// esquina en `corner`. Tiene que caber en la hoja.
-    pub fn cut_to_oval(&mut self, center: Point, corner: Point) -> Result<(), String> {
-        let half = ((corner.0 - center.0).abs(), (corner.1 - center.1).abs());
-        let size = self.paper_size();
-        let tolerance = SAME_POINT * size;
-        if (half.0 - half.1).abs() <= tolerance {
-            return self.cut_to_circle(Circle { center, radius: half.0 });
-        }
-        let least = half.0.min(half.1);
-        if least.is_nan() || least <= tolerance {
-            return Err("el óvalo es demasiado estrecho".to_string());
-        }
-        let outline = self.paper_outline();
-        let cut = oval_outline(center, corner, CIRCLE_SIDES);
-        let inside = |p: Point| point_in_polygon(&outline, p) || on_outline(&outline, p, tolerance);
-        if !cut.iter().all(|&p| inside(p)) {
-            return Err("el óvalo se sale del papel".to_string());
-        }
-        let origin = (center.0 - half.0, center.1 - half.1);
-        self.crop_to(&cut);
-        self.map_geometry(1.0, origin);
-        let outline =
-            cut.iter().map(|p| ((p.0 - origin.0).max(0.0), (p.1 - origin.1).max(0.0))).collect();
-        self.set_polar_grid(None);
-        self.set_paper(Paper::Polygon { outline })
     }
 
     /// Distancia de un punto del papel a su borde (0 si está fuera).
@@ -425,14 +385,18 @@ impl EditorDocument {
         let k = diameter / (2.0 * circle.radius);
         let outline = self.paper_outline().iter().map(|p| (p.0 * k, p.1 * k)).collect();
         // Primero el papel si crece y después si encoge: `set_paper` recorta lo que no cabe.
-        if k >= 1.0 {
-            self.set_paper(Paper::Polygon { outline })?;
-            self.map_geometry(k, (0.0, 0.0));
-        } else {
-            self.map_geometry(k, (0.0, 0.0));
-            self.set_paper(Paper::Polygon { outline })?;
-        }
-        Ok(())
+        self.keeping_curves(
+            |p| (p.0 * k, p.1 * k),
+            |doc| {
+                if k >= 1.0 {
+                    doc.replace_paper(Paper::Polygon { outline })?;
+                    doc.map_geometry(k, (0.0, 0.0));
+                    return Ok(());
+                }
+                doc.map_geometry(k, (0.0, 0.0));
+                doc.replace_paper(Paper::Polygon { outline })
+            },
+        )
     }
 
     /// Añade varios pliegues de una vez. Devuelve los que entraron.
@@ -852,50 +816,6 @@ mod tests {
         d.cut_to_circle(Circle { center: (0.6, 0.6), radius: 0.5 }).unwrap();
         assert!((d.round_paper().unwrap().radius - 0.5).abs() < 1e-9);
         assert_eq!(d.to_crease_pattern().unwrap().faces.len(), 2);
-    }
-
-    /// Un óvalo solo, en una hoja rectangular: no toca el borde y aun así es un patrón.
-    #[test]
-    fn un_ovalo_suelto_en_un_rectangulo_es_un_patron() {
-        let mut d = EditorDocument::with_rect_paper(3.0, 2.0, 8).unwrap();
-        for k in 1..=3 {
-            let k = f64::from(k) / 3.0;
-            let anillo = oval((1.5, 1.0), (1.5 + 1.2 * k, 1.0 + 0.7 * k), 24);
-            assert_eq!(anillo.len(), 24);
-            d.add_creases(&anillo, Mountain).unwrap();
-        }
-        let cp = d.to_crease_pattern().expect("se une solo");
-        assert_eq!(cp.faces.len(), 1 + 2 * 3);
-        assert_eq!(cp.creases.iter().filter(|c| c.assignment.is_fold()).count(), 3 * 24);
-        assert_eq!(d.len(), 3 * 24, "los tramos auxiliares no son del dibujo");
-    }
-
-    #[test]
-    fn el_ovalo_llena_su_caja() {
-        let anillo = oval((1.0, 1.0), (1.8, 0.5), 32);
-        let puntos: Vec<Point> = anillo.iter().map(|s| s.0).collect();
-        let (lo, hi) = bounds(&puntos);
-        assert!(cerca(lo, (0.2, 0.5)) && cerca(hi, (1.8, 1.5)), "{lo:?} {hi:?}");
-        assert!(anillo.windows(2).all(|w| w[0].1 == w[1].0), "sin saltos");
-        // Aplastado no es un óvalo.
-        assert!(oval((1.0, 1.0), (1.8, 1.0), 32).is_empty());
-    }
-
-    #[test]
-    fn cortar_un_ovalo_deja_una_hoja_ovalada() {
-        let mut d = EditorDocument::with_rect_paper(3.0, 2.0, 8).unwrap();
-        d.add_crease((0.0, 1.0), (3.0, 1.0), Mountain).unwrap();
-        let antes = d.clone();
-        assert!(d.cut_to_oval((1.5, 1.0), (3.5, 1.5)).is_err());
-        assert_eq!(d, antes, "si no cabe no se toca nada");
-        d.cut_to_oval((1.5, 1.0), (2.75, 1.75)).unwrap();
-        let (w, h) = d.paper_extent();
-        assert!((w - 2.5).abs() < 1e-9 && (h - 1.5).abs() < 1e-9, "{w} x {h}");
-        assert_eq!(d.to_crease_pattern().unwrap().faces.len(), 2, "el pliegue llega a los bordes");
-        // En una caja cuadrada es un círculo, con su rejilla.
-        let mut d = EditorDocument::default();
-        d.cut_to_oval((1.0, 1.0), (1.5, 1.5)).unwrap();
-        assert!(d.round_paper().is_some() && d.polar_grid().is_some());
     }
 
     #[test]

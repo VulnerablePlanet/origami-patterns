@@ -64,7 +64,8 @@ pub const IMPORT: &str = ph::DOWNLOAD_SIMPLE;
 pub const LAYERS: &str = ph::STACK;
 pub const SHEET: &str = ph::SQUARE;
 pub const RADIAL: &str = ph::ASTERISK;
-pub const CIRCLE: &str = ph::CIRCLE;
+pub const CURVE: &str = ph::BEZIER_CURVE;
+pub const SHAPES: &str = ph::SHAPES;
 pub const CONSTRAINTS: &str = ph::LINK_SIMPLE;
 pub const LEGEND: &str = ph::LIST_BULLETS;
 pub const CHECK: &str = ph::CHECK_CIRCLE;
@@ -145,7 +146,8 @@ const ALL: &[&str] = &[
     LAYERS,
     SHEET,
     RADIAL,
-    CIRCLE,
+    CURVE,
+    SHAPES,
     CONSTRAINTS,
     LEGEND,
     CHECK,
@@ -182,7 +184,8 @@ pub fn of(action: UiAction) -> &'static str {
         UiAction::ToolDraw => DRAW,
         UiAction::ToolAxiom => AXIOM,
         UiAction::ToolHand => HAND,
-        UiAction::ToolCircle => CIRCLE,
+        UiAction::ToolCurve => CURVE,
+        UiAction::ToolShape => SHAPES,
         UiAction::DesignFromTree | UiAction::Generate => GENERATE,
         UiAction::FoldPhysics => PHYSICS,
         UiAction::CancelBuild => CANCEL,

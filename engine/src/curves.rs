@@ -67,8 +67,27 @@ pub fn curve_points(cp: &CreasePattern) -> Vec<bool> {
                 && near[v].iter().filter(|&&(k, _)| curve[k]).count() >= 2
         })
         .collect();
+    let mut on_crossing = vec![false; near.len()];
     for v in crossed {
         curve[v] = true;
+        on_crossing[v] = true;
+    }
+    // Donde se juntan pliegues que van todos a cruces con curvas (el centro de un dibujo que las
+    // repite) el papel tampoco queda plano. Un pliegue puede venir partido en trozos.
+    let reaches_crossing = |from: usize, first: usize| {
+        let (mut last, mut v) = (from, first);
+        for _ in 0..near.len() {
+            if on_crossing[v] || !passes(v) {
+                break;
+            }
+            let [(a, _), (b, _)] = near[v][..] else { break };
+            (last, v) = (v, if a == last { b } else { a });
+        }
+        on_crossing[v]
+    };
+    for v in 0..near.len() {
+        let inside = !cp.vertices[v].is_boundary && near[v].len() >= 3;
+        curve[v] |= inside && near[v].iter().all(|&(k, _)| reaches_crossing(v, k));
     }
     curve
 }
@@ -99,6 +118,32 @@ mod tests {
         assert!(marked(&[Segment::mountain(bottom, cross), Segment::valley(cross, top)]));
         assert!(!marked(&[Segment::mountain(bottom, cross), Segment::mountain(cross, top)]));
         assert!(!marked(&[Segment::mountain(bottom, cross)]));
+    }
+
+    /// El centro de los radios que cruzan una curva cerrada no se marca; sin la curva, sí.
+    #[test]
+    fn the_hub_of_a_curved_pattern_is_not_an_error() {
+        let at = |r: f64, k: usize| {
+            let a = std::f64::consts::TAU * (k % 24) as f64 / 24.0;
+            (4.0 + r * a.sin(), 4.0 + r * a.cos())
+        };
+        let ring: Vec<(f64, f64)> = (0..=24).map(|k| at(2.0, k)).collect();
+        let hub = |ring: &[Segment], pieces: usize| {
+            let mut all = ring.to_vec();
+            for k in [0, 6, 12, 18] {
+                let on = |i: usize| at(2.0 * i as f64 / pieces as f64, k);
+                all.extend((0..pieces).map(|i| Segment::mountain(on(i), on(i + 1))));
+                all.push(Segment::valley(at(2.0, k), at(4.0, k)));
+            }
+            let cp = planarize_with_border(&SHEET, &all).unwrap();
+            let near =
+                |v: usize| (cp.vertices[v].position - nalgebra::Point2::new(4.0, 4.0)).norm();
+            let v = (0..cp.vertices.len()).find(|&v| near(v) < 1e-9).expect("el centro");
+            curve_points(&cp)[v]
+        };
+        assert!(!hub(&[], 1));
+        assert!(hub(&along(&ring), 1));
+        assert!(hub(&along(&ring), 4), "con los radios partidos en trozos");
     }
 
     fn along(points: &[(f64, f64)]) -> Vec<Segment> {

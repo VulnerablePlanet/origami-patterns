@@ -364,6 +364,7 @@ fn pattern_and_fold_screens() {
         (BarMenu::Folds, "barra-montes"),
         (BarMenu::Paper, "barra-papel"),
         (BarMenu::Grid, "barra-rejilla"),
+        (BarMenu::Round, "barra-simetria"),
         (BarMenu::Marks, "barra-marcas"),
     ] {
         app.world_mut().resource_mut::<EditorMenusRes>().open = Some(menu);
@@ -397,6 +398,47 @@ fn pattern_and_fold_screens() {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     shoot(&mut app, "plegado-error");
+}
+
+/// La herramienta Curva: sin nada elegido, con una curva que se repite y con una suelta.
+#[test]
+#[ignore = "saca capturas para mirarlas, no comprueba nada"]
+fn curve_screens() {
+    use editor_core::curve::{Curve, CurveShape};
+    let mut app = app();
+    act(&mut app, UiAction::StagePattern);
+    act(&mut app, UiAction::ToolCurve);
+    shoot(&mut app, "curva");
+    let flower = Curve::rosette((1.0, 1.0), 0.8, 3, SegmentAssignment::Valley);
+    let points = vec![(0.0, 0.6), (1.0, 1.0), (2.0, 0.6)];
+    let loose = Curve::new(points, CurveShape::Open, SegmentAssignment::Mountain);
+    for (curve, name) in [(flower, "curva-repetida"), (loose, "curva-suelta")] {
+        let mut doc = app.world_mut().resource_mut::<client::editor_ui::EditorDocumentRes>();
+        let id = doc.0.put_curve(curve).unwrap();
+        app.world_mut().resource_mut::<client::curve_ui::CurveToolRes>().select(Some(id));
+        shoot(&mut app, name);
+    }
+}
+
+/// La herramienta Formas: antes de dibujar y con un cuadrado y un círculo elegidos.
+#[test]
+#[ignore = "saca capturas para mirarlas, no comprueba nada"]
+fn shape_screens() {
+    use editor_core::curve::Curve;
+    let mut app = app();
+    act(&mut app, UiAction::StagePattern);
+    act(&mut app, UiAction::ToolShape);
+    shoot(&mut app, "formas");
+    let square = Curve::polygon((1.0, 1.0), (1.5, 1.5), 4, SegmentAssignment::Mountain);
+    let circle = Curve::circle((1.0, 1.0), (1.5, 1.0), 8, SegmentAssignment::Valley);
+    for (shape, name) in [(square, "formas-cuadrado"), (circle, "formas-circulo")] {
+        let mut doc = app.world_mut().resource_mut::<client::editor_ui::EditorDocumentRes>();
+        let id = doc.0.put_curve(shape).unwrap();
+        let doc = doc.0.clone();
+        let mut tool = app.world_mut().resource_mut::<client::shape_ui::ShapeToolRes>();
+        tool.select(&doc, Some(id));
+        shoot(&mut app, name);
+    }
 }
 
 #[test]

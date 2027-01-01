@@ -128,17 +128,24 @@ dibujo con snapping, el editor ofrece:
 - **Papel configurable** (Fase 7): en *Papel y vista*, forma **cuadrada**,
   **rectangular** (ancho y alto por separado) o **redonda**; redimensionar recorta
   la geometría al nuevo borde sin borrarla.
-- **Papel redondo**: en *Papel y vista*, o recortando la hoja con el círculo y la
-  pluma de corte. Trae su **rejilla radial** (sectores y anillos), **simetría
-  alrededor del centro** (lo que se dibuja, borra o cambia con `C` se repite en
-  todas las copias, también en espejo) y la herramienta **Círculo** (`O`). Por
-  dentro es un polígono de 96 lados: valida, pliega y se exporta como cualquiera.
-- **Pliegues curvos** en cualquier papel: círculos y **óvalos**, sueltos o
-  **concéntricos** con monte y valle alternos (panel *Simetría radial, círculos y
-  óvalos*). Con la pluma de corte, el óvalo recorta la hoja. Una curva no pliega
-  plana, así que no se marca como error: se simula en 3D con física, de forma
-  aproximada. Un óvalo cerrado en una hoja entera apenas se levanta. Un anillo de
-  tramos rectos con un vértice en cada radio, en cambio, sí pliega plano.
+- **Papel redondo**: en *Papel y vista*. Trae su **rejilla radial** (sectores y
+  anillos) y **simetría alrededor del centro** (lo que se dibuja, borra o cambia
+  con `C` se repite en todas las copias, también en espejo). Por dentro es un
+  polígono de 96 lados: valida, pliega y se exporta como cualquiera.
+- **Pliegues curvos** en cualquier papel, con la herramienta **Curva** (`O`): un
+  clic por punto, y después se retocan arrastrando sus puntos cuando se quiera.
+  Una curva puede repetirse alrededor del centro y en espejo (al mover un punto se
+  mueven todas sus copias), repetirse a escala hacia dentro con monte y valle
+  alternos, llevar radios que cambian en cada cruce y ser el **borde del papel**.
+  Una curva no pliega plana, así que no se marca como error: el 3D cierra sus pliegues
+  curvando el papel, sin estirarlo ni atravesarlo, hasta donde da, y dice a qué ángulo
+  llega y por qué se para. Un anillo de tramos rectos con un vértice en cada
+  radio, en cambio, sí pliega plano.
+- **Formas** (`U`): **cuadrado**, **círculo** o **polígono** arrastrando desde el
+  centro, con imán a la rejilla. Después se estiran por una esquina, se mueven por el
+  centro y se les pone medida, copias hacia dentro con monte y valle alternos, y
+  pliegues del centro a las esquinas (o radios). Con la pluma de corte recortan la
+  hoja, y con la simetría radial salen todas las copias de una vez.
 - **Rejilla de construcción por familias** (Fase 7): H/V y **diagonales 45°**;
   cada cruce es un vértice virtual snapeable (nodos y centros de celda), con
   DivNum ×2/÷2. **Ctrl** snapea a cualquier punto de la línea más cercana (como

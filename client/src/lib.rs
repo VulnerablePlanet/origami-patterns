@@ -41,6 +41,7 @@ pub mod chat;
 pub mod collision_feedback;
 pub mod confirm;
 pub mod crease_link;
+pub mod curve_ui;
 pub mod drag;
 pub mod editor;
 pub mod editor_panels;
@@ -105,6 +106,7 @@ pub mod report;
 pub mod round_ui;
 pub mod selection;
 pub mod settings;
+pub mod shape_ui;
 #[cfg(test)]
 mod text_guards;
 pub mod theme;

@@ -513,6 +513,8 @@ impl Plugin for ClientPlugin {
             .init_resource::<editor_ui::EditorToolRes>()
             .init_resource::<editor_ui::EditorAxiomToolRes>()
             .init_resource::<crate::round_ui::RoundToolsRes>()
+            .init_resource::<crate::curve_ui::CurveToolRes>()
+            .init_resource::<crate::shape_ui::ShapeToolRes>()
             .init_resource::<crate::tree_view::EditorTreeRes>()
             .init_resource::<crate::tree_design::TreeDesignRes>()
             .init_resource::<editor_ui::EditorStageRes>()
@@ -625,6 +627,10 @@ impl Plugin for ClientPlugin {
                         // transición de vista que fuerza arranque este frame.
                         editor_ui::editor_toggle,
                         editor_ui::editor_tool_switch,
+                        // Antes de deshacer: con una curva a medias, Ctrl+Z es suyo.
+                        (crate::curve_ui::curve_keys, crate::shape_ui::shape_keys)
+                            .chain()
+                            .run_if(crate::read_only::editor_writable),
                         ui::command_palette_toggle,
                         view_toggle,
                         // Sobreescribe la órbita de `view_toggle` mientras el
@@ -655,6 +661,8 @@ impl Plugin for ClientPlugin {
                             (
                                 editor_ui::editor_guide_input,
                                 editor_ui::editor_draw_input,
+                                crate::curve_ui::curve_pointer,
+                                crate::shape_ui::shape_pointer,
                                 editor_ui::editor_select_input,
                                 editor_ui::editor_axiom_input,
                             )
@@ -744,7 +752,13 @@ impl Plugin for ClientPlugin {
                         // «Calcular montes y valles»: avanza a trozos y aplica (deshacible).
                         crate::mv_assign_ui::drive_mv_assign
                             .run_if(crate::read_only::editor_writable),
-                        editor_ui::draw_editor.run_if(crate::tree_view::in_pattern_stage),
+                        (
+                            editor_ui::draw_editor,
+                            crate::curve_ui::draw_curve_tool,
+                            crate::shape_ui::draw_shape_tool,
+                        )
+                            .chain()
+                            .run_if(crate::tree_view::in_pattern_stage),
                         ui::toggle_help,
                         // El cursor refleja el estado YA resuelto de este frame.
                         drag_cursor,

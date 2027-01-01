@@ -253,8 +253,10 @@ pub enum EditorTool {
     Draw,
     Select,
     Axiom,
-    /// CÍRCULO: arrastrar desde el centro. Con la pluma de corte, recorta la hoja en redondo.
-    Circle,
+    /// CURVA: pliegues y bordes curvos por puntos. Ver `curve_ui`.
+    Curve,
+    /// FORMAS: círculos, cuadrados y polígonos. Ver `shape_ui`.
+    Shape,
     /// MANO: el botón izquierdo mueve el papel. Ver `input_map::editor_hand_active`.
     Hand,
 }
@@ -266,7 +268,7 @@ pub struct EditorToolRes(pub EditorTool);
 /// crean geometría. No es «cualquier cambio»: las de navegación (la Mano) y
 /// Seleccionar la conservan.
 fn tool_clears_selection(new: EditorTool) -> bool {
-    matches!(new, EditorTool::Draw | EditorTool::Axiom | EditorTool::Circle)
+    matches!(new, EditorTool::Draw | EditorTool::Axiom | EditorTool::Curve | EditorTool::Shape)
 }
 
 /// Estado de la herramienta de AXIOMAS (6.6): el `AxiomTool` puro en curso
@@ -490,8 +492,10 @@ pub struct EditorToolPanels<'w> {
     /// «Calcular montes y valles».
     pub mv: ResMut<'w, crate::mv_assign_ui::MvAssignRes>,
     pub menus: ResMut<'w, crate::editor_panels::EditorMenusRes>,
-    /// Simetría radial y círculos.
+    /// Simetría radial.
     pub round: ResMut<'w, RoundToolsRes>,
+    pub curve: ResMut<'w, crate::curve_ui::CurveToolRes>,
+    pub shape: ResMut<'w, crate::shape_ui::ShapeToolRes>,
 }
 
 /// Paneo en curso: posición del cursor EN PANTALLA del fotograma anterior.
@@ -863,7 +867,7 @@ pub fn editor_guide_input(
 
 /// Punto de papel bajo el cursor: rayo de picking contra el plano y = 0 del
 /// render (donde vive el papel del editor), llevado a coordenadas del engine.
-fn cursor_paper_point(
+pub(crate) fn cursor_paper_point(
     window: &Window,
     camera: &Camera,
     camera_transform: &GlobalTransform,
@@ -907,8 +911,7 @@ pub fn editor_draw_input(
         gesture.0 = None;
         return;
     }
-    let drawing = matches!(tool.0, EditorTool::Draw | EditorTool::Circle);
-    if !mode.0 || !drawing || !transition.0.is_settled_2d() {
+    if !mode.0 || tool.0 != EditorTool::Draw || !transition.0.is_settled_2d() {
         // Un arrastre no puede sobrevivir a un cambio de modo/vista/herramienta.
         if gesture.0.is_some() {
             gesture.0 = None;
@@ -925,7 +928,15 @@ pub fn editor_draw_input(
     // `C`: reasignar el trazo más cercano al cursor (corrección puntual).
     if keys.just_pressed(KeyCode::KeyC) {
         if let Some(p) = cursor {
-            if let Some(id) = document.0.toggle_assignment_near(p, radius) {
+            // De una curva no se cambia un tramo: cambia ella.
+            let near = document.0.nearest_editable(p, radius);
+            if let Some(mut curve) = near.and_then(|id| document.0.curve_of(id)).cloned() {
+                curve.invert();
+                if document.0.put_curve(curve).is_ok() {
+                    history.0.push_if_changed(document.0.clone());
+                    feedback.0 = BuildFeedback::Idle;
+                }
+            } else if let Some(id) = document.0.toggle_assignment_near(p, radius) {
                 if let Some(ElementKind::Crease { assignment, .. }) =
                     document.0.element(id).map(|e| e.kind)
                 {
@@ -947,7 +958,8 @@ pub fn editor_draw_input(
                 .nearest_editable(p, radius)
                 .map(|id| round.with_twins(&document.0, id))
                 .unwrap_or_default();
-            if document.0.delete_elements(&twins) > 0 {
+            let whole = document.0.with_whole_curves(&twins);
+            if document.0.delete_elements(&whole) > 0 {
                 history.0.push_if_changed(document.0.clone());
                 feedback.0 = BuildFeedback::Idle;
             }
@@ -989,7 +1001,7 @@ pub fn editor_draw_input(
             // «cualquier punto sobre línea» (7.1).
             let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
             let extent = document.0.paper_extent();
-            match round_ui::finish(&mut document.0, tool.0, pen.0, &round, g, ctrl) {
+            match round_ui::finish(&mut document.0, pen.0, &round, g, ctrl) {
                 None => {}
                 Some(Ok(())) => {
                     // Un corte puede dejar la hoja más pequeña: se vuelve a encuadrar.
@@ -1435,6 +1447,9 @@ pub fn editor_tool_switch(
     mut axiom: ResMut<EditorAxiomToolRes>,
     mut selection: ResMut<EditorSelectionRes>,
     stage: Res<EditorStageRes>,
+    document: Res<EditorDocumentRes>,
+    mut curves: ResMut<crate::curve_ui::CurveToolRes>,
+    mut shapes: ResMut<crate::shape_ui::ShapeToolRes>,
 ) {
     let on_pattern = stage.0.current().pattern_is_interactive();
     let mut requested: Option<EditorTool> = None;
@@ -1444,7 +1459,8 @@ pub fn editor_tool_switch(
             UiAction::ToolDraw => requested = Some(EditorTool::Draw),
             UiAction::ToolAxiom => requested = Some(EditorTool::Axiom),
             UiAction::ToolHand => requested = Some(EditorTool::Hand),
-            UiAction::ToolCircle => requested = Some(EditorTool::Circle),
+            UiAction::ToolCurve => requested = Some(EditorTool::Curve),
+            UiAction::ToolShape => requested = Some(EditorTool::Shape),
             _ => {}
         }
     }
@@ -1466,7 +1482,10 @@ pub fn editor_tool_switch(
             requested = Some(EditorTool::Axiom);
         }
         if on_pattern && keys.just_pressed(KeyCode::KeyO) {
-            requested = Some(EditorTool::Circle);
+            requested = Some(EditorTool::Curve);
+        }
+        if on_pattern && keys.just_pressed(KeyCode::KeyU) {
+            requested = Some(EditorTool::Shape);
         }
         if keys.just_pressed(KeyCode::KeyH) {
             requested = Some(EditorTool::Hand);
@@ -1495,8 +1514,14 @@ pub fn editor_tool_switch(
         };
         if let Some(p) = pen_key {
             pen.0 = p;
-            // El círculo también dibuja con la pluma: no se abandona.
-            if tool.0 != EditorTool::Circle {
+            // La curva y las formas también dibujan con la pluma y no se abandonan; la curva no
+            // sabe cortar.
+            let stays = match tool.0 {
+                EditorTool::Curve => p != SegmentAssignment::Cut,
+                EditorTool::Shape => true,
+                _ => false,
+            };
+            if !stays {
                 requested = Some(EditorTool::Draw);
             }
         }
@@ -1508,6 +1533,18 @@ pub fn editor_tool_switch(
             // trazo seguiría marcado sin que nada pudiera actuar sobre él. La
             // MANO (navegación, cuando exista) conserva la selección A PROPÓSITO:
             // mover la vista no cambia lo seleccionado (criterio Figma/ORIPA).
+            if matches!(t, EditorTool::Curve | EditorTool::Shape) {
+                // La que estaba elegida es la que se quiere retocar, si es de esa herramienta.
+                let chosen = selection.0.selected().first();
+                let chosen = chosen.and_then(|&id| document.0.curve_of(id));
+                let chosen = chosen.filter(|c| c.is_shape() == (t == EditorTool::Shape));
+                let chosen = chosen.map(|c| c.id);
+                if t == EditorTool::Shape {
+                    shapes.select(&document.0, chosen);
+                } else {
+                    curves.select(chosen);
+                }
+            }
             if tool_clears_selection(t) {
                 selection.0.clear();
                 selection.0.set_hover(None);
@@ -1808,6 +1845,25 @@ fn pinned_for_gesture(g: &SelectGesture, selection: &Selection2D) -> Option<Vec<
     }
 }
 
+/// Los trazos que son tramos de una curva.
+fn curve_pieces(document: &EditorDocument) -> std::collections::HashSet<ElementId> {
+    document.curves().iter().flat_map(|c| c.pieces().iter().copied()).collect()
+}
+
+/// Un clic en un trazo lo elige; si es de una curva, la elige entera.
+fn pick(document: &EditorDocument, selection: &mut Selection2D, id: ElementId, multi: bool) {
+    let whole = document.with_whole_curves(&[id]);
+    let was = selection.is_selected(id);
+    selection.click(id, multi);
+    if multi && was {
+        let left: Vec<ElementId> =
+            selection.selected().iter().copied().filter(|i| !whole.contains(i)).collect();
+        selection.select_exact(&left);
+    } else {
+        selection.rubber_band(&whole, true);
+    }
+}
+
 /// Decide el gesto que arranca un LMB de la herramienta Seleccionar.
 fn start_select_gesture(
     document: &EditorDocument,
@@ -1817,8 +1873,9 @@ fn start_select_gesture(
     pick_radius: f64,
     handle_radius: f64,
 ) -> SelectGesture {
-    // 1. Handle de extremo de un elemento YA seleccionado.
-    for &id in selection.selected() {
+    // 1. Handle de extremo de un elemento YA seleccionado. Los tramos de una curva no lo tienen.
+    let curved = curve_pieces(document);
+    for &id in selection.selected().iter().filter(|id| !curved.contains(id)) {
         if let Some(e) = document.element(id) {
             if !document.element_editable(e) {
                 continue;
@@ -1837,7 +1894,7 @@ fn start_select_gesture(
     // 2. Elemento bajo el cursor: seleccionar y preparar movimiento.
     if let Some(id) = document.nearest_editable(p, pick_radius) {
         if !selection.is_selected(id) {
-            selection.click(id, ctrl);
+            pick(document, selection, id, ctrl);
         }
         let orig_ref = document
             .element(selection.selected().first().copied().unwrap_or(id))
@@ -1910,7 +1967,7 @@ fn finish_select_gesture(
         if (max_x - min_x) < tiny && (max_y - min_y) < tiny {
             // Click: seleccionar lo más cercano o limpiar en vacío.
             match document.nearest_editable(current, pick_radius) {
-                Some(id) => selection.click(id, ctrl),
+                Some(id) => pick(document, selection, id, ctrl),
                 None => selection.click_empty(ctrl),
             }
             return;
@@ -1927,7 +1984,7 @@ fn finish_select_gesture(
             })
             .map(|e| e.id)
             .collect();
-        selection.rubber_band(&ids, multi);
+        selection.rubber_band(&document.with_whole_curves(&ids), multi);
     }
 }
 
@@ -2488,12 +2545,31 @@ fn orbit_fallback() -> crate::camera_controller::OrbitState {
 /// salir. Solo escribe si difiere, para no invalidar render en frames quietos.
 /// Hundimiento de la rejilla en unidades de mundo (proporcional al papel, ver
 /// [`GRID_DEPTH_RATIO`]).
-fn grid_depth_offset(document: &EditorDocument) -> f32 {
+pub(crate) fn grid_depth_offset(document: &EditorDocument) -> f32 {
     document.paper_size() as f32 * GRID_DEPTH_RATIO
 }
 
+/// Los triángulos que cubren la hoja, en el sentido de su contorno, que puede tener entrantes.
+fn paper_triangles(outline: &[(f64, f64)]) -> Vec<u32> {
+    let points: Vec<[f64; 2]> = outline.iter().map(|&(x, y)| [x, y]).collect();
+    let cycle: Vec<usize> = (0..points.len()).collect();
+    let size = points.iter().flatten().fold(0.0_f64, |m, v| m.max(v.abs()));
+    let ccw = editor_core::paper_cut::signed_area(outline) >= 0.0;
+    match engine::flat_figure::triangulate::triangulate_cell(&points, &cycle, 1e-9 * size) {
+        Ok(triangles) => triangles
+            .into_iter()
+            .flat_map(|[a, b, c]| if ccw { [a, b, c] } else { [a, c, b] })
+            .map(|i| i as u32)
+            .collect(),
+        // Un contorno degenerado: mejor el abanico de siempre que quedarse sin hoja.
+        Err(_) => (1..outline.len().saturating_sub(1))
+            .flat_map(|k| [0_u32, k as u32, (k + 1) as u32])
+            .collect(),
+    }
+}
+
 /// Genera/actualiza la malla del papel BLANCO del editor y la muestra solo en
-/// modo editor. El polígono del papel se triangula en ABANICO (el contorno del
+/// modo editor. El polígono del papel se triangula por OREJAS (el contorno del
 /// documento es simple por construcción: cuadrado, rectángulo o el lazo de un CP
 /// importado), y se hunde `PAPER_SURFACE_DROP_RATIO` del lado bajo el plano y=0
 /// para que rejilla, contorno y pliegues —que los gizmos pintan en y=0— queden
@@ -2526,10 +2602,7 @@ pub fn editor_paper_surface(
                 [p.x, -drop, p.z]
             })
             .collect();
-        // Abanico desde el vértice 0.
-        let indices: Vec<u32> = (1..outline.len().saturating_sub(1))
-            .flat_map(|k| [0_u32, k as u32, (k + 1) as u32])
-            .collect();
+        let indices = paper_triangles(&outline);
         let normals = vec![[0.0_f32, 1.0, 0.0]; positions.len()];
         mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
         mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, normals);
@@ -2586,6 +2659,10 @@ pub struct EditorOverlay<'w> {
     pub theme: Res<'w, crate::theme::ThemeRes>,
     /// Simetría radial: qué copias dejaría el gesto en curso.
     pub round: Res<'w, RoundToolsRes>,
+    /// La curva que se está moviendo: la pinta `curve_ui`.
+    pub curves: Res<'w, crate::curve_ui::CurveToolRes>,
+    /// Y la forma: la pinta `shape_ui`.
+    pub shapes: Res<'w, crate::shape_ui::ShapeToolRes>,
 }
 
 /// Escena del modo editor con gizmos (mismo camino de render que la vista 2D
@@ -2616,7 +2693,7 @@ pub fn draw_editor(
     mut gizmos: Gizmos,
     stage: Res<EditorStageRes>,
 ) {
-    let EditorOverlay { focus, grid_view, view, mv, marks, theme, round } = overlay;
+    let EditorOverlay { focus, grid_view, view, mv, marks, theme, round, curves, shapes } = overlay;
     let p = theme.palette;
     let ink = crate::theme::scene;
     // Las señales (foco, imán, guías, vértices) son claras: sobre una hoja clara se oscurecen.
@@ -2675,10 +2752,13 @@ pub fn draw_editor(
         LiveValidation::NotPlanar { .. } => mark(PAPER_OUTLINE_NOT_PLANAR_COLOR),
         LiveValidation::Planar { .. } => ink(p.sheet_edge),
     };
-    let corners: Vec<_> =
-        document.0.paper_outline().into_iter().map(editor::paper_point_to_render).collect();
-    for i in 0..corners.len() {
-        gizmos.line(corners[i], corners[(i + 1) % corners.len()], outline_color);
+    // Mientras se mueve un borde curvo solo se pinta el nuevo: lo hace su herramienta.
+    if !curves.moves_edge() && !shapes.moves_edge() {
+        let corners: Vec<_> =
+            document.0.paper_outline().into_iter().map(editor::paper_point_to_render).collect();
+        for i in 0..corners.len() {
+            gizmos.line(corners[i], corners[(i + 1) % corners.len()], outline_color);
+        }
     }
     // Overlay por vértice interior (los de borde no llevan marcador: los
     // teoremas no aplican ahí).
@@ -2718,8 +2798,14 @@ pub fn draw_editor(
     // es de la vista; el build usa todo — decisión nº2 de editor_core). Las
     // referencias se pintan en gris azulado: geometría de construcción, no
     // pliegue.
+    // Una curva se señala entera, y sus tramos no enseñan extremos que agarrar.
+    let hovered: Vec<ElementId> =
+        selection.0.hovered().map(|id| document.0.with_whole_curves(&[id])).unwrap_or_default();
+    let hidden = |id| curves.hidden().contains(&id) || shapes.hidden().contains(&id);
+    let curved =
+        if selection.0.is_empty() { Default::default() } else { curve_pieces(&document.0) };
     for element in document.0.elements() {
-        if !document.0.element_visible(element) {
+        if !document.0.element_visible(element) || hidden(element.id) {
             continue;
         }
         let (p1, p2) = element.kind.endpoints();
@@ -2727,7 +2813,7 @@ pub fn draw_editor(
         let selected = selection.0.is_selected(element.id);
         let color = if selected {
             ink(p.selected)
-        } else if selection.0.hovered() == Some(element.id) {
+        } else if hovered.contains(&element.id) {
             ink(p.preview(p.selected))
         } else {
             match element.kind {
@@ -2751,7 +2837,7 @@ pub fn draw_editor(
             // el efecto es el mismo y no depende del orden de pintado.
             dim_toward_paper(color, stage.0.current().pattern_alpha()),
         );
-        if selected {
+        if selected && !curved.contains(&element.id) {
             // Handles de extremo: los puntos que la herramienta Seleccionar
             // puede agarrar para mover.
             gizmos.sphere(editor::paper_point_to_render(p1), HANDLE_RADIUS_RENDER, ink(p.selected));
@@ -2832,14 +2918,14 @@ pub fn draw_editor(
     // usuario ve QUÉ agarró el cursor (extremo, cruce, medio, guía, ángulo).
     if let Some(g) = gesture.0 {
         let ctrl = keys.pressed(KeyCode::ControlLeft) || keys.pressed(KeyCode::ControlRight);
-        if let Some(pending) = round_ui::pending(&document.0, tool.0, pen.0, &round, g, ctrl) {
-            for ((a, b), pen) in pending.strokes {
-                let color = match pen {
-                    SegmentAssignment::Mountain => ink(p.preview(p.mountain)),
-                    SegmentAssignment::Valley => ink(p.preview(p.valley)),
-                    SegmentAssignment::Cut => ink(p.preview(p.cut)),
-                    SegmentAssignment::Unfolded => ink(p.reference),
-                };
+        if let Some(pending) = round_ui::pending(&document.0, pen.0, &round, g, ctrl) {
+            let color = match pen.0 {
+                SegmentAssignment::Mountain => ink(p.preview(p.mountain)),
+                SegmentAssignment::Valley => ink(p.preview(p.valley)),
+                SegmentAssignment::Cut => ink(p.preview(p.cut)),
+                SegmentAssignment::Unfolded => ink(p.reference),
+            };
+            for (a, b) in pending.strokes {
                 let (a, b) = (editor::paper_point_to_render(a), editor::paper_point_to_render(b));
                 gizmos.line(a, b, color);
             }
@@ -3645,6 +3731,9 @@ mod tool_switch_tests {
         world.init_resource::<EditorSelectGestureRes>();
         world.init_resource::<EditorContextMenuRes>();
         world.init_resource::<EditorAxiomToolRes>();
+        world.init_resource::<EditorDocumentRes>();
+        world.init_resource::<crate::curve_ui::CurveToolRes>();
+        world.init_resource::<crate::shape_ui::ShapeToolRes>();
         let mut selection = EditorSelectionRes::default();
         selection.0.select_exact(&[1]);
         selection.0.set_hover(Some(2));
@@ -3703,6 +3792,78 @@ mod tool_switch_tests {
         assert!(vacia(&world));
     }
 
+    fn flor(document: &mut EditorDocument) -> editor_core::curve::CurveId {
+        let pen = SegmentAssignment::Valley;
+        let flor = editor_core::curve::Curve::rosette((1.0, 1.0), 0.8, 3, pen);
+        document.put_curve(flor).unwrap()
+    }
+
+    /// Un clic en un tramo elige la curva entera, y pasar a Curva con ella elegida la retoca.
+    #[test]
+    fn la_curva_elegida_es_la_que_se_retoca() {
+        let mut world = world(EditorTool::Select);
+        let id = flor(&mut world.resource_mut::<EditorDocumentRes>().0);
+        let document = world.resource::<EditorDocumentRes>().0.clone();
+        let tramo = document.curve(id).unwrap().pieces()[7];
+        let mut selection = Selection2D::default();
+        pick(&document, &mut selection, tramo, false);
+        assert_eq!(selection.len(), document.len());
+        pick(&document, &mut selection, tramo, true);
+        assert!(selection.is_empty(), "con Ctrl, otra vez la suelta entera");
+        pick(&document, &mut selection, tramo, false);
+        world.resource_mut::<EditorSelectionRes>().0 = selection;
+        press(&mut world, KeyCode::KeyO);
+        assert_eq!(world.resource::<EditorToolRes>().0, EditorTool::Curve);
+        assert_eq!(world.resource::<crate::curve_ui::CurveToolRes>().curve, Some(id));
+        assert!(vacia(&world));
+        // La pluma de plegado no saca de la herramienta; las tijeras, sí.
+        press(&mut world, KeyCode::KeyV);
+        assert_eq!(world.resource::<EditorToolRes>().0, EditorTool::Curve);
+        world.resource_mut::<ButtonInput<KeyCode>>().clear();
+        press(&mut world, KeyCode::KeyX);
+        assert_eq!(world.resource::<EditorToolRes>().0, EditorTool::Draw);
+    }
+
+    /// Con una forma elegida, `U` abre su herramienta con ella; las tijeras no la sueltan, porque
+    /// también recortan con formas. `O` no la toma por una curva.
+    #[test]
+    fn la_forma_elegida_es_la_que_se_retoca() {
+        use editor_core::curve::Curve;
+        let mut document = EditorDocument::default();
+        let square = Curve::polygon((1.0, 1.0), (1.5, 1.5), 4, SegmentAssignment::Mountain);
+        let id = document.put_curve(square).unwrap();
+        let mut world = world(EditorTool::Select);
+        let lado = document.curve(id).unwrap().pieces()[1];
+        pick(&document, &mut world.resource_mut::<EditorSelectionRes>().0, lado, false);
+        assert_eq!(world.resource::<EditorSelectionRes>().0.selected().len(), 4);
+        let elegidos = world.resource::<EditorSelectionRes>().0.clone();
+        world.resource_mut::<EditorDocumentRes>().0 = document;
+        press(&mut world, KeyCode::KeyU);
+        assert_eq!(world.resource::<EditorToolRes>().0, EditorTool::Shape);
+        assert_eq!(world.resource::<crate::shape_ui::ShapeToolRes>().shape, Some(id));
+        press(&mut world, KeyCode::KeyX);
+        assert_eq!(world.resource::<EditorToolRes>().0, EditorTool::Shape);
+        world.resource_mut::<EditorSelectionRes>().0 = elegidos;
+        press(&mut world, KeyCode::KeyO);
+        assert_eq!(world.resource::<crate::curve_ui::CurveToolRes>().curve, None);
+    }
+
+    /// Los tramos de una curva elegida no ofrecen sus extremos: arrastrarla la mueve entera.
+    #[test]
+    fn arrastrar_una_curva_elegida_la_mueve_entera() {
+        let mut document = EditorDocument::default();
+        let id = flor(&mut document);
+        let curve = document.curve(id).unwrap().clone();
+        let (at, _) = document.element(curve.pieces()[0]).unwrap().kind.endpoints();
+        let mut selection = Selection2D::default();
+        pick(&document, &mut selection, curve.pieces()[0], false);
+        let mut g = start_select_gesture(&document, &mut selection, at, false, 0.04, 0.04);
+        assert!(matches!(g, SelectGesture::MoveElements { .. }));
+        advance_select_gesture(&mut document, &selection, &mut g, (at.0 + 0.25, at.1));
+        assert_ne!(document.curve(id).unwrap().center, curve.center);
+        assert_eq!(document.curves().len(), 1);
+    }
+
     /// GARANTIZA: quedarse en Seleccionar (S estando ya en ella) NO toca la
     /// selección: borrar, reasignar y mover dependen de ella.
     #[test]
@@ -3720,6 +3881,41 @@ mod tool_switch_tests {
         assert!(tool_clears_selection(EditorTool::Draw));
         assert!(tool_clears_selection(EditorTool::Axiom));
         assert!(!tool_clears_selection(EditorTool::Select));
+    }
+}
+
+/// La hoja blanca cubre el papel y nada más.
+#[cfg(test)]
+mod paper_surface_tests {
+    use super::*;
+    use editor_core::paper_cut::signed_area;
+
+    /// Un papel de borde curvo tiene entrantes: ni un triángulo del revés ni fuera de él.
+    #[test]
+    fn la_hoja_no_se_sale_por_los_entrantes_del_borde() {
+        let mut document = EditorDocument::default();
+        let mut flor = editor_core::curve::Curve::rosette(
+            document.paper_center(),
+            0.9,
+            5,
+            SegmentAssignment::Mountain,
+        );
+        flor.points[1] = (1.2, 1.5);
+        flor.edge = true;
+        document.put_curve(flor).unwrap();
+        let curvo = document.paper_outline();
+        let cuadrado = vec![(0.0, 0.0), (2.0, 0.0), (2.0, 2.0), (0.0, 2.0)];
+        let del_reves: Vec<_> = curvo.iter().rev().copied().collect();
+        for outline in [curvo, del_reves, cuadrado] {
+            let total = signed_area(&outline);
+            let mut suma = 0.0;
+            for t in paper_triangles(&outline).chunks(3) {
+                let area = signed_area(&[0, 1, 2].map(|k| outline[t[k] as usize]));
+                assert!(area * total >= 0.0, "un triángulo del revés: {t:?}");
+                suma += area;
+            }
+            assert!((suma - total).abs() < 1e-9 * total.abs(), "{suma} de {total}");
+        }
     }
 }
 
