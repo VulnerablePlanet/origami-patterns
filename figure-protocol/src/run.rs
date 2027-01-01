@@ -7,6 +7,7 @@ use crate::{
     MeshStats, PhaseTag, TrackRequest,
 };
 use engine::cp::CreasePattern;
+use engine::curved_fold::curved_track;
 use engine::curves::curve_points;
 use engine::flat_diagnosis::{
     diagnose_flat, DiagnoseConfig, FlatDiagnosis, FlatIssue, MalformedKind,
@@ -93,13 +94,66 @@ fn run_figure(
     }
     let units = job.units_done();
     let convex = job.convex_input().cloned();
-    let verdict =
+    let mut verdict =
         report_verdict(req, canon.as_ref(), convex.as_ref(), job.outcome(), layers.rel_tolerance);
+    if let FigureVerdict::NotFlat { culprits } = &verdict {
+        if folds_in_space(culprits, &req.cp) {
+            verdict = FigureVerdict::Curved;
+        }
+    }
     let certified = match (job.into_outcome(), convex) {
         (Some(FinalFigureOutcome::Figure(f)), Some(convex)) => Some((convex, f, canon)),
         _ => None,
     };
     Some((FigureReport { job: req.job, units, verdict }, certified))
+}
+
+/// ¿Es un patron curvo al que solo le fallan los angulos? Donde acaba una curva (el aro de un
+/// cuenco) o un pliegue unido a ella hace un pico, el papel no queda plano ni tiene por que. Si son
+/// errores del dibujo un nudo sin curvas, un quiebro que cambia de color o una cara rota.
+fn folds_in_space(culprits: &[Culprit], cp: &CreasePattern) -> bool {
+    if !culprits.iter().any(|c| c.cause == CulpritCause::Curve) {
+        return false;
+    }
+    let mut folds = vec![Vec::new(); cp.vertices.len()];
+    for c in cp.creases.iter().filter(|c| c.assignment.is_fold()) {
+        folds[c.v0].push((c.v1, c.assignment));
+        folds[c.v1].push((c.v0, c.assignment));
+    }
+    // Lo unido a una curva por pliegues, sin pasar por el borde del papel.
+    let mut joined = curve_points(cp);
+    let mut pending: Vec<usize> = (0..joined.len()).filter(|&v| joined[v]).collect();
+    while let Some(v) = pending.pop() {
+        if !cp.vertices[v].is_boundary {
+            for &(next, _) in &folds[v] {
+                if !std::mem::replace(&mut joined[next], true) {
+                    pending.push(next);
+                }
+            }
+        }
+    }
+    let is_knot = |at: [f64; 2]| {
+        let far = |v: usize| {
+            let p = cp.vertices[v].position;
+            (p.x - at[0]).hypot(p.y - at[1])
+        };
+        let nearest = (0..folds.len()).min_by(|&a, &b| far(a).total_cmp(&far(b)));
+        nearest.is_some_and(|v| {
+            let bend = matches!(folds[v][..], [(_, a), (_, b)] if a == b);
+            joined[v] && (bend || folds[v].len() >= 3 || cp.vertices[v].is_boundary)
+        })
+    };
+    culprits.iter().all(|c| match (c.cause, &c.geom) {
+        (CulpritCause::Curve, _) => true,
+        (
+            CulpritCause::Kawasaki
+            | CulpritCause::OddDegree
+            | CulpritCause::Holonomy
+            | CulpritCause::BorderFan,
+            CulpritGeom::Point(at),
+        ) => is_knot(*at),
+        _ => false,
+    })
 }
 
 /// Avance de [`run_job_and_track`]: primero la figura, despues la pista.
@@ -109,8 +163,8 @@ pub enum RunProgress {
     Track { phase: TrackPhase, units: u64, fold_t: f64 },
 }
 
-/// Lo que sale de [`run_job_and_track`]: el informe de la figura y, si hubo figura certificada,
-/// su pista (con el veredicto que sea: completa, parcial o no disponible).
+/// Lo que sale de [`run_job_and_track`]: el informe de la figura y, si hubo figura certificada o
+/// los pliegues son curvos, su pista (con el veredicto que sea: completa, parcial o no disponible).
 #[derive(Debug, Clone)]
 pub struct TrackOutcome {
     pub report: FigureReport,
@@ -209,6 +263,9 @@ fn improves(physical: &FoldTrack, quick: &FoldTrack) -> bool {
         && physical.metrics.strain_p99_max <= quick.metrics.strain_p99_max
 }
 
+/// El avance de un plegado curvo, que no cuenta unidades, en unidades.
+const CURVED_UNITS: f64 = 100_000.0;
+
 fn track_loop(
     req: &TrackRequest,
     mut on_figure: impl FnMut(&FigureReport),
@@ -224,6 +281,14 @@ fn track_loop(
         &mut keep_going,
     )?;
     on_figure(&report);
+    if report.verdict == FigureVerdict::Curved {
+        let keep_going = std::cell::RefCell::new(keep_going);
+        let track = curved_track(&req.figure.cp, &|| (keep_going.borrow_mut())(), |done| {
+            let units = (done * CURVED_UNITS) as u64;
+            progress(RunProgress::Track { phase: TrackPhase::Unfold, units, fold_t: 1.0 - done });
+        })?;
+        return Some(TrackOutcome { report, track: Some(track) });
+    }
     let Some((convex, figure, canon)) = certified else {
         return Some(TrackOutcome { report, track: None });
     };

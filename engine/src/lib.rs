@@ -13,6 +13,7 @@ pub mod box_pleating;
 pub mod ccd;
 pub mod collision;
 pub mod cp;
+pub mod curved_fold;
 pub mod curves;
 pub mod design;
 pub mod diagnostics;

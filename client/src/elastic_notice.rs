@@ -18,7 +18,7 @@ pub enum FlatVerdict {
     Valid,
     /// El patrón tiene un error que impide plegarlo plano.
     PatternError,
-    /// El motor no pudo decidirlo (límite, tiempo): no se sabe nada del dibujo.
+    /// Nada que decir del dibujo: el motor no pudo decidirlo (límite, tiempo) o lleva curvas.
     Unknown,
 }
 
@@ -29,6 +29,7 @@ pub fn flat_verdict(state: &FigureState, doc_hash: Option<u64>) -> FlatVerdict {
     }
     match state {
         FigureState::Ready { .. } => FlatVerdict::Valid,
+        FigureState::Curved { .. } => FlatVerdict::Unknown,
         FigureState::Failed { failure, .. } => match failure.blame {
             Blame::Pattern => FlatVerdict::PatternError,
             Blame::Engine => FlatVerdict::Unknown,

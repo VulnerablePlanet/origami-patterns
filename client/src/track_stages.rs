@@ -13,6 +13,7 @@
 //!   pliegues traducidos al documento. Sin culpar al dibujo.
 
 use engine::cp::CreasePattern;
+use engine::curved_fold::{CurvedFold, CurvedStop};
 use engine::flat_milestones::OperationKind;
 use engine::fold_track::{FoldTrack, StageFailure, TrackMetrics};
 use figure_protocol::CulpritGeom;
@@ -111,11 +112,29 @@ pub fn approx_spans(track: &FoldTrack) -> Vec<ApproxSpan> {
         .collect()
 }
 
+/// Hasta dónde llega un plegado curvo y por qué no más.
+fn curved_summary(c: &CurvedFold) -> String {
+    let why = match c.stop {
+        CurvedStop::Touches => "ahí el papel se toca consigo mismo",
+        CurvedStop::Stretches => "para seguir habría que estirar el papel",
+        CurvedStop::Folded => "ahí ya no se cierran más",
+    };
+    format!(
+        "Los pliegues curvos doblan el papel a los dos lados, así que este patrón no acaba plano. \
+         La barra los cierra sin estirar el papel hasta donde da: {:.0}° de media (180° es cerrado \
+         del todo); {why}.",
+        c.degrees
+    )
+}
+
 /// El aviso de los tramos aproximados (`None` si no hay): cuántas etapas, y qué significa. Las
 /// etapas que no se pudieron calcular y los PUENTES de costura (un salto entre dos etapas que sí
 /// se calcularon, ver [`engine::fold_track::ApproxSegment::is_seam_bridge`]) se cuentan aparte,
 /// cada etapa una vez.
 pub fn approx_summary(metrics: &TrackMetrics) -> Option<String> {
+    if let Some(curved) = &metrics.curved {
+        return Some(curved_summary(curved));
+    }
     if metrics.quick {
         let strain = metrics.strain_motion_p99_max;
         return (strain > engine::fold_track::QUICK_GOOD_STRAIN).then(|| {

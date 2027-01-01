@@ -144,7 +144,8 @@ fn un_ovalo_no_es_un_error_del_dibujo() {
         };
         culprits.iter().map(|c| c.cause).collect()
     };
-    assert_eq!(causas(&doc), vec![CulpritCause::Curve; 24]);
+    let solo_curvas = report_of(doc.to_crease_pattern().unwrap()).verdict;
+    assert_eq!(solo_curvas, FigureVerdict::Curved);
     doc.add_crease((3.0, 0.0), (3.0, 4.0), Mountain).unwrap().unwrap();
     doc.add_crease((3.0, 2.0), (4.0, 2.0), Valley).unwrap().unwrap();
     let con_error = causas(&doc);

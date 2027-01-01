@@ -234,6 +234,8 @@ fn fold_bar(
         Vec::new()
     };
     let partial = drives && bar.figure.is_partial();
+    let curved =
+        bar.figure.playable_track().is_some_and(|(t, _)| drives && t.metrics.curved.is_some());
     let mut jump_to = None;
     egui::TopBottomPanel::bottom("fold_bar").show(ctx, |ui| {
         ui.horizontal(|ui| {
@@ -270,6 +272,8 @@ fn fold_bar(
             }
             ui.weak(if partial {
                 "(tramo parcial: una etapa no se pudo animar)"
+            } else if curved {
+                "(plegado con curvas)"
             } else if drives {
                 "(plegado completo)"
             } else if physics_active {

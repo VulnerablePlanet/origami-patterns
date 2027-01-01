@@ -133,7 +133,8 @@ mod backend {
                     |phase, units| on_figure_progress(phase, units, &mut last_figure),
                     keep_going,
                 )?;
-                let has_figure = matches!(report.verdict, FigureVerdict::Figure(_));
+                let has_figure =
+                    matches!(report.verdict, FigureVerdict::Figure(_) | FigureVerdict::Curved);
                 let _ = tx.send(WorkerMsg::Done { job, report });
                 if has_figure {
                     for msg in track_messages(job, &track) {
@@ -260,19 +261,11 @@ impl FigureFailure {
     }
 }
 
-/// Traduce un veredicto SIN figura a un aviso. `None` si el veredicto es una figura.
+/// Traduce un veredicto SIN figura a un aviso. `None` si no es un fallo: hay figura, o los pliegues
+/// son curvos y la pista que llega los cierra hasta donde da el papel.
 pub fn failure_of_verdict(verdict: &FigureVerdict) -> Option<FigureFailure> {
     match verdict {
-        FigureVerdict::Figure(_) => None,
-        FigureVerdict::NotFlat { culprits }
-            if !culprits.is_empty() && culprits.iter().all(on_curve) =>
-        {
-            Some(FigureFailure {
-                blame: Blame::Engine,
-                summary: CURVES_HEAD.to_string(),
-                items: Vec::new(),
-            })
-        }
+        FigureVerdict::Figure(_) | FigureVerdict::Curved => None,
         FigureVerdict::NotFlat { culprits } => Some(pattern_failure(
             culprits,
             &explained_head("El patrón tiene un error: no se puede plegar plano.", culprits, None),
@@ -461,11 +454,6 @@ fn pattern_failure(culprits: &[Culprit], summary: &str, unlocated_note: &str) ->
 pub const APPROXIMATE_HEAD: &str = "El plegado completo de este patrón todavía no está \
      disponible; la barra muestra una aproximación.";
 
-/// El patrón solo tiene de particular que lleva pliegues curvos.
-const CURVES_HEAD: &str =
-    "Los pliegues curvos no se pueden plegar planos: el papel se curva a los \
-     dos lados. No es un error de tu dibujo; la barra muestra una aproximación.";
-
 fn on_curve(c: &Culprit) -> bool {
     c.cause == CulpritCause::Curve
 }
@@ -538,9 +526,24 @@ fn item_of(c: &Culprit) -> FailureItem {
 #[derive(Debug, Clone)]
 pub enum FigureState {
     Idle,
-    Computing { job: u64, hash: u64, phase: Option<PhaseTag>, units: u64 },
-    Ready { hash: u64, mesh: Arc<FigureMesh> },
-    Failed { hash: u64, failure: FigureFailure },
+    Computing {
+        job: u64,
+        hash: u64,
+        phase: Option<PhaseTag>,
+        units: u64,
+    },
+    Ready {
+        hash: u64,
+        mesh: Arc<FigureMesh>,
+    },
+    /// Con pliegues curvos no hay figura plana: solo la pista.
+    Curved {
+        hash: u64,
+    },
+    Failed {
+        hash: u64,
+        failure: FigureFailure,
+    },
 }
 
 impl FigureState {
@@ -550,6 +553,7 @@ impl FigureState {
             FigureState::Idle => None,
             FigureState::Computing { hash, .. }
             | FigureState::Ready { hash, .. }
+            | FigureState::Curved { hash }
             | FigureState::Failed { hash, .. } => Some(*hash),
         }
     }
@@ -691,6 +695,8 @@ pub enum Notice<'a> {
     ApproxStages { summary: &'a str, items: &'a [FailureItem] },
     /// La barra ya recorre una pista rápida que estira el papel y la física prepara la suya.
     Refining { progress: f32, stage: Option<(u32, u32)> },
+    /// Pliegues curvos: la barra llega hasta donde da el papel, que no es una figura plana.
+    Curved { summary: &'a str },
     /// La pista rápida, que estira el papel por el camino, es la definitiva.
     ApproxMotion { summary: &'a str, unrefined: bool },
 }
@@ -709,32 +715,37 @@ pub fn notice<'a>(
                 Notice::Approximate { summary: &failure.summary, items: &failure.items }
             }
         }),
-        FigureState::Ready { hash, .. } if current(*hash) => match track {
-            TrackState::Complete { hash, track, approx, .. } if current(*hash) => {
-                approx.as_ref().map(|why| match track.metrics.quick {
-                    true => Notice::ApproxMotion {
-                        summary: &why.summary,
-                        unrefined: track.metrics.unrefined,
-                    },
-                    false => Notice::ApproxStages { summary: &why.summary, items: &why.items },
-                })
+        FigureState::Ready { hash, .. } | FigureState::Curved { hash } if current(*hash) => {
+            match track {
+                TrackState::Complete { hash, track, approx, .. } if current(*hash) => {
+                    approx.as_ref().map(|why| match track.metrics.quick {
+                        _ if track.metrics.curved.is_some() => {
+                            Notice::Curved { summary: &why.summary }
+                        }
+                        true => Notice::ApproxMotion {
+                            summary: &why.summary,
+                            unrefined: track.metrics.unrefined,
+                        },
+                        false => Notice::ApproxStages { summary: &why.summary, items: &why.items },
+                    })
+                }
+                TrackState::Refining { hash, fold_t, stage, .. } if current(*hash) => {
+                    let progress = (1.0 - fold_t).clamp(0.0, 0.99);
+                    Some(Notice::Refining { progress, stage: *stage })
+                }
+                TrackState::Approximate { hash, why } if current(*hash) => {
+                    Some(Notice::Approximate { summary: &why.summary, items: &why.items })
+                }
+                TrackState::Partial { hash, why, .. } if current(*hash) => {
+                    Some(Notice::StageFailed { summary: &why.summary, items: &why.items })
+                }
+                _ => Some(Notice::Computing {
+                    progress: computing_progress(state, track),
+                    phase: None,
+                    stage: stage_of(track),
+                }),
             }
-            TrackState::Refining { hash, fold_t, stage, .. } if current(*hash) => {
-                let progress = (1.0 - fold_t).clamp(0.0, 0.99);
-                Some(Notice::Refining { progress, stage: *stage })
-            }
-            TrackState::Approximate { hash, why } if current(*hash) => {
-                Some(Notice::Approximate { summary: &why.summary, items: &why.items })
-            }
-            TrackState::Partial { hash, why, .. } if current(*hash) => {
-                Some(Notice::StageFailed { summary: &why.summary, items: &why.items })
-            }
-            _ => Some(Notice::Computing {
-                progress: computing_progress(state, track),
-                phase: None,
-                stage: stage_of(track),
-            }),
-        },
+        }
         FigureState::Computing { phase, .. } => Some(Notice::Computing {
             progress: computing_progress(state, track),
             phase: *phase,
@@ -811,7 +822,8 @@ pub fn layer_support(drives: bool, bar: f64, layers_pending: bool) -> LayerSuppo
 #[derive(Clone)]
 struct Cached {
     hash: u64,
-    mesh: Arc<FigureMesh>,
+    /// `None` si los pliegues son curvos.
+    mesh: Option<Arc<FigureMesh>>,
     track: TrackState,
 }
 
@@ -989,9 +1001,10 @@ impl FinalFigureRes {
     /// tiene escalones.
     pub fn layered_track(&self) -> Option<(&Arc<FoldTrack>, &TrackPose)> {
         let (track, pose) = self.playable_track()?;
-        (track.status == TrackStatus::Complete
-            || !crate::layer_steps::step_frames(track).is_empty())
-        .then_some((track, pose))
+        // Un plegado curvo no acaba en capas apoyadas: no hay nada que contar.
+        let stacked = track.status == TrackStatus::Complete
+            || !crate::layer_steps::step_frames(track).is_empty();
+        (stacked && track.metrics.curved.is_none()).then_some((track, pose))
     }
 
     /// ¿La pista que recorre la barra es solo un tramo (una etapa no salió)?
@@ -1038,7 +1051,7 @@ impl FinalFigureRes {
         );
         match &self.state {
             // La figura ya está: solo se pierde la pista.
-            FigureState::Ready { .. } => {
+            FigureState::Ready { .. } | FigureState::Curved { .. } => {
                 self.track = TrackState::Approximate {
                     hash,
                     why: Approximation { summary: why, items: Vec::new() },
@@ -1128,7 +1141,10 @@ impl FinalFigureRes {
     pub fn reuse_cached(&mut self, hash: u64) -> bool {
         match &self.cache {
             Some(c) if c.hash == hash => {
-                self.state = FigureState::Ready { hash, mesh: Arc::clone(&c.mesh) };
+                self.state = match &c.mesh {
+                    Some(mesh) => FigureState::Ready { hash, mesh: Arc::clone(mesh) },
+                    None => FigureState::Curved { hash },
+                };
                 self.track = c.track.clone();
                 true
             }
@@ -1138,9 +1154,12 @@ impl FinalFigureRes {
 
     /// Guarda en la caché el resultado completo del patrón `hash`.
     fn remember(&mut self, hash: u64) {
-        if let FigureState::Ready { mesh, .. } = &self.state {
-            self.cache = Some(Cached { hash, mesh: Arc::clone(mesh), track: self.track.clone() });
-        }
+        let mesh = match &self.state {
+            FigureState::Ready { mesh, .. } => Some(Arc::clone(mesh)),
+            FigureState::Curved { .. } => None,
+            _ => return,
+        };
+        self.cache = Some(Cached { hash, mesh, track: self.track.clone() });
     }
 
     /// La pista terminó (`None` = llegó rota): pasa a completa o a aproximada y se cachea.
@@ -1255,11 +1274,14 @@ impl FinalFigureRes {
                 self.track = TrackState::Pending;
             }
             None => {
-                if let FigureVerdict::Figure(mesh) = report.verdict {
-                    self.state = FigureState::Ready { hash, mesh: Arc::new(*mesh) };
-                    // La pista llega a continuación por el mismo canal.
-                    self.track = TrackState::Computing { job, hash, fold_t: 1.0, stage: None };
-                }
+                self.state = match report.verdict {
+                    FigureVerdict::Figure(mesh) => {
+                        FigureState::Ready { hash, mesh: Arc::new(*mesh) }
+                    }
+                    _ => FigureState::Curved { hash },
+                };
+                // La pista llega a continuación por el mismo canal.
+                self.track = TrackState::Computing { job, hash, fold_t: 1.0, stage: None };
             }
         }
     }
@@ -1524,14 +1546,79 @@ mod tests {
         let culprit =
             |cause, x| Culprit { cause, text: String::new(), geom: CulpritGeom::Point([x, 0.0]) };
         let curves = vec![culprit(CulpritCause::Curve, 0.0), culprit(CulpritCause::Curve, 1.0)];
-        let f = failure_of_verdict(&FigureVerdict::NotFlat { culprits: curves.clone() }).unwrap();
-        assert_eq!((f.blame, f.items.len()), (Blame::Engine, 0));
-        assert!(f.summary.contains("pliegues curvos"), "{}", f.summary);
+        assert!(failure_of_verdict(&FigureVerdict::Curved).is_none());
         let mut mixed = vec![culprit(CulpritCause::Maekawa, 2.0)];
         mixed.extend(curves);
         let f = failure_of_verdict(&FigureVerdict::NotFlat { culprits: mixed }).unwrap();
         assert_eq!((f.blame, f.items.len()), (Blame::Pattern, 1));
         assert!(f.summary.contains("1 sitio(s)"), "{}", f.summary);
+    }
+
+    /// GARANTIZA que un patrón de pliegues curvos da una pista que la barra recorre, sin figura
+    /// plana ni capas, con su aviso y no como fallo; que se recuerda al deshacer; y que el valle
+    /// curvo cierra hacia el mismo lado que uno recto.
+    #[test]
+    fn a_curved_pattern_folds_as_far_as_the_paper_lets_it() {
+        use engine::planar::SegmentAssignment::Valley;
+        pool();
+        let sheet = |height: f64| {
+            let mut doc = EditorDocument::new(4.0, 8).unwrap();
+            let at = |i: i32| {
+                let x = f64::from(i) / 4.0;
+                (x, 2.0 + height * (1.0 - (x / 2.0 - 1.0).powi(2)))
+            };
+            for i in 0..16 {
+                doc.add_crease(at(i), at(i + 1), Valley).unwrap().unwrap();
+            }
+            cp_of(&doc)
+        };
+        let mut res = FinalFigureRes::default();
+        res.current_hash = Some(5);
+        res.request(5, sheet(0.5));
+        settle(&mut res);
+        assert!(matches!(res.state, FigureState::Curved { hash: 5 }), "{:?}", res.state);
+        let Some(Notice::Curved { summary }) = notice(&res.state, &res.track, Some(5)) else {
+            panic!("{:?}", notice(&res.state, &res.track, Some(5)))
+        };
+        assert!(summary.contains("sin estirar el papel"), "{summary}");
+        assert!(res.layered_track().is_none() && res.layers_figure().is_none());
+        // Cuánto quedan los dos bordes por encima del pliegue, a media barra.
+        let rise = |points: &[bevy::prelude::Vec3], paper: &[[f64; 2]], crease: f64| {
+            let y = |v: f64| {
+                let near = |i: &usize| (paper[*i][0] - 2.0).hypot(paper[*i][1] - v);
+                points[(0..paper.len()).min_by(|a, b| near(a).total_cmp(&near(b))).unwrap()].y
+            };
+            y(0.0) + y(4.0) - 2.0 * y(crease)
+        };
+        let (track, pose) = res.playable_track().unwrap();
+        let shown = crate::track_view::frame_positions(track, pose, 0.5).unwrap();
+        let paper: Vec<_> = track.paper.iter().map(|p| p.map(f64::from)).collect();
+        let curved = rise(&shown, &paper, 2.5);
+        let mut straight = EditorDocument::new(4.0, 8).unwrap();
+        straight.add_crease((0.0, 2.0), (4.0, 2.0), Valley).unwrap().unwrap();
+        straight.add_crease((2.0, 0.0), (2.0, 2.0), Valley).unwrap().unwrap();
+        straight.add_crease((2.0, 2.0), (2.0, 4.0), Valley).unwrap().unwrap();
+        let mut straight = cp_of(&straight);
+        for c in &mut straight.creases {
+            let (a, b) = (straight.vertices[c.v0].position, straight.vertices[c.v1].position);
+            if c.assignment.is_fold() && a.x == b.x {
+                c.assignment = engine::cp::CreaseAssignment::Flat;
+                c.target_fold_angle = 0.0;
+            }
+        }
+        let paper: Vec<_> =
+            straight.vertices.iter().map(|v| [v.position.x, v.position.y]).collect();
+        let mut model = crate::fold_model::FoldModel::from_cp(straight).unwrap();
+        model.set_fraction(0.5);
+        let rigid = rise(&model.current_positions(), &paper, 2.0);
+        assert!(curved.abs() > 0.3 && rigid.abs() > 0.3, "{curved} {rigid}");
+        assert_eq!(curved.signum(), rigid.signum(), "{curved} {rigid}");
+
+        res.state = FigureState::Idle;
+        res.track = TrackState::Pending;
+        assert!(res.reuse_cached(5));
+        assert!(matches!(res.state, FigureState::Curved { hash: 5 }));
+        assert!(res.playable_track().is_some());
     }
 
     /// GARANTIZA (S1): si el worker NO PUEDE ARRANCAR, el aviso dice en llano que el cálculo

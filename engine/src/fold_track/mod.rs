@@ -58,8 +58,8 @@ mod bridge;
 mod cut;
 #[doc(hidden)]
 pub mod facets;
-mod math;
-mod measure;
+pub(crate) mod math;
+pub(crate) mod measure;
 mod mesh;
 mod model;
 mod quick;
@@ -276,6 +276,9 @@ pub struct TrackMetrics {
     pub quick: bool,
     /// ¿Es una pista rápida que la física aún no ha llegado a afinar (salió antes, se canceló)?
     pub unrefined: bool,
+    /// Solo en un patrón con pliegues curvos: hasta dónde llegó el papel y por qué no más
+    /// ([`crate::curved_fold`]). Su último fotograma no es una figura plana.
+    pub curved: Option<crate::curved_fold::CurvedFold>,
 }
 
 /// Un tramo de la pista que se muestra de forma APROXIMADA: un movimiento geométrico entre dos
@@ -398,6 +401,23 @@ pub struct FoldTrack {
 }
 
 impl FoldTrack {
+    /// Una pista sin malla ni fotogramas.
+    pub(crate) fn empty(status: TrackStatus, metrics: TrackMetrics, diagonal: f64) -> FoldTrack {
+        FoldTrack {
+            status,
+            metrics,
+            diagonal,
+            paper: Vec::new(),
+            triangles: Vec::new(),
+            tri_face: Vec::new(),
+            frames: Vec::new(),
+            fold_t: Vec::new(),
+            arc: Vec::new(),
+            pen_offsets: Vec::new(),
+            pen_tris: Vec::new(),
+        }
+    }
+
     /// Número de fotogramas.
     pub fn frame_count(&self) -> usize {
         self.fold_t.len()
@@ -608,19 +628,7 @@ pub struct FoldTrackJob {
 }
 
 fn empty_track(status: TrackStatus, metrics: TrackMetrics, diagonal: f64) -> FoldTrack {
-    FoldTrack {
-        status,
-        metrics,
-        diagonal,
-        paper: Vec::new(),
-        triangles: Vec::new(),
-        tri_face: Vec::new(),
-        frames: Vec::new(),
-        fold_t: Vec::new(),
-        arc: Vec::new(),
-        pen_offsets: Vec::new(),
-        pen_tris: Vec::new(),
-    }
+    FoldTrack::empty(status, metrics, diagonal)
 }
 
 impl FoldTrackJob {

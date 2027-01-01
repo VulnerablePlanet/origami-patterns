@@ -98,6 +98,7 @@ fn genera_las_fixtures_del_worker_y_los_tiempos_nativos() {
         let (verdict, golden) = match &msg {
             WorkerMsg::Done { report, .. } => match &report.verdict {
                 FigureVerdict::Figure(mesh) => ("Figure", format!("0x{:016x}", fingerprint(mesh))),
+                FigureVerdict::Curved => ("Curved", String::new()),
                 FigureVerdict::NotFlat { .. } => ("NotFlat", String::new()),
                 FigureVerdict::Unsatisfiable { .. } => ("Unsatisfiable", String::new()),
                 FigureVerdict::TooHard { .. } => ("TooHard", String::new()),

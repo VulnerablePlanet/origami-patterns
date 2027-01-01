@@ -503,6 +503,11 @@ fn status_section(
                 .clicked()
                 .then_some(PanelAction::Cancel)
         }
+        Notice::Curved { summary } => {
+            ui.strong(title);
+            ui.label(summary);
+            None
+        }
         Notice::ApproxMotion { summary, unrefined } => {
             ui.colored_label(p.warning, egui::RichText::new(title).strong());
             ui.label(summary);

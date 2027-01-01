@@ -75,7 +75,8 @@ cargo run --release -p client
 - [ ] Un patrón de rejilla se ve plegado en segundos, y la barra va de 0 a 100 % sin saltos.
 - [ ] «Las dos caras» enseña la figura por delante y por detrás, a dos colores.
 - [ ] Al salir y volver a entrar no se pliega otra vez; está el botón «Afinar el movimiento».
-- [ ] Un patrón con círculos curvos sale con el aviso «Plegado aproximado».
+- [ ] Un patrón con curvas sale con el aviso «Plegado con curvas», que dice hasta qué ángulo llega y por
+      qué se para. El papel se curva sin estirarse ni atravesarse, y la barra llega al 100 %.
 - [ ] Ryujin 3.5 (`.cp` propio, no está en el repositorio): se abre la hoja mayor. El de la comunidad no
       pliega tal cual, por errores del dibujo: ver
       [`estudio-plegado-3d-rapido.md`](estudio-plegado-3d-rapido.md).

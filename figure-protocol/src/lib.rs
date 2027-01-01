@@ -98,7 +98,7 @@ pub use wire::{decode, encode, fingerprint, WireError};
 /// fisica calcula la definitiva.
 ///
 /// 10: `CulpritCause` gana `Curve` (al final): los puntos de un pliegue curvo.
-pub const PROTOCOL: u32 = 10;
+pub const PROTOCOL: u32 = 11;
 
 /// Peticion de una figura.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,6 +228,9 @@ pub struct FigureReport {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum FigureVerdict {
     Figure(Box<FigureMesh>),
+    /// Lo unico que impide plegarlo plano son sus pliegues curvos, y no es un error: no hay figura
+    /// plana, y la pista que sigue cierra los pliegues hasta donde da el papel.
+    Curved,
     /// El papel no tiene estado plano: los culpables lo localizan.
     NotFlat {
         culprits: Vec<Culprit>,

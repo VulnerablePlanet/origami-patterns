@@ -477,6 +477,7 @@ ORIGAMI_INFERENCE_ENDPOINT=/infer trunk build --release
 - `docs/adr/0018-chat-integrado.md` — chat integrado con la clave del usuario.
 - `docs/adr/0019-proveedores-de-modelos.md` — cualquier modelo en el chat, adjuntos y comandos.
 - `docs/adr/0020-continuar-con-chatgpt.md` — el plan de ChatGPT en el chat, sin clave.
+- `docs/adr/0021-plegado-de-curvas.md` — el 3D de los pliegues curvos, sin estirar el papel.
 
 ## Estado
 

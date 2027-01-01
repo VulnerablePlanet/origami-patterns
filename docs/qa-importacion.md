@@ -35,8 +35,8 @@ KIT_QA=/ruta/a/una/carpeta cargo test -p formats --profile ci --test kit_qa_test
 
 - Un pliegue **curvo** no queda plano nunca, en papel tampoco. Un óvalo cerrado en una hoja entera
   apenas se levanta.
-- Con curvas, el 3D sale con el aviso «Plegado aproximado». En el 11 el papel llega a estirarse un
-  36 %: sirve para ver la idea, no para medir. Es un límite del simulador.
+- Con curvas, el 3D sale con el aviso «Plegado con curvas»: cierra los pliegues sin estirar el papel
+  hasta que se toca consigo mismo. En el 11 son unos 92°; en el 12, unos 148°.
 - «El papel tiene 13 grados de libertad» en el 09 y el 10: avisa de que hay varias formas de llegar;
   se pliega entero, en 11 etapas.
 - Un **anillo de tramos rectos** con un vértice en cada radio sí pliega plano, aunque de lejos parezca

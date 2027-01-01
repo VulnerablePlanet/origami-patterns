@@ -76,8 +76,8 @@ es un borrador. Los formatos vectoriales aceptan cualquier geometría.
 **Un pliegue curvo se importa, pero no pliega plano.** `engine` trabaja con
 segmentos rectos, así que una curva entra como una cadena de tramos cortos (48
 por vuelta) con un vértice en cada línea que la toca o la cruza
-(`formats/src/curves.rs`). Con eso la física la simula en 3D; plana no queda
-nunca, porque no puede. Las curvas diminutas (la marca de un vértice) y las
+(`formats/src/curves.rs`). Con eso el 3D la pliega hasta donde da el papel, sin
+estirarlo (`docs/adr/0021-plegado-de-curvas.md`); plana no queda nunca, porque no puede. Las curvas diminutas (la marca de un vértice) y las
 negras sueltas (un logotipo) no entran, y se avisa de cuántas eran.
 
 **Un anillo con radios no es un pliegue curvo**, aunque el dibujo parezca hecho

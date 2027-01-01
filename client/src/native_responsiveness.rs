@@ -119,6 +119,7 @@ fn state(app: &App) -> String {
         FigureState::Idle => "fig idle".to_string(),
         FigureState::Computing { .. } => "fig calc".to_string(),
         FigureState::Ready { .. } => "fig lista".to_string(),
+        FigureState::Curved { .. } => "fig curva".to_string(),
         FigureState::Failed { .. } => "fig fallo".to_string(),
     };
     let t = match &fig.track {

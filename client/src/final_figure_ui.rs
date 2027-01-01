@@ -67,6 +67,7 @@ pub fn notice_title(notice: &Notice) -> (String, Tone) {
             (format!("Afinando el movimiento: etapa {k} de {n}"), Tone::Info)
         }
         Notice::Refining { .. } => ("Afinando el movimiento…".to_string(), Tone::Info),
+        Notice::Curved { .. } => ("Plegado con curvas".to_string(), Tone::Info),
         Notice::ApproxMotion { .. } => ("Movimiento aproximado".to_string(), Tone::Warning),
     }
 }
